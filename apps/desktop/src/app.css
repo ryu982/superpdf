@@ -1,0 +1,131 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#app {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: 'Malgun Gothic', 'Pretendard Variable', 'Pretendard', 'Segoe UI', system-ui, sans-serif;
+}
+
+.a4-shadow {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55), 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.ribbon-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 5px 7px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  font-size: var(--ui-font-px, 12px);
+  line-height: 1.2;
+  color: #1e293b;
+  transition: background-color 120ms ease, border-color 120ms ease;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ribbon-btn:hover:not(:disabled) {
+  background-color: rgba(251, 228, 220, 0.72);
+  border-color: rgba(229, 101, 80, 0.5);
+}
+
+.ribbon-btn:disabled {
+  opacity: 0.38;
+  pointer-events: none;
+}
+
+.ribbon-btn-active {
+  background-color: #fbe4dc;
+  border-color: #e56550;
+  color: #b5321c;
+  font-weight: 700;
+}
+
+.ribbon-icon {
+  width: var(--ui-icon-px, 20px);
+  height: var(--ui-icon-px, 20px);
+  font-size: calc(var(--ui-icon-px, 20px) * 0.92);
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ribbon-group {
+  @apply flex flex-col justify-between px-1.5 border-r border-[#DCDFE4] shrink-0;
+}
+
+.ribbon-group-label {
+  font-size: calc(var(--ui-font-px, 12px) - 2px);
+  color: #64748b;
+  text-align: center;
+  padding-top: 2px;
+  line-height: 1.1;
+  user-select: none;
+}
+
+.ui-text {
+  font-size: var(--ui-font-px, 12px);
+}
+
+.mosaic-fill {
+  background-image:
+    linear-gradient(45deg, rgba(100, 116, 139, 0.85) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(71, 85, 105, 0.85) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(203, 213, 225, 0.9) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(51, 65, 85, 0.85) 75%);
+  background-size: 10px 10px;
+  background-position: 0 0, 0 5px, 5px -5px, -5px 0;
+  backdrop-filter: blur(5px);
+}
+
+.drag-insert-top {
+  box-shadow: inset 0 3px 0 0 #d9432b;
+}
+
+.drag-insert-bottom {
+  box-shadow: inset 0 -3px 0 0 #d9432b;
+}
+
+.thin-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 9999px;
+}
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.72);
+}
+
+input[type='range'].ez-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: rgba(255, 255, 255, 0.35);
+  height: 3px;
+  border-radius: 9999px;
+}
+input[type='range'].ez-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 9999px;
+  background: #ffffff;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}

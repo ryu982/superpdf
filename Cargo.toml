@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/superpdf-core",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+blake3 = "1"
+rayon = "1"
+parking_lot = "0.12"
+regex = "1"
+lopdf = "0.35"
+pdf-writer = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.37"
+cfb = "0.10"
+flate2 = "1"
+pdfium-render = "0.8"
+ttf-parser = "0.25"
+subsetter = "0.2"
+lru = "0.12"
+base64 = "0.22"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+strip = true

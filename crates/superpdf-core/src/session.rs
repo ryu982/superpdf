@@ -1,0 +1,1428 @@
+use crate::convert::image_conv::DEFAULT_IMAGE_MARGIN_MM;
+use crate::convert::{builtin_doc, ingest_and_convert, win_com};
+use crate::error::{Result, SuperPdfError};
+use crate::history::{HistoryEntry, HistoryManager};
+use crate::model::{
+    format_evidence_label, BookmarkItem, DocumentTab, DropTargetMode, EditLayer,
+    EngineCapabilities, ExportOptions, ExportReport, FileFormat, PageNode, PageRole, PiiMatch,
+    RegisteredStamp, SearchHit, SiblingImageNav, SourceDocument, WorkspaceSnapshot,
+};
+use crate::pdf_ops::{export_tab_to_pdf, extract_tab_text, inspect_pdf, parse_page_range_expr};
+use crate::pii::scan_text_for_pii;
+use crate::render::PdfRenderer;
+use crate::stamps;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub struct WorkspaceSession {
+    cache_dir: PathBuf,
+    stamps_dir: PathBuf,
+    prefer_native_com: bool,
+    image_margin_mm: f32,
+    sources: HashMap<String, SourceDocument>,
+    tabs: Vec<DocumentTab>,
+    active_tab_id: Option<String>,
+    history: HistoryManager,
+    renderer: Arc<PdfRenderer>,
+    capabilities: EngineCapabilities,
+    last_status: Option<String>,
+}
+
+impl WorkspaceSession {
+    pub fn new(cache_dir: PathBuf, extra_pdfium_dirs: &[PathBuf]) -> Self {
+        let stamps_dir = cache_dir.join("stamps");
+        Self::with_stamps_dir(cache_dir, stamps_dir, extra_pdfium_dirs)
+    }
+
+    pub fn with_stamps_dir(
+        cache_dir: PathBuf,
+        stamps_dir: PathBuf,
+        extra_pdfium_dirs: &[PathBuf],
+    ) -> Self {
+        let renderer = Arc::new(PdfRenderer::new(extra_pdfium_dirs));
+        let capabilities = EngineCapabilities {
+            pdfium_available: renderer.is_available(),
+            hancom_com_available: win_com::detect_hancom_installed(),
+            word_com_available: win_com::detect_word_installed(),
+            libreoffice_available: win_com::find_libreoffice_binary().is_some(),
+            korean_font_available: builtin_doc::find_korean_truetype_font().is_some(),
+            platform: std::env::consts::OS.to_string(),
+        };
+
+        Self {
+            cache_dir,
+            stamps_dir,
+            prefer_native_com: true,
+            image_margin_mm: DEFAULT_IMAGE_MARGIN_MM,
+            sources: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab_id: None,
+            history: HistoryManager::default(),
+            renderer,
+            capabilities,
+            last_status: None,
+        }
+    }
+
+    pub fn stamps_dir(&self) -> &Path {
+        &self.stamps_dir
+    }
+
+    pub fn list_stamps(&self) -> Vec<RegisteredStamp> {
+        stamps::list_stamps(&self.stamps_dir)
+    }
+
+    pub fn register_stamp_from_file(
+        &self,
+        image_path: &Path,
+        name: Option<String>,
+        remove_white_bg: bool,
+        default_size_mm: f32,
+    ) -> Result<RegisteredStamp> {
+        stamps::register_stamp_from_file(
+            &self.stamps_dir,
+            image_path,
+            name,
+            remove_white_bg,
+            default_size_mm,
+        )
+    }
+
+    pub fn register_stamp_from_bytes(
+        &self,
+        raw_bytes: &[u8],
+        name: String,
+        remove_white_bg: bool,
+        default_size_mm: f32,
+    ) -> Result<RegisteredStamp> {
+        stamps::register_stamp_from_bytes(
+            &self.stamps_dir,
+            raw_bytes,
+            name,
+            remove_white_bg,
+            default_size_mm,
+        )
+    }
+
+    pub fn delete_stamp(&self, stamp_id: &str) -> Result<Vec<RegisteredStamp>> {
+        stamps::delete_stamp(&self.stamps_dir, stamp_id)
+    }
+
+    pub fn set_prefer_native_com(&mut self, prefer: bool) {
+        self.prefer_native_com = prefer;
+    }
+
+    pub fn set_image_margin_mm(&mut self, margin_mm: f32) {
+        self.image_margin_mm = margin_mm.clamp(0.0, 60.0);
+    }
+
+    pub fn renderer(&self) -> Arc<PdfRenderer> {
+        Arc::clone(&self.renderer)
+    }
+
+    pub fn capabilities(&self) -> &EngineCapabilities {
+        &self.capabilities
+    }
+
+    pub fn snapshot(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            tabs: self.tabs.clone(),
+            active_tab_id: self.active_tab_id.clone(),
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
+            capabilities: self.capabilities.clone(),
+            last_status: self.last_status.clone(),
+        }
+    }
+
+    pub fn resolve_source_pdf(&self, source_id: &str) -> Option<&Path> {
+        self.sources
+            .get(source_id)
+            .map(|s| s.pdf_backing_path.as_path())
+    }
+
+    pub fn get_page_node(&self, tab_id: &str, node_id: &str) -> Option<&PageNode> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab_id)?
+            .pages
+            .iter()
+            .find(|p| p.node_id == node_id)
+    }
+
+    /// Parallel multi-file drag-and-drop ingestion (PDF, Image, HWP, HWPX, DOCX).
+    pub fn ingest_files(
+        &mut self,
+        paths: &[PathBuf],
+        target_mode: DropTargetMode,
+    ) -> Result<WorkspaceSnapshot> {
+        if paths.is_empty() {
+            return Ok(self.snapshot());
+        }
+
+        let cache_dir = self.cache_dir.clone();
+        let prefer_com = self.prefer_native_com;
+        let img_margin_mm = self.image_margin_mm;
+
+        // Convert files in parallel using Rayon while preserving original drop order
+        let converted: Vec<Result<(PathBuf, crate::convert::ConversionResult, u32, Vec<(f32, f32)>)>> = paths
+            .par_iter()
+            .map(|path| {
+                let conv = ingest_and_convert(path, &cache_dir, prefer_com, img_margin_mm)?;
+                let (page_count, dims) = inspect_pdf(&conv.pdf_path)?;
+                Ok((path.clone(), conv, page_count, dims))
+            })
+            .collect();
+
+        let mut prepared = Vec::with_capacity(paths.len());
+        for item in converted {
+            prepared.push(item?);
+        }
+
+        self.push_undo("파일 추가");
+
+        let mut new_nodes: Vec<PageNode> = Vec::new();
+        let mut first_title: Option<String> = None;
+        let mut total_ms = 0u64;
+
+        for (orig_path, conv, page_count, dims) in prepared {
+            let file_name = orig_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("문서")
+                .to_string();
+            if first_title.is_none() {
+                let stem = orig_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("새 문서");
+                first_title = Some(format!("{stem}.pdf"));
+            }
+            total_ms = total_ms.max(conv.elapsed_ms);
+
+            let source_id = Uuid::new_v4().to_string();
+            let tier_label = conv.tier.display_label().to_string();
+            let src_doc = SourceDocument {
+                id: source_id.clone(),
+                original_path: orig_path,
+                original_name: file_name.clone(),
+                format: conv.format,
+                conversion_tier: conv.tier,
+                conversion_label: tier_label.clone(),
+                pdf_backing_path: conv.pdf_path,
+                content_hash: conv.content_hash,
+                page_count,
+                conversion_ms: conv.elapsed_ms,
+                notice: conv.notice,
+            };
+            self.sources.insert(source_id.clone(), src_doc);
+
+            for idx in 0..page_count {
+                let (w_pt, h_pt) = dims.get(idx as usize).copied().unwrap_or((595.28, 841.89));
+                new_nodes.push(PageNode {
+                    node_id: Uuid::new_v4().to_string(),
+                    source_id: source_id.clone(),
+                    source_name: file_name.clone(),
+                    source_format: conv.format,
+                    conversion_tier: conv.tier,
+                    conversion_label: tier_label.clone(),
+                    source_page_index: idx,
+                    rotation: 0,
+                    width_pt: w_pt,
+                    height_pt: h_pt,
+                    role: PageRole::General,
+                    layers: Vec::new(),
+                });
+            }
+        }
+
+        let added_count = new_nodes.len();
+        let target_tab_id = match target_mode {
+            DropTargetMode::NewTab => {
+                let tab_id = Uuid::new_v4().to_string();
+                self.tabs.push(DocumentTab {
+                    id: tab_id.clone(),
+                    title: first_title.unwrap_or_else(|| "새 문서.pdf".into()),
+                    pages: new_nodes,
+                    dirty: true,
+                    sibling_image_nav: None,
+                });
+                self.active_tab_id = Some(tab_id.clone());
+                tab_id
+            }
+            DropTargetMode::MergeEnd => {
+                if let Some(tab) = self.active_tab_mut() {
+                    let id = tab.id.clone();
+                    tab.pages.extend(new_nodes);
+                    tab.dirty = true;
+                    id
+                } else {
+                    let tab_id = Uuid::new_v4().to_string();
+                    self.tabs.push(DocumentTab {
+                        id: tab_id.clone(),
+                        title: first_title.unwrap_or_else(|| "통합문서.pdf".into()),
+                        pages: new_nodes,
+                        dirty: true,
+                        sibling_image_nav: None,
+                    });
+                    self.active_tab_id = Some(tab_id.clone());
+                    tab_id
+                }
+            }
+            DropTargetMode::MergeAt(idx) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    let id = tab.id.clone();
+                    let pos = idx.min(tab.pages.len());
+                    tab.pages.splice(pos..pos, new_nodes);
+                    tab.dirty = true;
+                    id
+                } else {
+                    let tab_id = Uuid::new_v4().to_string();
+                    self.tabs.push(DocumentTab {
+                        id: tab_id.clone(),
+                        title: first_title.unwrap_or_else(|| "통합문서.pdf".into()),
+                        pages: new_nodes,
+                        dirty: true,
+                        sibling_image_nav: None,
+                    });
+                    self.active_tab_id = Some(tab_id.clone());
+                    tab_id
+                }
+            }
+        };
+
+        self.refresh_tab_sibling_nav(&target_tab_id);
+
+        self.last_status = Some(format!(
+            "{}개 파일 ({added_count}페이지) 변환·추가 완료 ({total_ms}ms)",
+            paths.len()
+        ));
+        Ok(self.snapshot())
+    }
+
+    /// Ingests raw file/image bytes pasted from clipboard (`Ctrl+V`).
+    pub fn ingest_raw_bytes(
+        &mut self,
+        bytes: &[u8],
+        filename_hint: &str,
+        target_mode: DropTargetMode,
+    ) -> Result<WorkspaceSnapshot> {
+        std::fs::create_dir_all(&self.cache_dir)?;
+        let safe_name = filename_hint.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+        let tmp_file = self
+            .cache_dir
+            .join(format!("paste_{}_{}", Uuid::new_v4(), safe_name));
+        std::fs::write(&tmp_file, bytes)?;
+        self.ingest_files(&[tmp_file], target_mode)
+    }
+
+    pub fn set_active_tab(&mut self, tab_id: &str) -> Result<WorkspaceSnapshot> {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return Err(SuperPdfError::NotFound(tab_id.into()));
+        }
+        self.active_tab_id = Some(tab_id.to_string());
+        Ok(self.snapshot())
+    }
+
+    pub fn close_tab(&mut self, tab_id: &str) -> Result<WorkspaceSnapshot> {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Err(SuperPdfError::NotFound(tab_id.into()));
+        };
+        self.push_undo("탭 닫기");
+        self.tabs.remove(pos);
+        if self.active_tab_id.as_deref() == Some(tab_id) {
+            self.active_tab_id = self
+                .tabs
+                .get(pos.saturating_sub(1))
+                .or_else(|| self.tabs.first())
+                .map(|t| t.id.clone());
+        }
+        self.last_status = Some("탭을 닫았습니다.".into());
+        Ok(self.snapshot())
+    }
+
+    pub fn rename_tab(&mut self, tab_id: &str, new_title: &str) -> Result<WorkspaceSnapshot> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return Ok(self.snapshot());
+        }
+        self.push_undo("문서 이름 변경");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        tab.title = if trimmed.to_ascii_lowercase().ends_with(".pdf") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.pdf")
+        };
+        Ok(self.snapshot())
+    }
+
+    pub fn reorder_page(
+        &mut self,
+        tab_id: &str,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<WorkspaceSnapshot> {
+        let valid = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| from_index < t.pages.len() && to_index < t.pages.len())
+            .unwrap_or(false);
+        if !valid || from_index == to_index {
+            return Ok(self.snapshot());
+        }
+        self.push_undo("페이지 순서 변경");
+        let tab = self.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+        let node = tab.pages.remove(from_index);
+        tab.pages.insert(to_index, node);
+        tab.dirty = true;
+        self.last_status = Some(format!(
+            "{}페이지를 {}번 위치로 이동했습니다.",
+            from_index + 1,
+            to_index + 1
+        ));
+        Ok(self.snapshot())
+    }
+
+    pub fn rotate_pages(
+        &mut self,
+        tab_id: &str,
+        node_ids: &[String],
+        delta_deg: u16,
+    ) -> Result<WorkspaceSnapshot> {
+        if node_ids.is_empty() {
+            return Ok(self.snapshot());
+        }
+        self.push_undo("페이지 회전");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let mut count = 0;
+        for p in &mut tab.pages {
+            if node_ids.iter().any(|id| id == &p.node_id) {
+                p.rotation = (p.rotation + delta_deg) % 360;
+                count += 1;
+            }
+        }
+        tab.dirty = true;
+        self.last_status = Some(format!("{count}페이지 {}° 회전 완료", delta_deg % 360));
+        Ok(self.snapshot())
+    }
+
+    pub fn delete_pages(&mut self, tab_id: &str, node_ids: &[String]) -> Result<WorkspaceSnapshot> {
+        if node_ids.is_empty() {
+            return Ok(self.snapshot());
+        }
+        self.push_undo("페이지 삭제");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let before = tab.pages.len();
+        tab.pages.retain(|p| !node_ids.iter().any(|id| id == &p.node_id));
+        let removed = before.saturating_sub(tab.pages.len());
+        tab.dirty = true;
+        self.last_status = Some(format!("{removed}페이지를 삭제했습니다. (Ctrl+Z로 복구 가능)"));
+        Ok(self.snapshot())
+    }
+
+    pub fn duplicate_pages(
+        &mut self,
+        tab_id: &str,
+        node_ids: &[String],
+    ) -> Result<WorkspaceSnapshot> {
+        if node_ids.is_empty() {
+            return Ok(self.snapshot());
+        }
+        self.push_undo("페이지 복제");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let mut updated = Vec::with_capacity(tab.pages.len() + node_ids.len());
+        let mut dup_count = 0;
+        for p in tab.pages.drain(..) {
+            let should_dup = node_ids.iter().any(|id| id == &p.node_id);
+            if should_dup {
+                let mut copy = p.clone();
+                copy.node_id = Uuid::new_v4().to_string();
+                updated.push(p);
+                updated.push(copy);
+                dup_count += 1;
+            } else {
+                updated.push(p);
+            }
+        }
+        tab.pages = updated;
+        tab.dirty = true;
+        self.last_status = Some(format!("{dup_count}페이지를 복제했습니다."));
+        Ok(self.snapshot())
+    }
+
+    /// Click-to-split right after `after_index` (0-based), moving trailing pages into a new tab.
+    pub fn split_at_page(
+        &mut self,
+        tab_id: &str,
+        after_index: usize,
+    ) -> Result<WorkspaceSnapshot> {
+        let len = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?
+            .pages
+            .len();
+        if after_index + 1 >= len {
+            return Ok(self.snapshot());
+        }
+        self.push_undo("페이지 분할");
+        let tab = self.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+        let right = tab.pages.split_off(after_index + 1);
+        let right_count = right.len();
+        let base = tab.title.trim_end_matches(".pdf").to_string();
+        tab.dirty = true;
+
+        let new_tab_id = Uuid::new_v4().to_string();
+        self.tabs.push(DocumentTab {
+            id: new_tab_id,
+            title: format!("{base}_분할_{}p~.pdf", after_index + 2),
+            pages: right,
+            dirty: true,
+            sibling_image_nav: None,
+        });
+        self.last_status = Some(format!(
+            "{}페이지 뒤에서 분할했습니다 → 새 탭에 {right_count}p 생성",
+            after_index + 1
+        ));
+        Ok(self.snapshot())
+    }
+
+    /// Range-based split/extract (e.g. `"2-4, 6"`, inspired by `cdss.cheong.in`).
+    pub fn split_by_range(
+        &mut self,
+        tab_id: &str,
+        range_expr: &str,
+        keep_in_source: bool,
+    ) -> Result<WorkspaceSnapshot> {
+        let max_pages = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?
+            .pages
+            .len();
+        let indices = parse_page_range_expr(range_expr, max_pages)?;
+        self.push_undo("범위 분할/추출");
+
+        let tab = self.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+        let base = tab.title.trim_end_matches(".pdf").to_string();
+
+        let extracted: Vec<PageNode> = indices
+            .iter()
+            .filter_map(|&idx| tab.pages.get(idx).cloned())
+            .map(|mut p| {
+                p.node_id = Uuid::new_v4().to_string();
+                p
+            })
+            .collect();
+
+        if !keep_in_source {
+            let mut idx_pos = 0usize;
+            tab.pages.retain(|_| {
+                let keep = !indices.contains(&idx_pos);
+                idx_pos += 1;
+                keep
+            });
+            tab.dirty = true;
+        }
+
+        let count = extracted.len();
+        let new_tab_id = Uuid::new_v4().to_string();
+        self.tabs.push(DocumentTab {
+            id: new_tab_id.clone(),
+            title: format!("{base}_추출_{}.pdf", range_expr.replace(' ', "")),
+            pages: extracted,
+            dirty: true,
+            sibling_image_nav: None,
+        });
+        self.active_tab_id = Some(new_tab_id);
+        self.last_status = Some(format!(
+            "{count}페이지를 새 탭으로 {}했습니다.",
+            if keep_in_source { "복사 추출" } else { "분리 이동" }
+        ));
+        Ok(self.snapshot())
+    }
+
+    pub fn add_layer(
+        &mut self,
+        tab_id: &str,
+        node_id: &str,
+        layer: EditLayer,
+    ) -> Result<WorkspaceSnapshot> {
+        self.push_undo("편집 레이어 추가");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let page = tab
+            .pages
+            .iter_mut()
+            .find(|p| p.node_id == node_id)
+            .ok_or_else(|| SuperPdfError::NotFound(node_id.into()))?;
+        page.layers.push(layer);
+        tab.dirty = true;
+        self.last_status = Some("페이지 편집 레이어를 추가했습니다.".into());
+        Ok(self.snapshot())
+    }
+
+    pub fn remove_layer(
+        &mut self,
+        tab_id: &str,
+        node_id: &str,
+        layer_id: &str,
+    ) -> Result<WorkspaceSnapshot> {
+        self.push_undo("편집 레이어 삭제");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let page = tab
+            .pages
+            .iter_mut()
+            .find(|p| p.node_id == node_id)
+            .ok_or_else(|| SuperPdfError::NotFound(node_id.into()))?;
+        page.layers.retain(|l| l.id() != layer_id);
+        tab.dirty = true;
+        self.last_status = Some("레이어를 삭제했습니다.".into());
+        Ok(self.snapshot())
+    }
+
+    pub fn clear_page_layers(
+        &mut self,
+        tab_id: &str,
+        node_id: &str,
+    ) -> Result<WorkspaceSnapshot> {
+        self.push_undo("페이지 주석/가리기 초기화");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let page = tab
+            .pages
+            .iter_mut()
+            .find(|p| p.node_id == node_id)
+            .ok_or_else(|| SuperPdfError::NotFound(node_id.into()))?;
+        page.layers.clear();
+        tab.dirty = true;
+        self.last_status = Some("현재 페이지의 편집 레이어를 모두 비웠습니다.".into());
+        Ok(self.snapshot())
+    }
+
+    /// Sets CDSS-style page role (`Brief` 서면 / `Evidence` 증거 / `General` 일반).
+    pub fn set_pages_role(
+        &mut self,
+        tab_id: &str,
+        node_ids: &[String],
+        role: PageRole,
+    ) -> Result<WorkspaceSnapshot> {
+        if node_ids.is_empty() {
+            return Ok(self.snapshot());
+        }
+        self.push_undo("페이지 구분(서면/증거) 변경");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        for p in &mut tab.pages {
+            if node_ids.iter().any(|id| id == &p.node_id) {
+                p.role = role;
+            }
+        }
+        tab.dirty = true;
+        let label = match role {
+            PageRole::Brief => "서면",
+            PageRole::Evidence => "증거",
+            PageRole::General => "일반",
+        };
+        self.last_status = Some(format!("{}페이지를 '{label}'(으)로 지정했습니다.", node_ids.len()));
+        Ok(self.snapshot())
+    }
+
+    /// Places a CDSS-style fixed right-center EvidenceStamp (right margin 0.5cm = 5mm, vertical text, upright digits).
+    /// When `append_multiple` is false, replaces slot 0 unless locked; when true, stacks side-by-side leftward on the same page.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_evidence_stamp(
+        &mut self,
+        tab_id: &str,
+        node_id: &str,
+        prefix: String,
+        number: u32,
+        sub_number: Option<String>,
+        color_hex: String,
+        font_size_pt: f32,
+        right_margin_mm: f32,
+        locked: bool,
+        append_multiple: bool,
+    ) -> Result<WorkspaceSnapshot> {
+        self.push_undo("증거번호 표식 추가");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let page = tab
+            .pages
+            .iter_mut()
+            .find(|p| p.node_id == node_id)
+            .ok_or_else(|| SuperPdfError::NotFound(node_id.into()))?;
+
+        if !append_multiple {
+            // Remove existing unlocked slot-0 evidence stamp so clicking updates cleanly
+            page.layers.retain(|l| {
+                !matches!(
+                    l,
+                    EditLayer::EvidenceStamp {
+                        slot_index: 0,
+                        locked: false,
+                        ..
+                    }
+                )
+            });
+        }
+
+        let used_slots: Vec<u8> = page
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                EditLayer::EvidenceStamp { slot_index, .. } => Some(*slot_index),
+                _ => None,
+            })
+            .collect();
+        let mut slot_index = 0u8;
+        while used_slots.contains(&slot_index) && slot_index < 6 {
+            slot_index += 1;
+        }
+
+        let label = format_evidence_label(&prefix, number, sub_number.as_deref());
+        page.layers.push(EditLayer::EvidenceStamp {
+            id: Uuid::new_v4().to_string(),
+            prefix,
+            number,
+            sub_number: sub_number.filter(|s| !s.trim().is_empty()),
+            color_hex,
+            font_size_pt: font_size_pt.clamp(10.0, 26.0),
+            right_margin_mm: right_margin_mm.clamp(0.0, 30.0),
+            slot_index,
+            locked,
+        });
+        if page.role == PageRole::General {
+            page.role = PageRole::Evidence;
+        }
+        tab.dirty = true;
+        self.last_status = Some(format!("증거번호 '{label}' 표식을 우측 중앙(여백 0.5cm)에 고정 배치했습니다."));
+        Ok(self.snapshot())
+    }
+
+    /// CDSS-style batch auto-numbering across documents/pages (skips Brief pages and respects `locked` stamps!).
+    /// Numbers per source document (on each source's first page) or per page when `every_page` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub fn auto_number_evidence(
+        &mut self,
+        tab_id: &str,
+        prefix: String,
+        start_number: u32,
+        color_hex: String,
+        font_size_pt: f32,
+        right_margin_mm: f32,
+        every_page: bool,
+    ) -> Result<WorkspaceSnapshot> {
+        self.push_undo("증거번호 일괄 자동 채번");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+
+        let mut next_num = start_number.max(1);
+        let mut last_source_id: Option<String> = None;
+        let mut stamped = 0usize;
+
+        for page in &mut tab.pages {
+            if page.role == PageRole::Brief {
+                continue;
+            }
+            let is_new_doc = last_source_id.as_deref() != Some(page.source_id.as_str());
+            last_source_id = Some(page.source_id.clone());
+
+            if !every_page && !is_new_doc {
+                continue;
+            }
+
+            // Respect locked evidence stamps (cdss.cheong.in "번호 고정"!)
+            let has_locked = page.layers.iter().any(|l| {
+                matches!(l, EditLayer::EvidenceStamp { locked: true, .. })
+            });
+            if has_locked {
+                next_num += 1;
+                continue;
+            }
+
+            page.layers
+                .retain(|l| !matches!(l, EditLayer::EvidenceStamp { locked: false, .. }));
+            page.layers.push(EditLayer::EvidenceStamp {
+                id: Uuid::new_v4().to_string(),
+                prefix: prefix.clone(),
+                number: next_num,
+                sub_number: None,
+                color_hex: color_hex.clone(),
+                font_size_pt: font_size_pt.clamp(10.0, 26.0),
+                right_margin_mm: right_margin_mm.clamp(0.0, 30.0),
+                slot_index: 0,
+                locked: false,
+            });
+            page.role = PageRole::Evidence;
+            next_num += 1;
+            stamped += 1;
+        }
+
+        tab.dirty = true;
+        self.last_status = Some(format!(
+            "총 {stamped}곳에 '{prefix} 제{start_number}호증~' 증거번호를 자동 부여했습니다."
+        ));
+        Ok(self.snapshot())
+    }
+
+    /// Pastes a copied page node (Ctrl+C -> Ctrl+V) right after `after_index`.
+    pub fn paste_copied_page(
+        &mut self,
+        source_tab_id: &str,
+        source_node_id: &str,
+        target_tab_id: &str,
+        after_index: Option<usize>,
+    ) -> Result<WorkspaceSnapshot> {
+        let cloned_opt = self
+            .tabs
+            .iter()
+            .find(|t| t.id == source_tab_id)
+            .and_then(|t| t.pages.iter().find(|p| p.node_id == source_node_id))
+            .cloned();
+        let Some(mut copied) = cloned_opt else {
+            return Err(SuperPdfError::NotFound("복사한 페이지를 찾을 수 없습니다.".into()));
+        };
+        copied.node_id = Uuid::new_v4().to_string();
+
+        self.push_undo("페이지 붙여넣기");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == target_tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(target_tab_id.into()))?;
+        let insert_pos = match after_index {
+            Some(i) => (i + 1).min(tab.pages.len()),
+            None => tab.pages.len(),
+        };
+        tab.pages.insert(insert_pos, copied);
+        tab.dirty = true;
+        self.last_status = Some(format!("복사한 페이지를 {}번 위치에 붙여넣었습니다.", insert_pos + 1));
+        Ok(self.snapshot())
+    }
+
+    /// Scans all pages of `tab_id` locally for Korean PII (주민번호, 연락처, 계좌번호, 이메일, 사업자번호, 성명).
+    pub fn scan_tab_pii(&self, tab_id: &str) -> Result<Vec<PiiMatch>> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let mut all_matches = Vec::new();
+        let mut name_map: HashMap<String, String> = HashMap::new();
+
+        for (idx, page) in tab.pages.iter().enumerate() {
+            let Some(src) = self.sources.get(&page.source_id) else {
+                continue;
+            };
+            if self.renderer.is_available() {
+                if let Ok(ext) = self
+                    .renderer
+                    .extract_page_text_boxes(&src.pdf_backing_path, page.source_page_index)
+                {
+                    let mut m = scan_text_for_pii(
+                        &ext.full_text,
+                        Some(&ext.chars),
+                        &page.node_id,
+                        idx + 1,
+                        &mut name_map,
+                    );
+                    all_matches.append(&mut m);
+                    continue;
+                }
+            }
+            if let Ok(doc) = lopdf::Document::load(&src.pdf_backing_path) {
+                if let Ok(txt) = doc.extract_text(&[page.source_page_index + 1]) {
+                    let mut m = scan_text_for_pii(&txt, None, &page.node_id, idx + 1, &mut name_map);
+                    all_matches.append(&mut m);
+                }
+            }
+        }
+        Ok(all_matches)
+    }
+
+    /// Applies selected PII matches with bounding boxes as `TrueRedaction` or `VisualMosaic` layers.
+    pub fn apply_pii_layers(
+        &mut self,
+        tab_id: &str,
+        matches: &[PiiMatch],
+        use_mosaic: bool,
+    ) -> Result<WorkspaceSnapshot> {
+        self.push_undo("개인정보 일괄 마스킹 적용");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+
+        let mut applied = 0usize;
+        for m in matches.iter().filter(|x| x.enabled) {
+            let (Some(x), Some(y), Some(w), Some(h)) = (m.x_pct, m.y_pct, m.w_pct, m.h_pct) else {
+                continue;
+            };
+            if let Some(page) = tab.pages.iter_mut().find(|p| p.node_id == m.page_node_id) {
+                let layer = if use_mosaic {
+                    EditLayer::VisualMosaic {
+                        id: Uuid::new_v4().to_string(),
+                        x_pct: x,
+                        y_pct: y,
+                        w_pct: w,
+                        h_pct: h,
+                        block_px: 12,
+                    }
+                } else {
+                    EditLayer::TrueRedaction {
+                        id: Uuid::new_v4().to_string(),
+                        x_pct: x,
+                        y_pct: y,
+                        w_pct: w,
+                        h_pct: h,
+                        fill_hex: "#0F172A".into(),
+                        replacement_label: Some(m.mask_preview.clone()),
+                    }
+                };
+                page.layers.push(layer);
+                applied += 1;
+            }
+        }
+        tab.dirty = true;
+        self.last_status = Some(format!(
+            "개인정보 {applied}건에 {} 레이어를 적용했습니다.",
+            if use_mosaic { "모자이크" } else { "영구 삭제" }
+        ));
+        Ok(self.snapshot())
+    }
+
+    pub fn undo(&mut self) -> WorkspaceSnapshot {
+        let current = HistoryEntry {
+            tabs: self.tabs.clone(),
+            active_tab_id: self.active_tab_id.clone(),
+            description: "current".into(),
+        };
+        if let Some(prev) = self.history.undo(current) {
+            self.tabs = prev.tabs;
+            self.active_tab_id = prev.active_tab_id;
+            self.last_status = Some(format!("실행 취소: {}", prev.description));
+        }
+        self.snapshot()
+    }
+
+    pub fn redo(&mut self) -> WorkspaceSnapshot {
+        let current = HistoryEntry {
+            tabs: self.tabs.clone(),
+            active_tab_id: self.active_tab_id.clone(),
+            description: "current".into(),
+        };
+        if let Some(next) = self.history.redo(current) {
+            self.tabs = next.tabs;
+            self.active_tab_id = next.active_tab_id;
+            self.last_status = Some("작업을 다시 실행했습니다.".into());
+        }
+        self.snapshot()
+    }
+
+    pub fn clear_workspace(&mut self) -> WorkspaceSnapshot {
+        self.tabs.clear();
+        self.active_tab_id = None;
+        self.history.clear();
+        self.last_status = Some("새 문서를 시작했습니다.".into());
+        self.snapshot()
+    }
+
+    pub fn export_tab(&self, tab_id: &str, options: &ExportOptions) -> Result<ExportReport> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        export_tab_to_pdf(
+            tab,
+            &self.sources,
+            options,
+            &self.renderer,
+            Some(&self.stamps_dir),
+        )
+    }
+
+    pub fn extract_tab_all_text(&self, tab_id: &str) -> Result<String> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        extract_tab_text(tab, &self.sources, &self.renderer)
+    }
+
+    pub fn reverse_pages(&mut self, tab_id: &str) -> Result<WorkspaceSnapshot> {
+        let len = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?
+            .pages
+            .len();
+        if len < 2 {
+            return Ok(self.snapshot());
+        }
+        self.push_undo("페이지 역순 정렬");
+        let tab = self.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+        tab.pages.reverse();
+        tab.dirty = true;
+        self.last_status = Some("전체 페이지 순서를 반대로 뒤집었습니다.".into());
+        Ok(self.snapshot())
+    }
+
+    pub fn search_tab_text(&self, tab_id: &str, query: &str) -> Result<Vec<SearchHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let q_lower = q.to_lowercase();
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+
+        let mut hits = Vec::new();
+        for (idx, page) in tab.pages.iter().enumerate() {
+            let Some(src) = self.sources.get(&page.source_id) else {
+                continue;
+            };
+            let page_text = if self.renderer.is_available() {
+                self.renderer
+                    .extract_page_text_boxes(&src.pdf_backing_path, page.source_page_index)
+                    .map(|e| e.full_text)
+                    .unwrap_or_default()
+            } else {
+                lopdf::Document::load(&src.pdf_backing_path)
+                    .ok()
+                    .and_then(|d| d.extract_text(&[page.source_page_index + 1]).ok())
+                    .unwrap_or_default()
+            };
+            if page_text.is_empty() {
+                continue;
+            }
+            let lower = page_text.to_lowercase();
+            let count = lower.matches(&q_lower).count();
+            if count > 0 {
+                let snippet = build_snippet(&page_text, &lower, &q_lower);
+                hits.push(SearchHit {
+                    page_node_id: page.node_id.clone(),
+                    page_number: idx + 1,
+                    match_count: count,
+                    snippet,
+                });
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Returns PDF internal bookmarks (via PDFium) plus merged document TOC headers for the left Bookmark/TOC pane.
+    pub fn get_tab_bookmarks(&self, tab_id: &str) -> Result<Vec<BookmarkItem>> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+
+        let mut items: Vec<BookmarkItem> = Vec::new();
+        let mut seen_sources: Vec<(String, usize)> = Vec::new();
+        for (idx, p) in tab.pages.iter().enumerate() {
+            if !seen_sources.iter().any(|(sid, _)| sid == &p.source_id) {
+                seen_sources.push((p.source_id.clone(), idx));
+            }
+        }
+
+        let multi_source = seen_sources.len() > 1;
+        for (source_id, first_tab_idx) in seen_sources {
+            let Some(src) = self.sources.get(&source_id) else {
+                continue;
+            };
+            let first_node_id = tab.pages[first_tab_idx].node_id.clone();
+
+            let pdf_bms = if self.renderer.is_available() {
+                self.renderer
+                    .extract_pdf_bookmarks(&src.pdf_backing_path)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            if multi_source || pdf_bms.is_empty() {
+                items.push(BookmarkItem {
+                    title: src.original_name.clone(),
+                    level: 0,
+                    page_number: first_tab_idx + 1,
+                    page_node_id: first_node_id.clone(),
+                    source_name: src.original_name.clone(),
+                    is_document_header: true,
+                });
+            }
+
+            let level_offset = if multi_source { 1 } else { 0 };
+            for (title, level, maybe_src_page) in pdf_bms {
+                let mapped = maybe_src_page.and_then(|sp| {
+                    tab.pages
+                        .iter()
+                        .enumerate()
+                        .find(|(_, p)| p.source_id == source_id && p.source_page_index == sp)
+                });
+                let (page_number, page_node_id) = match mapped {
+                    Some((i, p)) => (i + 1, p.node_id.clone()),
+                    None => (first_tab_idx + 1, first_node_id.clone()),
+                };
+                items.push(BookmarkItem {
+                    title,
+                    level: level + level_offset,
+                    page_number,
+                    page_node_id,
+                    source_name: src.original_name.clone(),
+                    is_document_header: false,
+                });
+            }
+        }
+
+        Ok(items)
+    }
+
+    /// Quick Image Viewer: when the tab displays a single standalone image file from disk,
+    /// navigates to the next (`delta > 0`) or previous (`delta < 0`) image in the same folder using natural sort order.
+    pub fn navigate_sibling_image(
+        &mut self,
+        tab_id: &str,
+        delta: i32,
+    ) -> Result<WorkspaceSnapshot> {
+        let Some((orig_path, folder_name)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| {
+                if t.pages.len() == 1 && t.pages[0].source_format == FileFormat::Image {
+                    self.sources.get(&t.pages[0].source_id).map(|s| {
+                        let folder = s
+                            .original_path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        (s.original_path.clone(), folder)
+                    })
+                } else {
+                    None
+                }
+            })
+        else {
+            return Ok(self.snapshot());
+        };
+
+        let siblings = list_sibling_images(&orig_path);
+        if siblings.len() <= 1 {
+            return Ok(self.snapshot());
+        }
+
+        let cur_idx = siblings
+            .iter()
+            .position(|p| paths_equal_ci(p, &orig_path))
+            .unwrap_or(0);
+        let total = siblings.len() as isize;
+        let next_idx = ((cur_idx as isize + delta as isize).rem_euclid(total)) as usize;
+        let next_path = siblings[next_idx].clone();
+
+        let conv = ingest_and_convert(
+            &next_path,
+            &self.cache_dir,
+            self.prefer_native_com,
+            self.image_margin_mm,
+        )?;
+        let (page_count, dims) = inspect_pdf(&conv.pdf_path)?;
+        let file_name = next_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image")
+            .to_string();
+
+        let source_id = Uuid::new_v4().to_string();
+        let tier_label = conv.tier.display_label().to_string();
+        self.sources.insert(
+            source_id.clone(),
+            SourceDocument {
+                id: source_id.clone(),
+                original_path: next_path,
+                original_name: file_name.clone(),
+                format: conv.format,
+                conversion_tier: conv.tier,
+                conversion_label: tier_label.clone(),
+                pdf_backing_path: conv.pdf_path,
+                content_hash: conv.content_hash,
+                page_count,
+                conversion_ms: conv.elapsed_ms,
+                notice: conv.notice,
+            },
+        );
+
+        let (w_pt, h_pt) = dims.first().copied().unwrap_or((595.28, 841.89));
+        let new_node = PageNode {
+            node_id: Uuid::new_v4().to_string(),
+            source_id,
+            source_name: file_name.clone(),
+            source_format: conv.format,
+            conversion_tier: conv.tier,
+            conversion_label: tier_label,
+            source_page_index: 0,
+            rotation: 0,
+            width_pt: w_pt,
+            height_pt: h_pt,
+            role: PageRole::General,
+            layers: Vec::new(),
+        };
+
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.title = file_name.clone();
+            tab.pages = vec![new_node];
+            tab.dirty = false;
+            tab.sibling_image_nav = Some(SiblingImageNav {
+                current_index: next_idx,
+                total_count: siblings.len(),
+                folder_name,
+            });
+        }
+
+        self.last_status = Some(format!(
+            "{file_name} ({}/{})",
+            next_idx + 1,
+            siblings.len()
+        ));
+        Ok(self.snapshot())
+    }
+
+    fn refresh_tab_sibling_nav(&mut self, tab_id: &str) {
+        let nav = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| {
+                if t.pages.len() == 1 && t.pages[0].source_format == FileFormat::Image {
+                    let src = self.sources.get(&t.pages[0].source_id)?;
+                    // Ignore ephemeral pasted clipboard files inside cache dir
+                    if src.original_path.starts_with(&self.cache_dir) {
+                        return None;
+                    }
+                    let siblings = list_sibling_images(&src.original_path);
+                    if siblings.is_empty() {
+                        return None;
+                    }
+                    let cur_idx = siblings
+                        .iter()
+                        .position(|p| paths_equal_ci(p, &src.original_path))
+                        .unwrap_or(0);
+                    let folder_name = src
+                        .original_path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Some((
+                        src.original_name.clone(),
+                        SiblingImageNav {
+                            current_index: cur_idx,
+                            total_count: siblings.len(),
+                            folder_name,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            });
+
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let Some((orig_name, info)) = nav {
+                tab.title = orig_name;
+                tab.sibling_image_nav = Some(info);
+            } else {
+                tab.sibling_image_nav = None;
+            }
+        }
+    }
+
+    pub fn export_tab_pages_as_pngs(
+        &self,
+        tab_id: &str,
+        output_dir: &Path,
+        width_px: u32,
+    ) -> Result<Vec<PathBuf>> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        std::fs::create_dir_all(output_dir)?;
+        let stem = tab.title.trim_end_matches(".pdf");
+        let mut out_paths = Vec::with_capacity(tab.pages.len());
+
+        for (idx, p) in tab.pages.iter().enumerate() {
+            let src = self
+                .sources
+                .get(&p.source_id)
+                .ok_or_else(|| SuperPdfError::NotFound(p.source_id.clone()))?;
+            let png = self.renderer.render_page_png(
+                &src.pdf_backing_path,
+                p.source_page_index,
+                p.rotation,
+                width_px,
+            )?;
+            let out_file = output_dir.join(format!("{stem}_p{:03}.png", idx + 1));
+            std::fs::write(&out_file, png)?;
+            out_paths.push(out_file);
+        }
+        Ok(out_paths)
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut DocumentTab> {
+        let id = self.active_tab_id.as_ref()?;
+        self.tabs.iter_mut().find(|t| &t.id == id)
+    }
+
+    fn push_undo(&mut self, description: &str) {
+        self.history.push(HistoryEntry {
+            tabs: self.tabs.clone(),
+            active_tab_id: self.active_tab_id.clone(),
+            description: description.to_string(),
+        });
+    }
+}
+
+fn build_snippet(orig: &str, lower: &str, q_lower: &str) -> String {
+    let Some(byte_pos) = lower.find(q_lower) else {
+        return orig.chars().take(60).collect();
+    };
+    let prefix_chars = lower[..byte_pos].chars().count();
+    let chars: Vec<char> = orig.chars().collect();
+    let start = prefix_chars.saturating_sub(18);
+    let end = (prefix_chars + q_lower.chars().count() + 26).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect();
+    s = s.replace(['\r', '\n'], " ");
+    if start > 0 {
+        s = format!("…{s}");
+    }
+    if end < chars.len() {
+        s.push('…');
+    }
+    s
+}
+
+fn is_supported_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn list_sibling_images(path: &Path) -> Vec<PathBuf> {
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_supported_image_ext(p))
+        .collect();
+    files.sort_by(|a, b| {
+        let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        natural_cmp(na, nb)
+    });
+    files
+}
+
+fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// Natural numeric sort (matches Windows Explorer: `img2.jpg` before `img10.jpg`).
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ac.len() && j < bc.len() {
+        if ac[i].is_ascii_digit() && bc[j].is_ascii_digit() {
+            let i0 = i;
+            while i < ac.len() && ac[i].is_ascii_digit() {
+                i += 1;
+            }
+            let j0 = j;
+            while j < bc.len() && bc[j].is_ascii_digit() {
+                j += 1;
+            }
+            let na: u128 = ac[i0..i].iter().collect::<String>().parse().unwrap_or(0);
+            let nb: u128 = bc[j0..j].iter().collect::<String>().parse().unwrap_or(0);
+            match na.cmp(&nb) {
+                std::cmp::Ordering::Equal => {}
+                ord => return ord,
+            }
+        } else {
+            let ca = ac[i].to_lowercase().next().unwrap_or(ac[i]);
+            let cb = bc[j].to_lowercase().next().unwrap_or(bc[j]);
+            match ca.cmp(&cb) {
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+                ord => return ord,
+            }
+        }
+    }
+    ac.len().cmp(&bc.len())
+}

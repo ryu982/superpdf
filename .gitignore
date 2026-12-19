@@ -1,0 +1,20 @@
+# Rust
+/target
+Cargo.lock
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+apps/desktop/dist/
+apps/desktop/.svelte-kit/
+dist-portable/
+release/
+
+# OS & Temp
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+
+# Downloaded binary runtime (re-fetched via setup script)
+apps/desktop/src-tauri/resources/pdfium.dll

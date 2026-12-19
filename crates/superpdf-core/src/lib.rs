@@ -1,0 +1,416 @@
+pub mod convert;
+pub mod error;
+pub mod history;
+pub mod model;
+pub mod overlay_pdf;
+pub mod pdf_ops;
+pub mod pii;
+pub mod render;
+pub mod session;
+pub mod stamps;
+
+pub use error::{Result, SuperPdfError};
+pub use model::*;
+pub use session::WorkspaceSession;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    fn make_sample_png(path: &std::path::Path) {
+        let mut img = RgbImage::new(200, 120);
+        for p in img.pixels_mut() {
+            *p = Rgb([27, 40, 56]);
+        }
+        img.save_with_format(path, ImageFormat::Png).unwrap();
+    }
+
+    fn make_sample_docx(path: &std::path::Path) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>SuperPDF DOCX Test Document</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Applicant: Hong 890412-1234567 010-9876-5432</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+
+    fn make_sample_hwpx(path: &std::path::Path) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("Contents/section0.xml", opts).unwrap();
+        zip.write_all(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+  <hp:p><hp:run><hp:t>SuperPDF HWPX 한글 테스트 문서</hp:t></hp:run></hp:p>
+  <hp:p><hp:run><hp:t>성명: 홍길동 주민번호 890412-1234567 연락처 010-9876-5432</hp:t></hp:run></hp:p>
+</hs:sec>"#.as_bytes(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn test_end_to_end_ingest_merge_reorder_split_undo_and_export() {
+        let dir = tempdir().unwrap();
+        let png_path = dir.path().join("photo.png");
+        let docx_path = dir.path().join("sample.docx");
+        let hwpx_path = dir.path().join("brief.hwpx");
+        make_sample_png(&png_path);
+        make_sample_docx(&docx_path);
+        make_sample_hwpx(&hwpx_path);
+
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        // Use fast pure-Rust built-in converter in unit tests so tests never spawn external Office apps
+        session.set_prefer_native_com(false);
+
+        let snap = session
+            .ingest_files(&[png_path, docx_path, hwpx_path], DropTargetMode::MergeEnd)
+            .unwrap();
+        assert_eq!(snap.tabs.len(), 1);
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        assert_eq!(snap.tabs[0].pages.len(), 3);
+
+        // Reorder page 2 -> 0
+        let snap = session.reorder_page(&tab_id, 2, 0).unwrap();
+        assert_eq!(snap.tabs[0].pages[0].source_format, FileFormat::Hwpx);
+
+        // Rotate first page 90 deg
+        let first_node = snap.tabs[0].pages[0].node_id.clone();
+        let snap = session.rotate_pages(&tab_id, &[first_node.clone()], 90).unwrap();
+        assert_eq!(snap.tabs[0].pages[0].rotation, 90);
+
+        // Undo rotation
+        let snap = session.undo();
+        assert_eq!(snap.tabs[0].pages[0].rotation, 0);
+
+        // Redo rotation
+        let snap = session.redo();
+        assert_eq!(snap.tabs[0].pages[0].rotation, 90);
+
+        // Split after page 1 (index 0) -> 2 tabs!
+        let snap = session.split_at_page(&tab_id, 0).unwrap();
+        assert_eq!(snap.tabs.len(), 2);
+        assert_eq!(snap.tabs[0].pages.len(), 1);
+        assert_eq!(snap.tabs[1].pages.len(), 2);
+
+        // Export second tab (2 merged pages: PNG + DOCX)
+        let out_pdf = dir.path().join("merged_output.pdf");
+        let report = session
+            .export_tab(
+                &snap.tabs[1].id,
+                &ExportOptions {
+                    output_path: out_pdf.clone(),
+                    strip_metadata: true,
+                    normalize_a4: false,
+                    compression: CompressionPreset::Balanced,
+                    redact_dpi: 200,
+                    include_brief: true,
+                    corporate_footer: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.page_count, 2);
+        assert!(report.file_size_bytes > 500);
+        let (inspected_pages, _) = pdf_ops::inspect_pdf(&out_pdf).unwrap();
+        assert_eq!(inspected_pages, 2);
+    }
+
+    #[test]
+    fn test_korean_pii_detection() {
+        let sample = "성명: 홍길동\n주민번호: 890412-1234567\n연락처: 010-9876-5432\n이메일: test@cheong.in\n급여계좌: 110-421-889012";
+        let mut names = std::collections::HashMap::new();
+        let found = pii::scan_text_for_pii(sample, None, "node-1", 1, &mut names);
+        assert!(found.iter().any(|m| m.kind == PiiKind::Rrn));
+        assert!(found.iter().any(|m| m.kind == PiiKind::Phone));
+        assert!(found.iter().any(|m| m.kind == PiiKind::Email));
+        assert!(found.iter().any(|m| m.kind == PiiKind::BankAccount));
+        assert!(found.iter().any(|m| m.kind == PiiKind::KoreanName && m.mask_preview == "홍AA"));
+    }
+
+    #[test]
+    fn test_pdfium_render_and_true_redaction_erases_pii_permanently() {
+        let dir = tempdir().unwrap();
+        let hwpx_path = dir.path().join("sensitive_brief.hwpx");
+        make_sample_hwpx(&hwpx_path);
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        session.set_prefer_native_com(false);
+
+        if !session.capabilities().pdfium_available {
+            return;
+        }
+
+        let snap = session
+            .ingest_files(&[hwpx_path], DropTargetMode::NewTab)
+            .unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let node = &snap.tabs[0].pages[0];
+
+        // 1. Live PDFium PNG rendering
+        let pdf_path = session.resolve_source_pdf(&node.source_id).unwrap().to_path_buf();
+        let png = session
+            .renderer()
+            .render_page_png(&pdf_path, 0, 0, 600)
+            .unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(png.len() > 2000);
+
+        // 2. Exact coordinate PII scan via PDFium
+        let matches = session.scan_tab_pii(&tab_id).unwrap();
+        let rrn = matches
+            .iter()
+            .find(|m| m.kind == PiiKind::Rrn)
+            .expect("RRN should be detected in converted Korean HWPX PDF");
+        assert!(rrn.x_pct.is_some() && rrn.y_pct.is_some());
+
+        // 3. Apply True Redaction & export
+        session.apply_pii_layers(&tab_id, &matches, false).unwrap();
+        let out_pdf = dir.path().join("redacted_final.pdf");
+        let report = session
+            .export_tab(
+                &tab_id,
+                &ExportOptions {
+                    output_path: out_pdf.clone(),
+                    strip_metadata: true,
+                    normalize_a4: false,
+                    compression: CompressionPreset::Balanced,
+                    redact_dpi: 200,
+                    include_brief: true,
+                    corporate_footer: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.sanitized_pages, 1);
+
+        // 4. Verify exported PDF has ZERO recoverable trace of the redacted RRN text!
+        let extracted = session.renderer().extract_page_text_boxes(&out_pdf, 0).unwrap();
+        assert!(
+            !extracted.full_text.contains("890412-1234567"),
+            "Redacted RRN must not exist anywhere in exported PDF text!"
+        );
+    }
+
+    #[test]
+    fn test_image_a4_25mm_margin_and_fixed_evidence_stamp_export() {
+        // 1. Verify exact 2.5cm (25mm) margin math on A4 portrait preserving aspect ratio (2:1 wide image)
+        let (pw, ph, dx, dy, dw, dh) = convert::image_conv::compute_a4_fit(2000, 1000, 25.0);
+        assert!((pw - 595.2756).abs() < 0.05);
+        assert!((ph - 841.8898).abs() < 0.05);
+        let expected_margin_pt = convert::image_conv::mm_to_pt(25.0); // 70.866pt
+        assert!(dx >= expected_margin_pt - 0.1);
+        assert!(dy >= expected_margin_pt - 0.1);
+        assert!(pw - (dx + dw) >= expected_margin_pt - 0.1);
+        assert!(ph - (dy + dh) >= expected_margin_pt - 0.1);
+        // Aspect ratio preserved (2.0)
+        assert!(((dw / dh) - 2.0).abs() < 0.001);
+
+        // 2. Verify CDSS-style fixed right-center EvidenceStamp + CorporateFooter export
+        let dir = tempdir().unwrap();
+        let png_path = dir.path().join("receipt.png");
+        make_sample_png(&png_path);
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        session.set_prefer_native_com(false);
+
+        let snap = session.ingest_files(&[png_path], DropTargetMode::NewTab).unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let node_id = snap.tabs[0].pages[0].node_id.clone();
+
+        session
+            .place_evidence_stamp(
+                &tab_id,
+                &node_id,
+                "노".into(),
+                12,
+                Some("1".into()),
+                "#C81E1E".into(),
+                15.0,
+                5.0,
+                false,
+                false,
+            )
+            .unwrap();
+
+        let out_pdf = dir.path().join("stamped_a4.pdf");
+        let report = session
+            .export_tab(
+                &tab_id,
+                &ExportOptions {
+                    output_path: out_pdf.clone(),
+                    strip_metadata: true,
+                    normalize_a4: false,
+                    compression: CompressionPreset::Original,
+                    redact_dpi: 200,
+                    include_brief: true,
+                    corporate_footer: Some(CorporateFooter {
+                        enabled: true,
+                        firm_name: "노무법인 청인".into(),
+                        address: "인천광역시 미추홀구".into(),
+                        contact: "032-000-0000".into(),
+                        bottom_margin_mm: 25.0,
+                        apply_to_brief_only: false,
+                    }),
+                },
+            )
+            .unwrap();
+        assert_eq!(report.page_count, 1);
+
+        if session.capabilities().pdfium_available {
+            let ext = session.renderer().extract_page_text_boxes(&out_pdf, 0).unwrap();
+            assert!(
+                ext.full_text.contains("12"),
+                "Upright evidence number 12 should be embedded as vector text"
+            );
+            assert!(
+                ext.full_text.contains("청인"),
+                "Corporate footer text should be embedded as vector text"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sibling_folder_image_natural_navigation_and_bookmarks_toc() {
+        let dir = tempdir().unwrap();
+        let img1 = dir.path().join("photo1.png");
+        let img2 = dir.path().join("photo2.png");
+        let img10 = dir.path().join("photo10.png");
+        make_sample_png(&img1);
+        make_sample_png(&img2);
+        make_sample_png(&img10);
+
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        session.set_prefer_native_com(false);
+
+        let snap = session.ingest_files(&[img1], DropTargetMode::NewTab).unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let nav = snap.tabs[0].sibling_image_nav.as_ref().expect("sibling nav should be populated");
+        assert_eq!(nav.total_count, 3);
+        assert_eq!(nav.current_index, 0);
+
+        // Next -> photo2.png (NOT photo10.png thanks to natural sort!)
+        let snap = session.navigate_sibling_image(&tab_id, 1).unwrap();
+        assert_eq!(snap.tabs[0].title, "photo2.png");
+        assert_eq!(snap.tabs[0].sibling_image_nav.as_ref().unwrap().current_index, 1);
+
+        // Next -> photo10.png
+        let snap = session.navigate_sibling_image(&tab_id, 1).unwrap();
+        assert_eq!(snap.tabs[0].title, "photo10.png");
+
+        // Wrap forward -> photo1.png
+        let snap = session.navigate_sibling_image(&tab_id, 1).unwrap();
+        assert_eq!(snap.tabs[0].title, "photo1.png");
+
+        // Wrap backward -> photo10.png
+        let snap = session.navigate_sibling_image(&tab_id, -1).unwrap();
+        assert_eq!(snap.tabs[0].title, "photo10.png");
+
+        // Bookmarks / TOC returns at least the document header
+        let bms = session.get_tab_bookmarks(&tab_id).unwrap();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].page_number, 1);
+    }
+
+    #[test]
+    fn test_stamp_registration_white_bg_removal_and_pdf_stamping() {
+        let dir = tempdir().unwrap();
+        // Create a red circle seal on white paper background
+        let seal_path = dir.path().join("red_seal.png");
+        let mut img = RgbImage::new(100, 100);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let dx = x as f32 - 50.0;
+            let dy = y as f32 - 50.0;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > 30.0 && dist < 38.0 {
+                *p = Rgb([205, 30, 30]); // red seal ring
+            } else {
+                *p = Rgb([255, 255, 255]); // white paper bg
+            }
+        }
+        img.save_with_format(&seal_path, ImageFormat::Png).unwrap();
+
+        let doc_img = dir.path().join("page.png");
+        make_sample_png(&doc_img);
+
+        let mut session = WorkspaceSession::with_stamps_dir(
+            dir.path().join("cache"),
+            dir.path().join("stamps"),
+            &[],
+        );
+        session.set_prefer_native_com(false);
+
+        // Register stamp with white background removal
+        let reg = session
+            .register_stamp_from_file(&seal_path, Some("청인직인".into()), true, 24.0)
+            .unwrap();
+        assert_eq!(reg.name, "청인직인");
+        assert!(reg.width_px < 95 && reg.width_px > 60, "auto-trimmed cleanly");
+        assert_eq!(session.list_stamps().len(), 1);
+
+        // Verify corner pixel is now transparent (alpha == 0)
+        let saved_rgba = image::open(stamps::stamp_png_path(session.stamps_dir(), &reg.id))
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(saved_rgba.get_pixel(0, 0)[3], 0);
+
+        // Stamp onto a PDF page and export
+        let snap = session.ingest_files(&[doc_img], DropTargetMode::NewTab).unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let node_id = snap.tabs[0].pages[0].node_id.clone();
+
+        session
+            .add_layer(
+                &tab_id,
+                &node_id,
+                EditLayer::ImageStamp {
+                    id: "st-1".into(),
+                    stamp_id: reg.id.clone(),
+                    stamp_name: reg.name.clone(),
+                    x_pct: 0.7,
+                    y_pct: 0.75,
+                    w_pct: 0.12,
+                    h_pct: 0.09,
+                    opacity: 0.95,
+                },
+            )
+            .unwrap();
+
+        let out_pdf = dir.path().join("sealed.pdf");
+        let report = session
+            .export_tab(
+                &tab_id,
+                &ExportOptions {
+                    output_path: out_pdf.clone(),
+                    strip_metadata: true,
+                    normalize_a4: false,
+                    compression: CompressionPreset::Original,
+                    redact_dpi: 200,
+                    include_brief: true,
+                    corporate_footer: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.page_count, 1);
+        assert!(report.file_size_bytes > 800);
+
+        // Delete stamp cleanly
+        let rem = session.delete_stamp(&reg.id).unwrap();
+        assert!(rem.is_empty());
+    }
+}

@@ -1,0 +1,2786 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
+  import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+  import { api, isTauri, pageRenderUrl, stampImageUrl } from './lib/api';
+  import SettingsModal, { DEFAULT_SHORTCUTS, type AppSettings } from './lib/SettingsModal.svelte';
+  import StampModal from './lib/StampModal.svelte';
+  import type {
+    BookmarkItem,
+    CompressionPreset,
+    DocumentTab,
+    DragDropEventPayload,
+    EditLayer,
+    FileFormat,
+    PageNode,
+    PageRole,
+    PiiMatch,
+    RegisteredStamp,
+    SearchHit,
+    WorkspaceSnapshot,
+  } from './lib/types';
+
+  type RibbonTab = 'home' | 'edit' | 'view' | 'page' | 'comment' | 'security' | 'convert';
+  type NavPaneTab = 'pages' | 'bookmarks' | 'comments' | 'pii' | 'search';
+  type ViewMode = 'single' | 'two_page' | 'three_page' | 'continuous' | 'grid';
+  type CursorTool =
+    | 'hand'
+    | 'highlight'
+    | 'rect_outline'
+    | 'evidence_stamp'
+    | 'image_stamp'
+    | 'stamp'
+    | 'text_insert'
+    | 'sticky_note'
+    | 'true_redaction'
+    | 'visual_mosaic';
+
+  const SETTINGS_STORAGE_KEY = 'superpdf_settings_v3';
+
+  function defaultSettings(): AppSettings {
+    return {
+      toolbarIconPx: 20,
+      uiFontPx: 12,
+      imageMarginMm: 25,
+      preferNativeCom: true,
+      evidencePrefix: '노',
+      evidenceColor: '#C81E1E',
+      evidenceFontPt: 15,
+      evidenceRightMarginMm: 5,
+      corporateFooter: {
+        enabled: false,
+        firmName: '',
+        address: '',
+        contact: '',
+        bottomMarginMm: 25,
+        applyToBriefOnly: true,
+      },
+      stripMetadata: true,
+      normalizeA4: false,
+      compression: 'balanced',
+      maskChar: '*',
+      partialMasking: true,
+      dontAskDefaultViewer: false,
+      shortcuts: { ...DEFAULT_SHORTCUTS },
+    };
+  }
+
+  function loadSettings(): AppSettings {
+    const base = defaultSettings();
+    try {
+      const raw =
+        localStorage.getItem(SETTINGS_STORAGE_KEY) ??
+        localStorage.getItem('superdf_settings_v3') ??
+        localStorage.getItem('superpdf_settings_v2');
+      if (!raw) return base;
+      const parsed = JSON.parse(raw);
+      return {
+        ...base,
+        ...parsed,
+        corporateFooter: {
+          ...base.corporateFooter,
+          ...(parsed.corporateFooter ?? {}),
+        },
+        shortcuts: {
+          ...DEFAULT_SHORTCUTS,
+          ...(parsed.shortcuts ?? {}),
+        },
+      };
+    } catch {
+      return base;
+    }
+  }
+
+  let settings = $state<AppSettings>(loadSettings());
+
+  $effect(() => {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      // ignore
+    }
+  });
+
+  let snapshot = $state<WorkspaceSnapshot>({
+    tabs: [],
+    activeTabId: null,
+    canUndo: false,
+    canRedo: false,
+    capabilities: {
+      pdfiumAvailable: false,
+      hancomComAvailable: false,
+      wordComAvailable: false,
+      libreofficeAvailable: false,
+      koreanFontAvailable: true,
+      platform: 'windows',
+    },
+    lastStatus: null,
+  });
+
+  // ezPDF 3.0 Ribbon & Layout State
+  let ribbonTab = $state<RibbonTab>('home');
+  let ribbonCollapsed = $state(false);
+  let showFileMenu = $state(false);
+  let showNavPane = $state(true);
+  let navPaneTab = $state<NavPaneTab>('pages');
+  let showPageOptionsMenu = $state(false);
+  let showSettingsModal = $state(false);
+  let showStampModal = $state(false);
+  let showResetConfirm = $state(false);
+  let showDefaultViewerPrompt = $state(false);
+  let promptDontAsk = $state(false);
+  let promptRegistering = $state(false);
+
+  // Registered Seal / Stamp Library State
+  let registeredStamps = $state<RegisteredStamp[]>([]);
+  let selectedStampId = $state<string | null>(null);
+  let stampSizeMm = $state(24);
+  let stampOpacity = $state(0.92);
+  let stampHover = $state<{ nodeId: string; x: number; y: number } | null>(null);
+  let leftSearchInputEl = $state<HTMLInputElement | null>(null);
+
+  // Viewer State
+  let viewMode = $state<ViewMode>('single');
+  let cursorTool = $state<CursorTool>('hand');
+  let selectedPageIdx = $state(0);
+  let pageInputText = $state('0');
+  let zoomPct = $state(100);
+  let viewportWidthPx = $state(1040);
+
+  // Status & Toast
+  let busyMessage = $state<string | null>(null);
+  let toastMessage = $state<string | null>(null);
+  let toastError = $state(false);
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Smart Drop Overlay (Left Page Panel Drop = Direct Add, Right Canvas = Merge / New Tab)
+  let dropActive = $state(false);
+  let dropZoneHover = $state<'page_panel' | 'merge' | 'new_tab'>('merge');
+  let dropFileNames = $state<string[]>([]);
+
+  // Thumbnail drag-to-reorder & Ctrl+C/V copied page
+  let draggingIdx = $state<number | null>(null);
+  let dragOverIdx = $state<number | null>(null);
+  let copiedPageRef = $state<{ tabId: string; nodeId: string } | null>(null);
+
+  // Bookmarks / TOC & Search
+  let bookmarks = $state<BookmarkItem[]>([]);
+  let searchQuery = $state('');
+  let searchHits = $state<SearchHit[]>([]);
+  let searchHitCursor = $state(0);
+
+  // Range split & CDSS Brief/Evidence options
+  let rangeExpr = $state('');
+  let rangeKeepSource = $state(false);
+  let includeBrief = $state(true);
+
+  // CDSS Fixed Evidence Stamp Controls
+  let evNumber = $state(1);
+  let evSubNumber = $state('');
+  let evLocked = $state(false);
+  let evAppendMultiple = $state(false);
+  let evAutoEveryPage = $state(false);
+
+  // Annotation Options
+  let highlightColor = $state('#FEF08A');
+  let outlineColor = $state('#D9432B');
+  let freeStampText = $state('원본 대조필');
+  let insertTextVal = $state('검토 완료');
+  let mosaicBlockPx = $state(12);
+
+  // Local Korean PII Auto-Detection
+  let piiMatches = $state<PiiMatch[]>([]);
+  let scanningPii = $state(false);
+
+  // Interactive drawing rectangle
+  let drawTargetNodeId = $state<string | null>(null);
+  let drawStart = $state<{ x: number; y: number } | null>(null);
+  let drawCurrent = $state<{ x: number; y: number } | null>(null);
+
+  let extractedTextPreview = $state<string | null>(null);
+
+  const activeTab = $derived<DocumentTab | null>(
+    snapshot.tabs.find((t) => t.id === snapshot.activeTabId) ?? snapshot.tabs[0] ?? null,
+  );
+
+  const activePage = $derived<PageNode | null>(
+    activeTab && activeTab.pages.length > 0
+      ? activeTab.pages[Math.min(selectedPageIdx, activeTab.pages.length - 1)]
+      : null,
+  );
+
+  const briefCount = $derived(
+    activeTab ? activeTab.pages.filter((p) => p.role === 'brief').length : 0,
+  );
+
+  const exportablePageCount = $derived(
+    activeTab ? activeTab.pages.filter((p) => includeBrief || p.role !== 'brief').length : 0,
+  );
+
+  const totalLayersCount = $derived(
+    activeTab ? activeTab.pages.reduce((sum, p) => sum + p.layers.length, 0) : 0,
+  );
+
+  const selectedStamp = $derived<RegisteredStamp | null>(
+    registeredStamps.find((s) => s.id === selectedStampId) ?? registeredStamps[0] ?? null,
+  );
+
+  // Responsive multi-page sizing (1-up, 2-up, 3-up on a single screen!)
+  const singlePageWidthPx = $derived(Math.round(660 * (zoomPct / 100)));
+  const twoPageWidthPx = $derived(
+    Math.max(220, Math.round(((viewportWidthPx - 80) / 2) * (zoomPct / 100))),
+  );
+  const threePageWidthPx = $derived(
+    Math.max(170, Math.round(((viewportWidthPx - 96) / 3) * (zoomPct / 100))),
+  );
+
+  const spreadPairs = $derived.by(() => {
+    if (!activeTab) return [] as Array<Array<{ page: PageNode; idx: number }>>;
+    const rows: Array<Array<{ page: PageNode; idx: number }>> = [];
+    for (let i = 0; i < activeTab.pages.length; i += 2) {
+      const row = [{ page: activeTab.pages[i], idx: i }];
+      if (activeTab.pages[i + 1]) row.push({ page: activeTab.pages[i + 1], idx: i + 1 });
+      rows.push(row);
+    }
+    return rows;
+  });
+
+  const tripleRows = $derived.by(() => {
+    if (!activeTab) return [] as Array<Array<{ page: PageNode; idx: number }>>;
+    const rows: Array<Array<{ page: PageNode; idx: number }>> = [];
+    for (let i = 0; i < activeTab.pages.length; i += 3) {
+      const row = [{ page: activeTab.pages[i], idx: i }];
+      if (activeTab.pages[i + 1]) row.push({ page: activeTab.pages[i + 1], idx: i + 1 });
+      if (activeTab.pages[i + 2]) row.push({ page: activeTab.pages[i + 2], idx: i + 2 });
+      rows.push(row);
+    }
+    return rows;
+  });
+
+  const piiKindsPresent = $derived.by(() => {
+    const map = new Map<string, { label: string; total: number; enabled: number }>();
+    for (const m of piiMatches) {
+      const cur = map.get(m.kind) ?? { label: m.kindLabel, total: 0, enabled: 0 };
+      cur.total += 1;
+      if (m.enabled) cur.enabled += 1;
+      map.set(m.kind, cur);
+    }
+    return Array.from(map.entries()).map(([kind, info]) => ({ kind, ...info }));
+  });
+
+  $effect(() => {
+    pageInputText = String(activeTab && activeTab.pages.length > 0 ? selectedPageIdx + 1 : 0);
+  });
+
+  // Auto-load PDF bookmarks / document TOC whenever active tab or page count changes
+  $effect(() => {
+    const tabId = activeTab?.id;
+    const pageCount = activeTab?.pages.length ?? 0;
+    if (!tabId || pageCount === 0 || !isTauri()) {
+      bookmarks = [];
+      return;
+    }
+    api
+      .getTabBookmarks(tabId)
+      .then((bms) => {
+        if (activeTab?.id === tabId) bookmarks = bms;
+      })
+      .catch(() => {
+        bookmarks = [];
+      });
+  });
+
+  function notify(msg: string, isError = false) {
+    toastMessage = msg;
+    toastError = isError;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastMessage = null;
+    }, 3600);
+  }
+
+  function applySnapshot(next: WorkspaceSnapshot, customToast?: string) {
+    snapshot = next;
+    const tab = snapshot.tabs.find((t) => t.id === snapshot.activeTabId) ?? snapshot.tabs[0];
+    if (tab && tab.pages.length > 0) {
+      selectedPageIdx = Math.min(selectedPageIdx, tab.pages.length - 1);
+    } else {
+      selectedPageIdx = 0;
+    }
+    if (customToast) {
+      notify(customToast);
+    } else if (next.lastStatus) {
+      notify(next.lastStatus);
+    }
+  }
+
+  async function syncBackendSettings() {
+    if (!isTauri()) return;
+    await api.setPreferNativeCom(settings.preferNativeCom).catch(() => {});
+    await api.setImageMarginMm(settings.imageMarginMm).catch(() => {});
+  }
+
+  function resetAllSettings() {
+    settings = defaultSettings();
+    void syncBackendSettings();
+    notify('모든 설정과 단축키를 기본값으로 복원했습니다.');
+  }
+
+  async function runBusy<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
+    busyMessage = label;
+    try {
+      return await fn();
+    } catch (e) {
+      notify(String(e), true);
+      return null;
+    } finally {
+      busyMessage = null;
+    }
+  }
+
+  function jumpToPage(oneBased: number) {
+    if (!activeTab || activeTab.pages.length === 0) return;
+    selectedPageIdx = Math.max(0, Math.min(activeTab.pages.length - 1, oneBased - 1));
+    if (viewMode === 'grid') viewMode = 'single';
+  }
+
+  function commitPageInput() {
+    const parsed = parseInt(pageInputText, 10);
+    if (!Number.isNaN(parsed)) {
+      jumpToPage(parsed);
+    } else {
+      pageInputText = String(selectedPageIdx + 1);
+    }
+  }
+
+  function selectCursorTool(tool: CursorTool) {
+    cursorTool = tool;
+    if (tool !== 'image_stamp') {
+      stampHover = null;
+    }
+    if (tool !== 'hand' && viewMode === 'grid') {
+      viewMode = 'single';
+    }
+  }
+
+  function openNavPanel(tab: NavPaneTab) {
+    showNavPane = true;
+    navPaneTab = tab;
+    if (tab === 'search') {
+      setTimeout(() => leftSearchInputEl?.focus(), 30);
+    } else if (tab === 'pii' && activeTab && piiMatches.length === 0 && !scanningPii) {
+      void handleScanPii();
+    }
+  }
+
+  function activateStampTool() {
+    if (registeredStamps.length === 0) {
+      showStampModal = true;
+      return;
+    }
+    if (!selectedStampId && registeredStamps[0]) {
+      selectedStampId = registeredStamps[0].id;
+      stampSizeMm = registeredStamps[0].defaultSizeMm;
+    }
+    selectCursorTool('image_stamp');
+  }
+
+  function startStampingWith(stamp: RegisteredStamp) {
+    selectedStampId = stamp.id;
+    stampSizeMm = stamp.defaultSizeMm;
+    selectCursorTool('image_stamp');
+    notify(`"${stamp.name}" 도장 날인 모드 — 페이지의 원하는 위치를 클릭하세요.`);
+  }
+
+  function computeImageStampNormSize(
+    page: PageNode,
+    stamp: RegisteredStamp,
+    sizeMm: number,
+  ): { wPct: number; hPct: number } {
+    const maxPt = (Math.max(8, sizeMm) * 72) / 25.4;
+    const aspect = stamp.widthPx / Math.max(1, stamp.heightPx);
+    const wPt = aspect >= 1 ? maxPt : maxPt * aspect;
+    const hPt = aspect >= 1 ? maxPt / aspect : maxPt;
+    return {
+      wPct: Math.min(0.9, wPt / Math.max(1, page.widthPt)),
+      hPct: Math.min(0.9, hPt / Math.max(1, page.heightPt)),
+    };
+  }
+
+  async function placeImageStampAt(page: PageNode, cx: number, cy: number) {
+    if (!activeTab || !selectedStamp) return;
+    const { wPct, hPct } = computeImageStampNormSize(page, selectedStamp, stampSizeMm);
+    const xPct = Math.max(0, Math.min(1 - wPct, cx - wPct / 2));
+    const yPct = Math.max(0, Math.min(1 - hPct, cy - hPct / 2));
+    const layer: EditLayer = {
+      kind: 'image_stamp',
+      id: crypto.randomUUID(),
+      stamp_id: selectedStamp.id,
+      stamp_name: selectedStamp.name,
+      x_pct: xPct,
+      y_pct: yPct,
+      w_pct: wPct,
+      h_pct: hPct,
+      opacity: stampOpacity,
+    };
+    const next = await api.addLayer(activeTab.id, page.nodeId, layer).catch((err) => {
+      notify(String(err), true);
+      return null;
+    });
+    if (next) applySnapshot(next, `"${selectedStamp.name}" 도장을 날인했습니다.`);
+  }
+
+  function matchesShortcut(e: KeyboardEvent, combo: string): boolean {
+    if (!combo) return false;
+    const parts = combo.split('+').map((p) => p.trim().toLowerCase());
+    const needCtrl = parts.includes('ctrl');
+    const needAlt = parts.includes('alt');
+    const needShift = parts.includes('shift');
+    const mainKey = parts.find((p) => !['ctrl', 'alt', 'shift'].includes(p)) ?? '';
+
+    if ((e.ctrlKey || e.metaKey) !== needCtrl) return false;
+    if (e.altKey !== needAlt) return false;
+    if (e.shiftKey !== needShift) return false;
+
+    if (mainKey === ',') return e.key === ',' || e.code === 'Comma';
+    if (mainKey === '.') return e.key === '.' || e.code === 'Period';
+    if (mainKey === 'space') return e.key === ' ';
+    if (mainKey === 'delete') return e.key === 'Delete';
+    return e.key.toLowerCase() === mainKey;
+  }
+
+  function evidenceTokens(prefix: string, num: number, sub: string | null): string[] {
+    const tokens: string[] = [];
+    const p = prefix.trim();
+    for (const ch of p) {
+      if (ch.trim()) tokens.push(ch);
+    }
+    const cleanSub = sub?.trim() || '';
+    if (p === '첨부') {
+      tokens.push(String(num));
+      if (cleanSub) {
+        tokens.push('-');
+        tokens.push(cleanSub);
+      }
+    } else {
+      tokens.push('제', String(num), '호', '증');
+      if (cleanSub) {
+        tokens.push('의', cleanSub);
+      }
+    }
+    return tokens;
+  }
+
+  function evidenceShortText(prefix: string, num: number, sub: string | null): string {
+    const p = prefix.trim();
+    const s = sub?.trim();
+    if (p === '첨부') return s ? `첨부 ${num}-${s}` : `첨부 ${num}`;
+    return s ? `${p} 제${num}호증의 ${s}` : `${p} 제${num}호증`;
+  }
+
+  function pageFirstEvidenceBadge(page: PageNode): string | null {
+    const ev = page.layers.find((l) => l.kind === 'evidence_stamp');
+    if (ev && ev.kind === 'evidence_stamp') {
+      return evidenceShortText(ev.prefix, ev.number, ev.sub_number);
+    }
+    return null;
+  }
+
+  function shouldShowFooterOnPage(page: PageNode): boolean {
+    const f = settings.corporateFooter;
+    if (!f.enabled) return false;
+    if (!f.firmName.trim() && !f.address.trim() && !f.contact.trim()) return false;
+    return !f.applyToBriefOnly || page.role === 'brief';
+  }
+
+  async function stampEvidenceFixedOnPage(nodeId: string) {
+    if (!activeTab) return;
+    const next = await api
+      .placeEvidenceStamp({
+        tabId: activeTab.id,
+        nodeId,
+        prefix: settings.evidencePrefix,
+        number: Math.max(1, Number(evNumber) || 1),
+        subNumber: evSubNumber.trim() || null,
+        colorHex: settings.evidenceColor,
+        fontSizePt: settings.evidenceFontPt,
+        rightMarginMm: settings.evidenceRightMarginMm,
+        locked: evLocked,
+        appendMultiple: evAppendMultiple,
+      })
+      .catch((e) => {
+        notify(String(e), true);
+        return null;
+      });
+    if (next) {
+      applySnapshot(next);
+      if (!evAppendMultiple && !evSubNumber.trim()) {
+        evNumber = Math.max(1, Number(evNumber) || 1) + 1;
+      }
+    }
+  }
+
+  async function handleAutoNumberEvidence() {
+    if (!activeTab) return;
+    const next = await api
+      .autoNumberEvidence({
+        tabId: activeTab.id,
+        prefix: settings.evidencePrefix,
+        startNumber: Math.max(1, Number(evNumber) || 1),
+        colorHex: settings.evidenceColor,
+        fontSizePt: settings.evidenceFontPt,
+        rightMarginMm: settings.evidenceRightMarginMm,
+        everyPage: evAutoEveryPage,
+      })
+      .catch((e) => {
+        notify(String(e), true);
+        return null;
+      });
+    if (next) applySnapshot(next);
+  }
+
+  async function handleNavigateSiblingImage(delta: number) {
+    if (!activeTab || !activeTab.siblingImageNav) return;
+    const next = await api.navigateSiblingImage(activeTab.id, delta).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function handleCloseActiveTab() {
+    if (!activeTab) return;
+    const next = await api.closeTab(activeTab.id).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function cycleTab(delta: number) {
+    if (snapshot.tabs.length < 2) return;
+    const cur = snapshot.tabs.findIndex((t) => t.id === activeTab?.id);
+    const nextIdx = (cur + delta + snapshot.tabs.length) % snapshot.tabs.length;
+    const next = await api.setActiveTab(snapshot.tabs[nextIdx].id).catch(() => null);
+    if (next) applySnapshot(next);
+  }
+
+  async function setActivePageRole(role: PageRole) {
+    if (!activeTab || !activePage) return;
+    const next = await api.setPagesRole(activeTab.id, [activePage.nodeId], role).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function copyCurrentPageImageToClipboard() {
+    if (!activeTab || !activePage || !isTauri()) return;
+    try {
+      const dataUrl = await api.renderPagePngBase64(activeTab.id, activePage.nodeId, 1240);
+      const res = await fetch(dataUrl);
+      const blob = await res.blob();
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      notify(`${selectedPageIdx + 1}페이지 이미지를 클립보드에 복사했습니다.`);
+    } catch (e) {
+      notify(`이미지 클립보드 복사 실패: ${e}`, true);
+    }
+  }
+
+  async function pickAndIngestFiles(
+    targetMode: 'merge_end' | 'new_tab' = 'merge_end',
+    filterPreset: 'all' | 'hwp' | 'docx' | 'image' = 'all',
+  ) {
+    showFileMenu = false;
+    if (!isTauri()) {
+      notify('데스크톱 앱(Tauri) 환경에서 파일 선택이 활성화됩니다.');
+      return;
+    }
+    const filters =
+      filterPreset === 'hwp'
+        ? [{ name: '한글 문서 (HWP / HWPX)', extensions: ['hwp', 'hwpx'] }]
+        : filterPreset === 'docx'
+          ? [{ name: 'Word 문서 (DOCX)', extensions: ['docx'] }]
+          : filterPreset === 'image'
+            ? [{ name: '이미지 파일', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'tif', 'tiff'] }]
+            : [
+                {
+                  name: '지원 문서 및 이미지',
+                  extensions: [
+                    'pdf',
+                    'png',
+                    'jpg',
+                    'jpeg',
+                    'webp',
+                    'bmp',
+                    'gif',
+                    'tif',
+                    'tiff',
+                    'hwp',
+                    'hwpx',
+                    'docx',
+                  ],
+                },
+              ];
+
+    const selected = await openDialog({
+      multiple: true,
+      title: 'PDF · 이미지 · HWP · HWPX · DOCX 파일 열기',
+      filters,
+    });
+    if (!selected) return;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    if (paths.length === 0) return;
+
+    const next = await runBusy(`${paths.length}개 파일 변환 및 불러오는 중...`, () =>
+      api.ingestFiles(paths, targetMode),
+    );
+    if (next) applySnapshot(next);
+  }
+
+  async function handleExportPdf() {
+    showFileMenu = false;
+    if (!activeTab || exportablePageCount === 0 || !isTauri()) return;
+
+    const savePath = await saveDialog({
+      title: 'PDF 저장 / 내보내기',
+      defaultPath: activeTab.title.toLowerCase().endsWith('.pdf')
+        ? activeTab.title
+        : `${activeTab.title.replace(/\.[^.]+$/, '')}.pdf`,
+      filters: [{ name: 'PDF 문서', extensions: ['pdf'] }],
+    });
+    if (!savePath) return;
+
+    const report = await runBusy('PDF 병합·증거번호 벡터 합성·보안 저장 중...', () =>
+      api.exportTab(activeTab.id, {
+        outputPath: savePath,
+        stripMetadata: settings.stripMetadata,
+        normalizeA4: settings.normalizeA4,
+        compression: settings.compression,
+        redactDpi: 300,
+        includeBrief,
+        corporateFooter: settings.corporateFooter.enabled ? settings.corporateFooter : null,
+      }),
+    );
+    if (report) {
+      const kb = (report.fileSizeBytes / 1024).toFixed(1);
+      notify(
+        `저장 완료 (${report.pageCount}p · ${kb} KB · ${report.elapsedMs}ms${
+          report.sanitizedPages > 0 ? ` · 영구삭제 ${report.sanitizedPages}p` : ''
+        })`,
+      );
+    }
+  }
+
+  async function handleExportPngs() {
+    showFileMenu = false;
+    if (!activeTab || activeTab.pages.length === 0 || !isTauri()) return;
+    const outDir = await openDialog({ directory: true, title: 'PNG 이미지를 저장할 폴더 선택' });
+    if (!outDir || Array.isArray(outDir)) return;
+    const files = await runBusy('전체 페이지 고해상도 PNG 변환 중...', () =>
+      api.exportTabPngs(activeTab.id, outDir, 1654),
+    );
+    if (files) notify(`${files.length}개 PNG 이미지 저장 완료`);
+  }
+
+  async function handleExtractText() {
+    showFileMenu = false;
+    if (!activeTab || activeTab.pages.length === 0 || !isTauri()) return;
+    const text = await runBusy('문서 본문 텍스트 추출 중...', () =>
+      api.extractTabText(activeTab.id),
+    );
+    if (text !== null) {
+      extractedTextPreview = text || '(추출된 텍스트가 없습니다)';
+    }
+  }
+
+  async function handleRotate(nodeId: string, delta = 90) {
+    if (!activeTab) return;
+    const next = await api.rotatePages(activeTab.id, [nodeId], delta).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function handleRotateAll(delta = 90) {
+    showPageOptionsMenu = false;
+    if (!activeTab || activeTab.pages.length === 0) return;
+    const ids = activeTab.pages.map((p) => p.nodeId);
+    const next = await api.rotatePages(activeTab.id, ids, delta).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function handleDelete(nodeId: string) {
+    if (!activeTab) return;
+    const next = await api.deletePages(activeTab.id, [nodeId]).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function handleDuplicate(nodeId: string) {
+    if (!activeTab) return;
+    const next = await api.duplicatePages(activeTab.id, [nodeId]).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function handleReversePages() {
+    showPageOptionsMenu = false;
+    if (!activeTab) return;
+    const next = await api.reversePages(activeTab.id).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function handleSplitAfter(idx: number) {
+    if (!activeTab) return;
+    const next = await api.splitAtPage(activeTab.id, idx).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function handleRangeSplit() {
+    if (!activeTab || !rangeExpr.trim()) return;
+    const next = await api
+      .splitByRange(activeTab.id, rangeExpr.trim(), rangeKeepSource)
+      .catch((e) => {
+        notify(String(e), true);
+        return null;
+      });
+    if (next) {
+      rangeExpr = '';
+      applySnapshot(next);
+    }
+  }
+
+  async function runSearch(direction: 'first' | 'next' | 'prev' = 'first') {
+    if (!activeTab || !searchQuery.trim()) {
+      searchHits = [];
+      return;
+    }
+    if (direction === 'first' || searchHits.length === 0) {
+      const hits = await api.searchTabText(activeTab.id, searchQuery.trim()).catch((e) => {
+        notify(String(e), true);
+        return [] as SearchHit[];
+      });
+      searchHits = hits;
+      searchHitCursor = 0;
+      if (hits.length > 0) {
+        jumpToPage(hits[0].pageNumber);
+        showNavPane = true;
+        navPaneTab = 'search';
+        notify(`"${searchQuery.trim()}" 검색 결과: ${hits.length}개 페이지 일치`);
+      } else {
+        notify(`"${searchQuery.trim()}" 검색 결과가 없습니다.`);
+      }
+      return;
+    }
+    if (direction === 'next') {
+      searchHitCursor = (searchHitCursor + 1) % searchHits.length;
+    } else {
+      searchHitCursor = (searchHitCursor - 1 + searchHits.length) % searchHits.length;
+    }
+    jumpToPage(searchHits[searchHitCursor].pageNumber);
+  }
+
+  async function handleScanPii() {
+    if (!activeTab) return;
+    scanningPii = true;
+    showNavPane = true;
+    navPaneTab = 'pii';
+    try {
+      const found = await api.scanTabPii(activeTab.id);
+      piiMatches = found.map((m) => ({
+        ...m,
+        maskPreview: settings.partialMasking
+          ? m.maskPreview.replaceAll('*', settings.maskChar)
+          : settings.maskChar.repeat(Math.max(3, m.value.length)),
+      }));
+      notify(
+        piiMatches.length > 0
+          ? `로컬 분석 완료: 개인정보 ${piiMatches.length}건 탐지됨`
+          : '탐지된 개인정보 패턴이 없습니다.',
+      );
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      scanningPii = false;
+    }
+  }
+
+  function togglePiiKindAll(kind: string) {
+    const group = piiMatches.filter((m) => m.kind === kind);
+    const anyOff = group.some((m) => !m.enabled);
+    piiMatches = piiMatches.map((m) => (m.kind === kind ? { ...m, enabled: anyOff } : m));
+  }
+
+  function toggleSamePiiValue(value: string) {
+    const group = piiMatches.filter((m) => m.value === value);
+    const anyOff = group.some((m) => !m.enabled);
+    piiMatches = piiMatches.map((m) => (m.value === value ? { ...m, enabled: anyOff } : m));
+    notify(`"${value}" 동일 항목 ${group.length}건 일괄 ${anyOff ? '포함' : '제외'}`);
+  }
+
+  async function handleApplyPii(useMosaic: boolean) {
+    if (!activeTab || piiMatches.length === 0) return;
+    const next = await api.applyPiiLayers(activeTab.id, piiMatches, useMosaic).catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function handleUndo() {
+    if (!snapshot.canUndo) return;
+    applySnapshot(await api.undo());
+  }
+
+  async function handleRedo() {
+    if (!snapshot.canRedo) return;
+    applySnapshot(await api.redo());
+  }
+
+  // Try Win32 CF_HDROP Explorer clipboard first (HWP/HWPX/DOCX/PDF/Image files copied in Explorer!)
+  async function tryPasteFromOsExplorerClipboard(): Promise<boolean> {
+    if (!isTauri()) return false;
+    try {
+      const next = await api.pasteOsClipboardFiles('merge_end');
+      if (next) {
+        applySnapshot(next);
+        return true;
+      }
+    } catch (e) {
+      notify(String(e), true);
+      return true;
+    }
+    return false;
+  }
+
+  // Thumbnail drag reorder
+  function onThumbDragStart(e: DragEvent, idx: number) {
+    draggingIdx = idx;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', String(idx));
+    }
+  }
+
+  async function onThumbDrop(e: DragEvent, targetIdx: number) {
+    e.preventDefault();
+    const from = draggingIdx;
+    draggingIdx = null;
+    dragOverIdx = null;
+    if (from === null || from === targetIdx || !activeTab) return;
+    const next = await api.reorderPage(activeTab.id, from, targetIdx).catch((err) => {
+      notify(String(err), true);
+      return null;
+    });
+    if (next) {
+      selectedPageIdx = targetIdx;
+      applySnapshot(next);
+    }
+  }
+
+  // Interactive page drawing & FIXED evidence stamp placement
+  function toNormalizedCoords(e: MouseEvent, el: HTMLElement): { x: number; y: number } {
+    const rect = el.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+    };
+  }
+
+  function onPageMouseDown(e: MouseEvent, page: PageNode, pageIdx: number) {
+    selectedPageIdx = pageIdx;
+    if (!activeTab || cursorTool === 'hand') return;
+
+    if (cursorTool === 'evidence_stamp') {
+      void stampEvidenceFixedOnPage(page.nodeId);
+      return;
+    }
+
+    const target = e.currentTarget as HTMLElement;
+    const pt = toNormalizedCoords(e, target);
+
+    if (cursorTool === 'image_stamp') {
+      if (!selectedStamp) {
+        showStampModal = true;
+        return;
+      }
+      void placeImageStampAt(page, pt.x, pt.y);
+      return;
+    }
+
+    if (cursorTool === 'stamp' || cursorTool === 'text_insert' || cursorTool === 'sticky_note') {
+      void placeClickLayer(page.nodeId, pt.x, pt.y);
+      return;
+    }
+    drawTargetNodeId = page.nodeId;
+    drawStart = pt;
+    drawCurrent = pt;
+  }
+
+  function onPageMouseMove(e: MouseEvent, page: PageNode) {
+    if (cursorTool === 'image_stamp') {
+      const target = e.currentTarget as HTMLElement;
+      const pt = toNormalizedCoords(e, target);
+      stampHover = { nodeId: page.nodeId, x: pt.x, y: pt.y };
+      return;
+    }
+    if (!drawStart || drawTargetNodeId !== page.nodeId) return;
+    const target = e.currentTarget as HTMLElement;
+    drawCurrent = toNormalizedCoords(e, target);
+  }
+
+  async function onPageMouseUp(page: PageNode) {
+    if (!drawStart || !drawCurrent || drawTargetNodeId !== page.nodeId || !activeTab) {
+      drawStart = null;
+      drawCurrent = null;
+      drawTargetNodeId = null;
+      return;
+    }
+    const x = Math.min(drawStart.x, drawCurrent.x);
+    const y = Math.min(drawStart.y, drawCurrent.y);
+    const w = Math.abs(drawCurrent.x - drawStart.x);
+    const h = Math.abs(drawCurrent.y - drawStart.y);
+    drawStart = null;
+    drawCurrent = null;
+    drawTargetNodeId = null;
+
+    if (w < 0.012 || h < 0.008) return;
+
+    const id = crypto.randomUUID();
+    let layer: EditLayer;
+    if (cursorTool === 'visual_mosaic') {
+      layer = { kind: 'visual_mosaic', id, x_pct: x, y_pct: y, w_pct: w, h_pct: h, block_px: mosaicBlockPx };
+    } else if (cursorTool === 'true_redaction') {
+      layer = {
+        kind: 'true_redaction',
+        id,
+        x_pct: x,
+        y_pct: y,
+        w_pct: w,
+        h_pct: h,
+        fill_hex: '#0F172A',
+        replacement_label: null,
+      };
+    } else if (cursorTool === 'rect_outline') {
+      layer = {
+        kind: 'rect_outline',
+        id,
+        x_pct: x,
+        y_pct: y,
+        w_pct: w,
+        h_pct: h,
+        color_hex: outlineColor,
+        stroke_pt: 2.0,
+      };
+    } else {
+      layer = {
+        kind: 'highlight',
+        id,
+        x_pct: x,
+        y_pct: y,
+        w_pct: w,
+        h_pct: h,
+        color_hex: highlightColor,
+        opacity: 0.42,
+      };
+    }
+
+    const next = await api.addLayer(activeTab.id, page.nodeId, layer).catch((err) => {
+      notify(String(err), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function placeClickLayer(nodeId: string, x: number, y: number) {
+    if (!activeTab) return;
+    const id = crypto.randomUUID();
+    let layer: EditLayer;
+    if (cursorTool === 'stamp') {
+      layer = {
+        kind: 'stamp',
+        id,
+        x_pct: Math.min(0.8, x),
+        y_pct: Math.min(0.88, y),
+        w_pct: 0.19,
+        h_pct: 0.06,
+        label: freeStampText.trim() || '원본 대조필',
+        color_hex: settings.evidenceColor,
+        vertical: false,
+      };
+    } else if (cursorTool === 'sticky_note') {
+      layer = {
+        kind: 'sticky_note',
+        id,
+        x_pct: Math.min(0.75, x),
+        y_pct: Math.min(0.88, y),
+        text: insertTextVal.trim() || '검토 메모',
+      };
+    } else {
+      layer = {
+        kind: 'text_insert',
+        id,
+        x_pct: Math.min(0.75, x),
+        y_pct: Math.min(0.92, y),
+        w_pct: 0.25,
+        text: insertTextVal.trim() || '새 텍스트',
+        font_size_pt: 12,
+        color_hex: '#1E293B',
+      };
+    }
+    const next = await api.addLayer(activeTab.id, nodeId, layer).catch((err) => {
+      notify(String(err), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  async function removeLayer(nodeId: string, layerId: string) {
+    if (!activeTab) return;
+    const next = await api.removeLayer(activeTab.id, nodeId, layerId).catch((err) => {
+      notify(String(err), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
+  }
+
+  function formatShortName(fmt: FileFormat): string {
+    return fmt === 'IMAGE' ? 'IMG' : fmt;
+  }
+
+  function layerLabel(layer: EditLayer): string {
+    switch (layer.kind) {
+      case 'evidence_stamp':
+        return `🔖 ${evidenceShortText(layer.prefix, layer.number, layer.sub_number)}${layer.locked ? ' 🔒' : ''}`;
+      case 'highlight':
+        return '🖍 형광펜';
+      case 'rect_outline':
+        return '▭ 강조 테두리';
+      case 'stamp':
+        return `🏷 도장 (${layer.label})`;
+      case 'image_stamp':
+        return `🔴 도장 (${layer.stamp_name})`;
+      case 'text_insert':
+        return `T 텍스트 (${layer.text})`;
+      case 'sticky_note':
+        return `📝 메모 (${layer.text})`;
+      case 'visual_mosaic':
+        return '▒ 모자이크';
+      case 'true_redaction':
+        return '■ 영구 가림';
+    }
+  }
+
+  onMount(() => {
+    let unlistenDrag: (() => void) | null = null;
+
+    if (isTauri()) {
+      api.getSnapshot().then((s) => (snapshot = s)).catch(() => {});
+      api
+        .listStamps()
+        .then((list) => {
+          registeredStamps = list;
+          if (list.length > 0 && !selectedStampId) {
+            selectedStampId = list[0].id;
+            stampSizeMm = list[0].defaultSizeMm;
+          }
+        })
+        .catch(() => {});
+      void syncBackendSettings();
+
+      // Ask on startup if SuperPDF is not yet registered as a Windows default viewer
+      if (!settings.dontAskDefaultViewer) {
+        api
+          .isDefaultViewerRegistered()
+          .then((registered) => {
+            if (!registered && !settings.dontAskDefaultViewer) {
+              promptDontAsk = false;
+              showDefaultViewerPrompt = true;
+            }
+          })
+          .catch(() => {});
+      }
+
+      listen<DragDropEventPayload>('superpdf://drag-drop', async (event) => {
+        const p = event.payload;
+        const dpr = window.devicePixelRatio || 1;
+        const cssX = p.x / dpr;
+        const cssY = p.y / dpr;
+        const overLeftPagePanel = showNavPane && cssX < 256;
+
+        if (p.kind === 'enter') {
+          dropActive = true;
+          dropFileNames = p.paths.map((fp) => fp.split(/[\\/]/).pop() ?? fp);
+          dropZoneHover = overLeftPagePanel
+            ? 'page_panel'
+            : cssY < window.innerHeight * 0.56
+              ? 'merge'
+              : 'new_tab';
+        } else if (p.kind === 'over') {
+          dropActive = true;
+          dropZoneHover = overLeftPagePanel
+            ? 'page_panel'
+            : cssY < window.innerHeight * 0.56
+              ? 'merge'
+              : 'new_tab';
+        } else if (p.kind === 'leave') {
+          dropActive = false;
+        } else if (p.kind === 'drop') {
+          // Dropping onto left page panel ALWAYS appends pages into the active document!
+          const targetMode =
+            overLeftPagePanel || !activeTab || cssY < window.innerHeight * 0.56
+              ? 'merge_end'
+              : 'new_tab';
+          dropActive = false;
+          if (p.paths.length > 0) {
+            const next = await runBusy(`${p.paths.length}개 파일 자동 변환·페이지 추가 중...`, () =>
+              api.ingestFiles(p.paths, targetMode),
+            );
+            if (next) applySnapshot(next);
+          }
+        }
+      }).then((fn) => {
+        unlistenDrag = fn;
+      });
+    }
+
+    const onKeyDown = async (e: KeyboardEvent) => {
+      if (showSettingsModal) return; // SettingsModal handles its own recording/ESC
+      if (showStampModal) {
+        if (e.key === 'Escape') showStampModal = false;
+        return;
+      }
+
+      const sc = settings.shortcuts;
+
+      if (matchesShortcut(e, sc.openSettings)) {
+        e.preventDefault();
+        showSettingsModal = true;
+        showFileMenu = false;
+        return;
+      }
+
+      if (matchesShortcut(e, sc.quitApp)) {
+        e.preventDefault();
+        if (isTauri()) void api.quitApp();
+        return;
+      }
+
+      if (matchesShortcut(e, sc.closeTab)) {
+        e.preventDefault();
+        void handleCloseActiveTab();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Tab') {
+        e.preventDefault();
+        void cycleTab(e.shiftKey ? -1 : 1);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        showFileMenu = false;
+        showPageOptionsMenu = false;
+        showResetConfirm = false;
+        showDefaultViewerPrompt = false;
+        showStampModal = false;
+        cursorTool = 'hand';
+        stampHover = null;
+        return;
+      }
+
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      // Ctrl+V for Windows Explorer copied HWP/HWPX/DOCX/PDF/Image files (CF_HDROP!)
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        const handledExplorerFiles = await tryPasteFromOsExplorerClipboard();
+        if (handledExplorerFiles) {
+          e.preventDefault();
+          return;
+        }
+        // Otherwise let browser `paste` event fire for screenshots or copied internal page
+        return;
+      }
+
+      if (matchesShortcut(e, sc.openFile)) {
+        e.preventDefault();
+        void pickAndIngestFiles('new_tab');
+      } else if (matchesShortcut(e, sc.savePdf)) {
+        e.preventDefault();
+        void handleExportPdf();
+      } else if (matchesShortcut(e, sc.undo)) {
+        e.preventDefault();
+        void handleUndo();
+      } else if (matchesShortcut(e, sc.redo)) {
+        e.preventDefault();
+        void handleRedo();
+      } else if (matchesShortcut(e, sc.findText)) {
+        e.preventDefault();
+        openNavPanel('search');
+      } else if (matchesShortcut(e, sc.toggleNav)) {
+        e.preventDefault();
+        showNavPane = !showNavPane;
+      } else if (matchesShortcut(e, sc.evidenceStamp)) {
+        e.preventDefault();
+        selectCursorTool('evidence_stamp');
+        ribbonTab = 'edit';
+        ribbonCollapsed = false;
+      } else if (matchesShortcut(e, sc.stampTool)) {
+        e.preventDefault();
+        activateStampTool();
+      } else if (matchesShortcut(e, sc.rotateCw) && activePage) {
+        e.preventDefault();
+        void handleRotate(activePage.nodeId, 90);
+      } else if (matchesShortcut(e, sc.deletePage) && activePage) {
+        e.preventDefault();
+        void handleDelete(activePage.nodeId);
+      } else if (matchesShortcut(e, sc.view1Page)) {
+        e.preventDefault();
+        viewMode = 'single';
+      } else if (matchesShortcut(e, sc.view2Page)) {
+        e.preventDefault();
+        viewMode = 'two_page';
+      } else if (matchesShortcut(e, sc.view3Page)) {
+        e.preventDefault();
+        viewMode = 'three_page';
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && activeTab && activePage) {
+        if (!window.getSelection()?.toString()) {
+          e.preventDefault();
+          copiedPageRef = { tabId: activeTab.id, nodeId: activePage.nodeId };
+          notify(`${selectedPageIdx + 1}페이지를 복사했습니다 (Ctrl+V로 붙여넣기)`);
+        }
+      } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        // Standalone Image File -> Navigate to NEXT image in the same folder!
+        if (activeTab?.siblingImageNav && activeTab.pages.length === 1) {
+          e.preventDefault();
+          void handleNavigateSiblingImage(1);
+        } else if (activeTab && selectedPageIdx < activeTab.pages.length - 1) {
+          const step = viewMode === 'three_page' ? 3 : viewMode === 'two_page' ? 2 : 1;
+          selectedPageIdx = Math.min(activeTab.pages.length - 1, selectedPageIdx + step);
+        }
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        // Standalone Image File -> Navigate to PREVIOUS image in the same folder!
+        if (activeTab?.siblingImageNav && activeTab.pages.length === 1) {
+          e.preventDefault();
+          void handleNavigateSiblingImage(-1);
+        } else if (selectedPageIdx > 0) {
+          const step = viewMode === 'three_page' ? 3 : viewMode === 'two_page' ? 2 : 1;
+          selectedPageIdx = Math.max(0, selectedPageIdx - step);
+        }
+      }
+    };
+
+    const onPaste = async (e: ClipboardEvent) => {
+      if (!isTauri()) return;
+      const tag = (document.activeElement as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+      const items = e.clipboardData ? Array.from(e.clipboardData.items) : [];
+      const fileItems = items.filter((it) => it.kind === 'file');
+
+      if (fileItems.length > 0) {
+        for (const item of fileItems) {
+          const file = item.getAsFile();
+          if (!file) continue;
+          const buf = await file.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = '';
+          for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+          const b64 = btoa(binary);
+          const hint = file.name || `clipboard_${Date.now()}.png`;
+          const next = await runBusy('클립보드 자료 A4 변환·페이지 추가 중...', () =>
+            api.ingestClipboardBytes(b64, hint, 'merge_end'),
+          );
+          if (next) applySnapshot(next);
+        }
+        return;
+      }
+
+      if (copiedPageRef && activeTab) {
+        const next = await api
+          .pasteCopiedPage(copiedPageRef.tabId, copiedPageRef.nodeId, activeTab.id, selectedPageIdx)
+          .catch((err) => {
+            notify(String(err), true);
+            return null;
+          });
+        if (next) applySnapshot(next);
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+        zoomPct = Math.max(50, Math.min(220, zoomPct + (e.deltaY < 0 ? 10 : -10)));
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('paste', onPaste);
+    window.addEventListener('wheel', onWheel, { passive: false });
+
+    return () => {
+      unlistenDrag?.();
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('paste', onPaste);
+      window.removeEventListener('wheel', onWheel);
+    };
+  });
+</script>
+
+{#snippet pageSurface(page: PageNode, idx: number, widthPx: number)}
+  {@const scaleRatio = widthPx / Math.max(1, page.widthPt)}
+  <div
+    class={`relative bg-white a4-shadow overflow-hidden shrink-0 ${
+      cursorTool === 'hand'
+        ? 'cursor-default'
+        : cursorTool === 'evidence_stamp' || cursorTool === 'image_stamp'
+          ? 'cursor-pointer'
+          : 'cursor-crosshair'
+    } ${idx === selectedPageIdx && viewMode !== 'single' ? 'ring-2 ring-ez-red' : ''}`}
+    style={`width: ${widthPx}px;`}
+    onmousedown={(e) => onPageMouseDown(e, page, idx)}
+    onmousemove={(e) => onPageMouseMove(e, page)}
+    onmouseup={() => onPageMouseUp(page)}
+    onmouseleave={() => {
+      if (stampHover?.nodeId === page.nodeId) stampHover = null;
+    }}
+    role="presentation"
+  >
+    {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
+      <img
+        src={pageRenderUrl(activeTab!.id, page.nodeId, Math.max(widthPx * 1.4, 800), page.rotation)}
+        alt={`${idx + 1}페이지 - ${page.sourceName}`}
+        class="w-full h-auto block pointer-events-none select-none"
+        draggable="false"
+      />
+    {:else}
+      <div class="aspect-[1/1.414] w-full flex flex-col items-center justify-center p-10 text-center text-slate-500 gap-2">
+        <div class="text-sm font-bold text-slate-700">{page.sourceName}</div>
+        <div class="text-xs">PDFium 엔진 로드 대기 중</div>
+      </div>
+    {/if}
+
+    <!-- Interactive Layers -->
+    {#each page.layers as layer (layer.id)}
+      {#if layer.kind === 'evidence_stamp'}
+        {@const tokens = evidenceTokens(layer.prefix, layer.number, layer.sub_number)}
+        {@const rightMarginPt = (layer.right_margin_mm * 72) / 25.4}
+        {@const boxWPt = Math.min(46, Math.max(24, layer.font_size_pt * 1.95))}
+        {@const gapPt = (2.0 * 72) / 25.4}
+        {@const rightPx = (rightMarginPt + layer.slot_index * (boxWPt + gapPt)) * scaleRatio}
+        {@const boxWPx = boxWPt * scaleRatio}
+        {@const fontPx = Math.max(8, layer.font_size_pt * scaleRatio)}
+        <div
+          class="absolute top-1/2 -translate-y-1/2 bg-white flex flex-col items-center justify-center shadow-sm select-none pointer-events-auto cursor-pointer hover:ring-2 hover:ring-ez-red/50"
+          style={`right:${rightPx}px; width:${boxWPx}px; border:${Math.max(1.2, 1.4 * scaleRatio)}px solid ${layer.color_hex}; color:${layer.color_hex}; padding:${Math.max(3, layer.font_size_pt * 0.45 * scaleRatio)}px 2px; gap:${Math.max(1, layer.font_size_pt * 0.16 * scaleRatio)}px;`}
+          title={`${evidenceShortText(layer.prefix, layer.number, layer.sub_number)} (우측 여백 ${(layer.right_margin_mm / 10).toFixed(1)}cm 고정 · 클릭해 번호 수정)`}
+          onclick={(e) => {
+            e.stopPropagation();
+            ribbonTab = 'edit';
+            ribbonCollapsed = false;
+            settings.evidencePrefix = layer.prefix;
+            evNumber = layer.number;
+            evSubNumber = layer.sub_number ?? '';
+            evLocked = layer.locked;
+            cursorTool = 'evidence_stamp';
+          }}
+          role="button"
+          tabindex="0"
+          onkeydown={(e) => e.key === 'Enter' && (ribbonTab = 'edit')}
+        >
+          {#each tokens as tok}
+            <span
+              class="font-bold leading-none text-center block"
+              style={`font-size:${tok.length >= 3 ? fontPx * 0.72 : tok.length === 2 ? fontPx * 0.86 : fontPx}px;`}
+            >
+              {tok}
+            </span>
+          {/each}
+        </div>
+      {:else if layer.kind === 'highlight'}
+        <div
+          class="absolute pointer-events-none mix-blend-multiply"
+          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%; background:${layer.color_hex}; opacity:${layer.opacity};`}
+        ></div>
+      {:else if layer.kind === 'rect_outline'}
+        <div
+          class="absolute pointer-events-none"
+          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%; border:${layer.stroke_pt}px solid ${layer.color_hex};`}
+        ></div>
+      {:else if layer.kind === 'visual_mosaic'}
+        <div
+          class="absolute mosaic-fill border border-slate-500/40 pointer-events-none"
+          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%;`}
+        ></div>
+      {:else if layer.kind === 'true_redaction'}
+        <div
+          class="absolute flex items-center justify-center text-xs text-amber-300 font-mono pointer-events-none"
+          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%; background:${layer.fill_hex};`}
+        >
+          {layer.replacement_label ?? ''}
+        </div>
+      {:else if layer.kind === 'stamp'}
+        <div
+          class="absolute bg-white/95 font-extrabold flex items-center justify-center text-center shadow-sm pointer-events-none px-1.5"
+          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%; border:2px solid ${layer.color_hex}; color:${layer.color_hex}; font-size:${Math.max(10, 12 * scaleRatio)}px;`}
+        >
+          {layer.label}
+        </div>
+      {:else if layer.kind === 'image_stamp'}
+        <div
+          class="group/stamp absolute select-none pointer-events-auto"
+          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%;`}
+          title={`날인된 도장: ${layer.stamp_name}`}
+        >
+          <img
+            src={stampImageUrl(layer.stamp_id)}
+            alt={layer.stamp_name}
+            class="w-full h-full object-contain pointer-events-none select-none"
+            style={`opacity:${layer.opacity};`}
+            draggable="false"
+          />
+          {#if cursorTool === 'hand'}
+            <button
+              onclick={(e) => {
+                e.stopPropagation();
+                void removeLayer(page.nodeId, layer.id);
+              }}
+              class="absolute -top-2 -right-2 w-4 h-4 rounded-full bg-rose-600 text-white text-[10px] leading-none flex items-center justify-center opacity-0 group-hover/stamp:opacity-100 shadow transition"
+              title="날인된 도장 삭제"
+            >
+              ×
+            </button>
+          {/if}
+        </div>
+      {:else if layer.kind === 'text_insert'}
+        <div
+          class="absolute font-medium pointer-events-none px-1 bg-white/75"
+          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; color:${layer.color_hex}; font-size:${Math.max(10, layer.font_size_pt * scaleRatio)}px;`}
+        >
+          {layer.text}
+        </div>
+      {:else if layer.kind === 'sticky_note'}
+        <div
+          class="absolute max-w-[180px] p-2 rounded bg-amber-100 border border-amber-400 text-amber-950 text-xs shadow pointer-events-none"
+          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%;`}
+        >
+          📝 {layer.text}
+        </div>
+      {/if}
+    {/each}
+
+    <!-- CDSS Corporate Footer Preview -->
+    {#if shouldShowFooterOnPage(page)}
+      {@const footerH = ((settings.corporateFooter.bottomMarginMm * 72) / 25.4) * scaleRatio}
+      <div
+        class="absolute left-0 right-0 bottom-0 pointer-events-none flex flex-col items-center justify-start px-8 pt-1.5 text-center"
+        style={`height:${footerH}px;`}
+      >
+        <div class="w-full border-t border-slate-300 mb-1"></div>
+        {#if settings.corporateFooter.firmName.trim()}
+          <div class="font-bold text-slate-800 leading-tight" style={`font-size:${Math.max(8, 9.5 * scaleRatio)}px;`}>
+            {settings.corporateFooter.firmName}
+          </div>
+        {/if}
+        {#if settings.corporateFooter.address.trim() || settings.corporateFooter.contact.trim()}
+          <div class="text-slate-500 leading-tight" style={`font-size:${Math.max(7, 8 * scaleRatio)}px;`}>
+            {[settings.corporateFooter.address.trim(), settings.corporateFooter.contact.trim()].filter(Boolean).join('  |  ')}
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    {#if cursorTool === 'image_stamp' && selectedStamp && stampHover?.nodeId === page.nodeId}
+      {@const sz = computeImageStampNormSize(page, selectedStamp, stampSizeMm)}
+      {@const gx = Math.max(0, Math.min(1 - sz.wPct, stampHover.x - sz.wPct / 2))}
+      {@const gy = Math.max(0, Math.min(1 - sz.hPct, stampHover.y - sz.hPct / 2))}
+      <div
+        class="absolute pointer-events-none border border-dashed border-ez-red/80 rounded-sm"
+        style={`left:${gx * 100}%; top:${gy * 100}%; width:${sz.wPct * 100}%; height:${sz.hPct * 100}%;`}
+      >
+        <img
+          src={stampImageUrl(selectedStamp.id)}
+          alt={selectedStamp.name}
+          class="w-full h-full object-contain"
+          style={`opacity:${Math.min(0.75, stampOpacity)};`}
+          draggable="false"
+        />
+      </div>
+    {/if}
+
+    {#if drawStart && drawCurrent && drawTargetNodeId === page.nodeId}
+      <div
+        class="absolute border-2 border-dashed border-ez-red bg-ez-red/15 pointer-events-none"
+        style={`left:${Math.min(drawStart.x, drawCurrent.x) * 100}%; top:${Math.min(drawStart.y, drawCurrent.y) * 100}%; width:${Math.abs(drawCurrent.x - drawStart.x) * 100}%; height:${Math.abs(drawCurrent.y - drawStart.y) * 100}%;`}
+      ></div>
+    {/if}
+  </div>
+{/snippet}
+
+<div
+  class="h-screen w-screen flex flex-col overflow-hidden bg-white text-slate-900 ui-text"
+  style={`--ui-icon-px: ${settings.toolbarIconPx}px; --ui-font-px: ${settings.uiFontPx}px;`}
+>
+  <!-- ==================== 1. QUICK ACCESS TOOLBAR + MULTI-DOCUMENT TABS ==================== -->
+  <div class="min-h-[32px] px-2 py-0.5 bg-[#F4F5F7] border-b border-ez-line flex items-center justify-between gap-2 shrink-0">
+    <div class="flex items-center gap-0.5 shrink-0">
+      <div class="flex items-center gap-1.5 pr-2 mr-1 border-r border-ez-line">
+        <span class="w-4 h-4 rounded-sm bg-ez-red text-white font-black text-[10px] flex items-center justify-center">S</span>
+        <span class="font-bold text-slate-800 tracking-tight">SuperPDF</span>
+      </div>
+      <button onclick={() => pickAndIngestFiles('new_tab')} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700" title={`파일 열기 (${settings.shortcuts.openFile})`}>
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
+      </button>
+      <button onclick={handleExportPdf} disabled={!activeTab || exportablePageCount === 0} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-35" title={`PDF 저장 (${settings.shortcuts.savePdf})`}>
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"/></svg>
+      </button>
+      <button onclick={() => pickAndIngestFiles('merge_end')} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-ez-red font-bold" title="현재 문서에 파일 병합 추가">＋</button>
+      <span class="w-px h-4 bg-ez-line mx-1"></span>
+      <button onclick={handleUndo} disabled={!snapshot.canUndo} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`실행 취소 (${settings.shortcuts.undo})`}>↶</button>
+      <button onclick={handleRedo} disabled={!snapshot.canRedo} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`다시 실행 (${settings.shortcuts.redo})`}>↷</button>
+    </div>
+
+    <!-- Open Document Tabs (Ctrl+W close, Middle-click close, Ctrl+Tab cycle) -->
+    <div class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
+      {#each snapshot.tabs as tab (tab.id)}
+        <div
+          class={`group flex items-center gap-1.5 px-2.5 h-6 rounded-t border cursor-pointer transition shrink-0 ${
+            activeTab?.id === tab.id
+              ? 'bg-white border-ez-line border-b-white text-slate-900 font-semibold shadow-sm'
+              : 'bg-slate-200/60 border-transparent text-slate-600 hover:bg-slate-200'
+          }`}
+          onclick={() => api.setActiveTab(tab.id).then((s) => applySnapshot(s))}
+          onauxclick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              api.closeTab(tab.id).then((s) => applySnapshot(s));
+            }
+          }}
+          role="tab"
+          tabindex="0"
+          onkeydown={(e) => e.key === 'Enter' && api.setActiveTab(tab.id).then((s) => applySnapshot(s))}
+          title={`${tab.title} (중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
+        >
+          <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.siblingImageNav ? 'bg-emerald-500' : 'bg-ez-red'}`}></span>
+          <span class="max-w-[175px] truncate">{tab.title}</span>
+          <span class="text-slate-400 tabular-nums">
+            {tab.siblingImageNav ? `${tab.siblingImageNav.currentIndex + 1}/${tab.siblingImageNav.totalCount}` : `${tab.pages.length}p`}
+          </span>
+          <button
+            class="w-4 h-4 rounded hover:bg-slate-300/70 flex items-center justify-center opacity-50 group-hover:opacity-100"
+            title={`탭 닫기 (${settings.shortcuts.closeTab})`}
+            onclick={(e) => {
+              e.stopPropagation();
+              api.closeTab(tab.id).then((s) => applySnapshot(s));
+            }}
+          >×</button>
+        </div>
+      {/each}
+      <button
+        onclick={() => pickAndIngestFiles('new_tab')}
+        class="w-6 h-6 rounded hover:bg-slate-200/80 text-slate-500 hover:text-slate-900 flex items-center justify-center shrink-0"
+        title="새 탭으로 파일 열기"
+      >＋</button>
+    </div>
+
+    <div class="flex items-center gap-2 shrink-0 text-slate-600">
+      <span class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px]">
+        🔒 로컬 전용
+        {#if snapshot.capabilities.hancomComAvailable}· 한글{/if}
+        {#if snapshot.capabilities.wordComAvailable}· Word{/if}
+      </span>
+      <button
+        onclick={() => (showSettingsModal = true)}
+        class="px-2 py-0.5 rounded hover:bg-slate-200 text-slate-700 font-semibold flex items-center gap-1"
+        title={`설정 열기 (${settings.shortcuts.openSettings})`}
+      >
+        <span>⚙ 설정</span>
+        <kbd class="hidden sm:inline px-1 rounded bg-white border border-slate-300 text-[10px] font-mono text-slate-500">{settings.shortcuts.openSettings}</kbd>
+      </button>
+    </div>
+  </div>
+
+  <!-- ==================== 2. ezPDF 3.0 RIBBON MENU (리본명: 개인정보 적용!) ==================== -->
+  <div class="bg-white border-b border-ez-line shrink-0 relative z-30">
+    <div class="min-h-[28px] px-1.5 pt-0.5 flex items-end justify-between border-b border-ez-line bg-[#FAFAFB]">
+      <div class="flex items-end gap-0.5 flex-wrap">
+        <button
+          onclick={() => (showFileMenu = !showFileMenu)}
+          class="px-4 py-1 mr-1 bg-ez-red hover:bg-ez-redHover text-white font-bold rounded-t-sm transition"
+        >
+          파일
+        </button>
+
+        {#each [
+          { id: 'home', label: '홈' },
+          { id: 'edit', label: '편집' },
+          { id: 'view', label: '보기' },
+          { id: 'page', label: '문서·페이지' },
+          { id: 'comment', label: '주석' },
+          { id: 'security', label: '개인정보' },
+          { id: 'convert', label: '변환' },
+        ] as tab}
+          <button
+            onclick={() => {
+              ribbonTab = tab.id as RibbonTab;
+              ribbonCollapsed = false;
+              showFileMenu = false;
+            }}
+            class={`px-3 py-1 rounded-t-sm border border-b-0 transition -mb-px ${
+              ribbonTab === tab.id && !ribbonCollapsed
+                ? 'bg-white border-ez-line text-ez-red font-bold'
+                : 'bg-transparent border-transparent text-slate-700 hover:bg-slate-200/50 hover:text-slate-900'
+            }`}
+          >
+            {tab.label}
+          </button>
+        {/each}
+      </div>
+
+      <div class="flex items-center gap-2 pb-1 pr-1 shrink-0">
+        {#if briefCount > 0}
+          <label class="flex items-center gap-1 text-[11px] text-slate-700 cursor-pointer">
+            <input type="checkbox" bind:checked={includeBrief} class="accent-ez-red" />
+            <span>앞에 서면 포함</span>
+          </label>
+        {/if}
+        {#if activeTab && activeTab.pages.length > 0}
+          <button
+            onclick={handleExportPdf}
+            disabled={exportablePageCount === 0}
+            class="px-2.5 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold transition disabled:opacity-40"
+          >
+            PDF 저장 ({exportablePageCount}p)
+          </button>
+        {/if}
+        <button
+          onclick={() => (ribbonCollapsed = !ribbonCollapsed)}
+          class="w-6 h-5 rounded hover:bg-slate-200 text-slate-500 flex items-center justify-center"
+          title={ribbonCollapsed ? '리본 메뉴 펼치기' : '리본 메뉴 접기'}
+        >
+          {ribbonCollapsed ? '⌄' : '⌃'}
+        </button>
+      </div>
+    </div>
+
+    <!-- [파일] Dropdown Menu -->
+    {#if showFileMenu}
+      <div class="absolute top-full left-1.5 z-50 w-64 bg-white border border-ez-line shadow-xl rounded-b-md py-1.5">
+        <button onclick={() => pickAndIngestFiles('new_tab')} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between">
+          <span>📂 파일 열기 (새 탭)</span><span class="text-slate-400 text-[11px]">{settings.shortcuts.openFile}</span>
+        </button>
+        <button onclick={() => pickAndIngestFiles('merge_end')} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between">
+          <span>➕ 현재 문서에 페이지 추가</span><span class="text-slate-400 text-[11px]">Ctrl+V</span>
+        </button>
+        <div class="my-1 border-t border-ez-line"></div>
+        <button
+          onclick={handleExportPdf}
+          disabled={!activeTab || exportablePageCount === 0}
+          class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between font-bold text-ez-red disabled:opacity-40"
+        >
+          <span>💾 PDF로 저장</span><span class="text-slate-400 font-normal text-[11px]">{settings.shortcuts.savePdf}</span>
+        </button>
+        <button onclick={handleExportPngs} disabled={!activeTab || activeTab.pages.length === 0} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft disabled:opacity-40">
+          🖼 전체 페이지 PNG 추출
+        </button>
+        <button onclick={handleExtractText} disabled={!activeTab || activeTab.pages.length === 0} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft disabled:opacity-40">
+          📄 전체 본문 텍스트(.txt) 추출
+        </button>
+        <div class="my-1 border-t border-ez-line"></div>
+        <button
+          onclick={() => { showFileMenu = false; void handleCloseActiveTab(); }}
+          disabled={!activeTab}
+          class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between disabled:opacity-40"
+        >
+          <span>✕ 현재 탭 닫기</span><span class="text-slate-400 text-[11px]">{settings.shortcuts.closeTab}</span>
+        </button>
+        <button onclick={() => { showFileMenu = false; showResetConfirm = true; }} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft text-slate-700">
+          🗑 새 문서 시작 (초기화)
+        </button>
+        <button onclick={() => { showFileMenu = false; showSettingsModal = true; }} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between text-slate-700">
+          <span>⚙ 설정 · 단축키 · 기본 뷰어</span><span class="text-slate-400 text-[11px]">{settings.shortcuts.openSettings}</span>
+        </button>
+        <div class="my-1 border-t border-ez-line"></div>
+        <button onclick={() => isTauri() && api.quitApp()} class="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-700 flex items-center justify-between">
+          <span>⏻ 프로그램 종료</span><span class="text-slate-400 text-[11px]">{settings.shortcuts.quitApp}</span>
+        </button>
+      </div>
+    {/if}
+
+    <!-- Ribbon Tool Panel -->
+    {#if !ribbonCollapsed}
+      <div class="min-h-[78px] px-1.5 py-1.5 flex items-stretch gap-0.5 overflow-x-auto thin-scroll bg-white">
+        {#if ribbonTab === 'home'}
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => selectCursorTool('hand')} class={`ribbon-btn ${cursorTool === 'hand' ? 'ribbon-btn-active' : ''}`}>
+                <svg class="ribbon-icon text-ez-red" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7 11.5V14m0-2.5v-6a1.5 1.5 0 113 0m-3 6a1.5 1.5 0 00-3 0v2a7.5 7.5 0 0015 0v-5a1.5 1.5 0 00-3 0m-6-3V11m0-5.5v-1a1.5 1.5 0 013 0v1m0 0V11m0-5.5a1.5 1.5 0 013 0v3m0 0V11"/></svg>
+                <span>손 도구</span>
+              </button>
+              <button onclick={() => (zoomPct = zoomPct === 100 ? 125 : 100)} class="ribbon-btn">
+                <svg class="ribbon-icon text-sky-600" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607zM10.5 7.5v6m3-3h-6"/></svg>
+                <span>배율 {zoomPct}%</span>
+              </button>
+            </div>
+            <div class="ribbon-group-label">도구</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => selectCursorTool('highlight')} class={`ribbon-btn ${cursorTool === 'highlight' ? 'ribbon-btn-active' : ''}`}>
+                <svg class="ribbon-icon text-amber-500" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L6.832 19.82a4.5 4.5 0 01-1.897 1.13l-2.685.8.8-2.685a4.5 4.5 0 011.13-1.897L16.863 4.487z"/></svg>
+                <span>형광펜</span>
+              </button>
+              <button onclick={() => selectCursorTool('rect_outline')} class={`ribbon-btn ${cursorTool === 'rect_outline' ? 'ribbon-btn-active' : ''}`}>
+                <svg class="ribbon-icon text-ez-red" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="1.5"/></svg>
+                <span>선·테두리</span>
+              </button>
+              <button onclick={() => selectCursorTool('text_insert')} class={`ribbon-btn ${cursorTool === 'text_insert' ? 'ribbon-btn-active' : ''}`}>
+                <span class="ribbon-icon font-serif font-extrabold text-slate-800">T</span>
+                <span>텍스트</span>
+              </button>
+              <button onclick={() => selectCursorTool('evidence_stamp')} class={`ribbon-btn ${cursorTool === 'evidence_stamp' ? 'ribbon-btn-active' : ''}`} title="어디를 클릭해도 우측 중앙(0.5cm)에 세로 증거번호 찍기">
+                <svg class="ribbon-icon text-rose-600" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 19h14M7 15h10l-1-4H8l-1 4zm3-4V7a2 2 0 114 0v4"/></svg>
+                <span>증거번호</span>
+              </button>
+              <button onclick={activateStampTool} class={`ribbon-btn ${cursorTool === 'image_stamp' ? 'ribbon-btn-active' : ''}`} title="등록된 도장을 PDF 원하는 위치에 날인">
+                <svg class="ribbon-icon text-ez-red" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="5" stroke-dasharray="2 1.5"/><path stroke-linecap="round" d="M9.5 10.5h5M12 8.5v7"/></svg>
+                <span>도장 날인</span>
+              </button>
+              <button onclick={() => (showStampModal = true)} class={`ribbon-btn ${showStampModal ? 'ribbon-btn-active' : ''}`} title="이미지 도장 등록(흰 배경 투명화) · 텍스트 직인 만들기">
+                <svg class="ribbon-icon text-rose-700" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v6m3-3H9m12 0a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                <span>도장 등록</span>
+              </button>
+              <button onclick={() => selectCursorTool('sticky_note')} class={`ribbon-btn ${cursorTool === 'sticky_note' ? 'ribbon-btn-active' : ''}`}>
+                <svg class="ribbon-icon text-amber-600" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"/></svg>
+                <span>메모</span>
+              </button>
+            </div>
+            <div class="ribbon-group-label">주석 · 도장</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => pickAndIngestFiles('new_tab')} class="ribbon-btn">
+                <svg class="ribbon-icon text-ez-red" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m3.75 9v6m3-3H9m1.5-12H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"/></svg>
+                <span>PDF 변환</span>
+              </button>
+              <button onclick={() => pickAndIngestFiles('merge_end')} class="ribbon-btn">
+                <svg class="ribbon-icon text-sky-700" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/></svg>
+                <span>PDF 병합</span>
+              </button>
+              <button onclick={() => activeTab && activeTab.pages.length > 1 && handleSplitAfter(selectedPageIdx)} disabled={!activeTab || activeTab.pages.length < 2 || selectedPageIdx >= activeTab.pages.length - 1} class="ribbon-btn">
+                <span class="ribbon-icon">✂</span>
+                <span>페이지 분할</span>
+              </button>
+            </div>
+            <div class="ribbon-group-label">생성 · 정리</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => selectCursorTool('true_redaction')} class={`ribbon-btn ${cursorTool === 'true_redaction' ? 'ribbon-btn-active' : ''}`}>
+                <svg class="ribbon-icon text-slate-900" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="8" width="12" height="2" fill="#fff"/><rect x="6" y="12" width="8" height="2" fill="#fff"/></svg>
+                <span>영구 가림</span>
+              </button>
+              <button onclick={() => selectCursorTool('visual_mosaic')} class={`ribbon-btn ${cursorTool === 'visual_mosaic' ? 'ribbon-btn-active' : ''}`}>
+                <span class="ribbon-icon rounded-sm mosaic-fill border border-slate-400"></span>
+                <span>모자이크</span>
+              </button>
+            </div>
+            <div class="ribbon-group-label">가림 · 보안</div>
+          </div>
+
+          <div class="ribbon-group border-r-0">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => openNavPanel('pages')} class={`ribbon-btn ${showNavPane && navPaneTab === 'pages' ? 'ribbon-btn-active' : ''}`} title="왼쪽 페이지 썸네일 패널 열기">
+                <svg class="ribbon-icon text-sky-700" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8.25 7.5h7.5M8.25 12h7.5m-7.5 4.5h4.5M6 20.25h12A2.25 2.25 0 0020.25 18V6A2.25 2.25 0 0018 3.75H6A2.25 2.25 0 003.75 6v12A2.25 2.25 0 006 20.25z"/></svg>
+                <span>페이지</span>
+              </button>
+              <button onclick={() => openNavPanel('bookmarks')} class={`ribbon-btn ${showNavPane && navPaneTab === 'bookmarks' ? 'ribbon-btn-active' : ''}`} title="PDF 북마크 · 목차 패널 열기">
+                <svg class="ribbon-icon text-ez-red" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0111.186 0z"/></svg>
+                <span>북마크</span>
+              </button>
+              <button onclick={() => openNavPanel('search')} class={`ribbon-btn ${showNavPane && navPaneTab === 'search' ? 'ribbon-btn-active' : ''}`} title={`본문 검색 (${settings.shortcuts.findText})`}>
+                <svg class="ribbon-icon text-amber-600" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z"/></svg>
+                <span>검색</span>
+              </button>
+              <button onclick={() => openNavPanel('pii')} class={`ribbon-btn ${showNavPane && navPaneTab === 'pii' ? 'ribbon-btn-active' : ''}`} title="개인정보 자동 탐색 및 비식별화 패널 열기">
+                <svg class="ribbon-icon text-emerald-700" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg>
+                <span>개인정보</span>
+              </button>
+              <button onclick={() => (showNavPane = !showNavPane)} class={`ribbon-btn ${!showNavPane ? 'ribbon-btn-active' : ''}`} title={`탐색 패널 토글 (${settings.shortcuts.toggleNav})`}>
+                <svg class="ribbon-icon text-slate-600" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12"/></svg>
+                <span>{showNavPane ? '탐색 숨김' : '탐색 열기'}</span>
+              </button>
+            </div>
+            <div class="ribbon-group-label">탐색 · 퀵 뷰어</div>
+          </div>
+
+        {:else if ribbonTab === 'edit'}
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => selectCursorTool('evidence_stamp')} class={`ribbon-btn ${cursorTool === 'evidence_stamp' ? 'ribbon-btn-active' : ''}`}>
+                <span class="ribbon-icon text-rose-600">🔖</span><span>증거번호 찍기</span>
+              </button>
+              <button onclick={() => activePage && stampEvidenceFixedOnPage(activePage.nodeId)} disabled={!activePage} class="ribbon-btn">
+                <span class="ribbon-icon text-ez-red font-bold">✓</span><span>현재 페이지 적용</span>
+              </button>
+              <button onclick={handleAutoNumberEvidence} disabled={!activeTab || activeTab.pages.length === 0} class="ribbon-btn">
+                <span class="ribbon-icon text-sky-700 font-bold">#</span><span>일괄 자동 채번</span>
+              </button>
+            </div>
+            <div class="ribbon-group-label">증거번호 (우측 중앙 0.5cm 고정)</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex flex-col justify-center gap-1 py-0.5">
+              <div class="flex items-center gap-1.5">
+                <select bind:value={settings.evidencePrefix} class="h-6 px-1.5 border border-slate-300 rounded-sm bg-white font-semibold">
+                  <option value="노">노</option><option value="사">사</option><option value="증">증</option>
+                  <option value="첨부">첨부</option><option value="갑">갑</option><option value="을">을</option>
+                </select>
+                <span>제</span>
+                <input type="number" min="1" max="999" bind:value={evNumber} class="w-12 h-6 px-1 border border-slate-300 rounded-sm text-center font-bold" />
+                <span>호증의</span>
+                <input type="text" bind:value={evSubNumber} placeholder="가지" class="w-12 h-6 px-1 border border-slate-300 rounded-sm text-center" />
+              </div>
+              <div class="flex items-center gap-2.5 text-[11px] text-slate-600">
+                <label class="flex items-center gap-1 cursor-pointer"><input type="checkbox" bind:checked={evLocked} class="accent-ez-red" /><span>번호 고정</span></label>
+                <label class="flex items-center gap-1 cursor-pointer"><input type="checkbox" bind:checked={evAppendMultiple} class="accent-ez-red" /><span>복수 추가</span></label>
+                <label class="flex items-center gap-1 cursor-pointer"><input type="checkbox" bind:checked={evAutoEveryPage} class="accent-ez-red" /><span>매 쪽 채번</span></label>
+              </div>
+            </div>
+            <div class="ribbon-group-label">증거번호 설정</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={activateStampTool} class={`ribbon-btn ${cursorTool === 'image_stamp' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon text-ez-red">🔴</span><span>도장 날인</span></button>
+              <button onclick={() => (showStampModal = true)} class="ribbon-btn"><span class="ribbon-icon text-rose-700">＋</span><span>도장 등록</span></button>
+              <button onclick={() => selectCursorTool('text_insert')} class={`ribbon-btn ${cursorTool === 'text_insert' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon font-serif font-extrabold">T</span><span>텍스트</span></button>
+              <button onclick={() => selectCursorTool('sticky_note')} class={`ribbon-btn ${cursorTool === 'sticky_note' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon">📝</span><span>메모</span></button>
+              <div class="flex flex-col justify-center gap-1 pl-1">
+                <input type="text" bind:value={insertTextVal} placeholder="텍스트·메모" class="w-28 h-6 px-1.5 border border-slate-300 rounded-sm" />
+              </div>
+            </div>
+            <div class="ribbon-group-label">도장 · 내용 삽입</div>
+          </div>
+
+          <div class="ribbon-group border-r-0">
+            <div class="flex items-center">
+              <button onclick={() => activeTab && activePage && api.clearPageLayers(activeTab.id, activePage.nodeId).then((s) => applySnapshot(s))} disabled={!activePage || activePage.layers.length === 0} class="ribbon-btn">
+                <span class="ribbon-icon">🧹</span><span>페이지 초기화</span>
+              </button>
+            </div>
+            <div class="ribbon-group-label">정리</div>
+          </div>
+
+        {:else if ribbonTab === 'view'}
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => (viewMode = 'single')} class={`ribbon-btn ${viewMode === 'single' ? 'ribbon-btn-active' : ''}`} title={`1쪽 보기 (${settings.shortcuts.view1Page})`}>
+                <span class="ribbon-icon font-bold">1</span><span>1페이지</span>
+              </button>
+              <button onclick={() => (viewMode = 'two_page')} class={`ribbon-btn ${viewMode === 'two_page' ? 'ribbon-btn-active' : ''}`} title={`2쪽 나란히 보기 (${settings.shortcuts.view2Page})`}>
+                <span class="ribbon-icon font-bold">2</span><span>2페이지</span>
+              </button>
+              <button onclick={() => (viewMode = 'three_page')} class={`ribbon-btn ${viewMode === 'three_page' ? 'ribbon-btn-active' : ''}`} title={`3쪽 나란히 보기 (${settings.shortcuts.view3Page})`}>
+                <span class="ribbon-icon font-bold">3</span><span>3페이지</span>
+              </button>
+              <button onclick={() => (viewMode = 'continuous')} class={`ribbon-btn ${viewMode === 'continuous' ? 'ribbon-btn-active' : ''}`}>
+                <span class="ribbon-icon">☰</span><span>연속 보기</span>
+              </button>
+              <button onclick={() => (viewMode = 'grid')} class={`ribbon-btn ${viewMode === 'grid' ? 'ribbon-btn-active' : ''}`}>
+                <span class="ribbon-icon">⊞</span><span>그리드</span>
+              </button>
+            </div>
+            <div class="ribbon-group-label">한 화면 페이지 수 · 보기</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => (zoomPct = 100)} class="ribbon-btn"><span class="ribbon-icon font-bold">1:1</span><span>100%</span></button>
+              <button onclick={() => (zoomPct = Math.max(50, zoomPct - 15))} class="ribbon-btn"><span class="ribbon-icon">−</span><span>축소</span></button>
+              <button onclick={() => (zoomPct = Math.min(220, zoomPct + 15))} class="ribbon-btn"><span class="ribbon-icon">＋</span><span>확대</span></button>
+            </div>
+            <div class="ribbon-group-label">확대 · 축소</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex flex-col justify-center gap-1 py-0.5 px-1">
+              <div class="flex items-center gap-1.5">
+                <span class="w-12 text-slate-600">아이콘</span>
+                <button onclick={() => (settings.toolbarIconPx = Math.max(16, settings.toolbarIconPx - 2))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold">−</button>
+                <span class="w-9 text-center font-mono font-bold text-ez-red">{settings.toolbarIconPx}px</span>
+                <button onclick={() => (settings.toolbarIconPx = Math.min(28, settings.toolbarIconPx + 2))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold">＋</button>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <span class="w-12 text-slate-600">글자</span>
+                <button onclick={() => (settings.uiFontPx = Math.max(11, settings.uiFontPx - 1))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold">A-</button>
+                <span class="w-9 text-center font-mono font-bold text-ez-red">{settings.uiFontPx}px</span>
+                <button onclick={() => (settings.uiFontPx = Math.min(16, settings.uiFontPx + 1))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold">A+</button>
+              </div>
+            </div>
+            <div class="ribbon-group-label">툴바 아이콘 · 글자 크기</div>
+          </div>
+
+          <div class="ribbon-group border-r-0">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => { showNavPane = true; navPaneTab = 'bookmarks'; }} class="ribbon-btn"><span class="ribbon-icon">📑</span><span>북마크·목차</span></button>
+              <button onclick={() => activePage && handleRotate(activePage.nodeId, 90)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">↻</span><span>시계 90°</span></button>
+              <button onclick={() => (showNavPane = !showNavPane)} class="ribbon-btn"><span class="ribbon-icon">◧</span><span>탐색 창</span></button>
+            </div>
+            <div class="ribbon-group-label">목차 · 회전</div>
+          </div>
+
+        {:else if ribbonTab === 'page'}
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => pickAndIngestFiles('merge_end')} class="ribbon-btn"><span class="ribbon-icon text-ez-red">＋</span><span>파일 삽입</span></button>
+              <button onclick={() => activePage && handleDuplicate(activePage.nodeId)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">❐</span><span>복제</span></button>
+              <button onclick={() => activePage && handleDelete(activePage.nodeId)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon text-rose-600">✕</span><span>삭제</span></button>
+              <button onclick={() => activeTab && activeTab.pages.length > 1 && handleSplitAfter(selectedPageIdx)} disabled={!activeTab || activeTab.pages.length < 2 || selectedPageIdx >= activeTab.pages.length - 1} class="ribbon-btn"><span class="ribbon-icon">✂</span><span>뒤에서 분할</span></button>
+            </div>
+            <div class="ribbon-group-label">페이지 구성</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => setActivePageRole('brief')} disabled={!activePage} class={`ribbon-btn ${activePage?.role === 'brief' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon text-sky-700 font-bold">서</span><span>서면 지정</span></button>
+              <button onclick={() => setActivePageRole('evidence')} disabled={!activePage} class={`ribbon-btn ${activePage?.role === 'evidence' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon text-rose-600 font-bold">증</span><span>증거 지정</span></button>
+              <button onclick={() => (showSettingsModal = true)} class={`ribbon-btn ${settings.corporateFooter.enabled ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon">🏢</span><span>법인 정보</span></button>
+            </div>
+            <div class="ribbon-group-label">서면 · 증거 · 법인</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => activePage && handleRotate(activePage.nodeId, 90)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">↻</span><span>선택 회전</span></button>
+              <button onclick={() => handleRotateAll(90)} disabled={!activeTab || activeTab.pages.length === 0} class="ribbon-btn"><span class="ribbon-icon">⟳</span><span>전체 회전</span></button>
+              <button onclick={handleReversePages} disabled={!activeTab || activeTab.pages.length < 2} class="ribbon-btn"><span class="ribbon-icon">⇅</span><span>역순 정렬</span></button>
+            </div>
+            <div class="ribbon-group-label">정렬 · 회전</div>
+          </div>
+
+          <div class="ribbon-group border-r-0">
+            <div class="flex flex-col justify-center gap-1 py-0.5">
+              <div class="flex items-center gap-1">
+                <input type="text" bind:value={rangeExpr} placeholder="범위 예: 1-3, 5" class="w-32 h-6 px-1.5 border border-slate-300 rounded-sm focus:outline-none focus:border-ez-red" />
+                <button onclick={handleRangeSplit} disabled={!activeTab || !rangeExpr.trim()} class="px-2 h-6 rounded-sm bg-ez-red hover:bg-ez-redHover text-white font-semibold disabled:opacity-40">분리·추출</button>
+              </div>
+              <label class="flex items-center gap-1.5 text-slate-600 cursor-pointer text-[11px]">
+                <input type="checkbox" bind:checked={rangeKeepSource} class="accent-ez-red" /><span>원본에도 남기기</span>
+              </label>
+            </div>
+            <div class="ribbon-group-label">범위 분할 · 추출</div>
+          </div>
+
+        {:else if ribbonTab === 'comment'}
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => selectCursorTool('highlight')} class={`ribbon-btn ${cursorTool === 'highlight' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon">🖍</span><span>형광펜</span></button>
+              <button onclick={() => selectCursorTool('rect_outline')} class={`ribbon-btn ${cursorTool === 'rect_outline' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon text-ez-red">▭</span><span>강조 테두리</span></button>
+              <button onclick={() => selectCursorTool('text_insert')} class={`ribbon-btn ${cursorTool === 'text_insert' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon font-serif font-extrabold">T</span><span>텍스트 상자</span></button>
+              <button onclick={() => selectCursorTool('sticky_note')} class={`ribbon-btn ${cursorTool === 'sticky_note' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon">📝</span><span>스티커 메모</span></button>
+              <button onclick={() => selectCursorTool('evidence_stamp')} class={`ribbon-btn ${cursorTool === 'evidence_stamp' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon">🔖</span><span>증거번호</span></button>
+              <button onclick={activateStampTool} class={`ribbon-btn ${cursorTool === 'image_stamp' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon text-ez-red">🔴</span><span>도장 날인</span></button>
+              <button onclick={() => (showStampModal = true)} class="ribbon-btn"><span class="ribbon-icon text-rose-700">＋</span><span>도장 등록</span></button>
+            </div>
+            <div class="ribbon-group-label">주석 도구</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex flex-col justify-center gap-1.5 py-0.5">
+              <div class="flex items-center gap-1.5">
+                <span class="text-slate-600">형광펜 색:</span>
+                {#each ['#FEF08A', '#BBF7D0', '#FBCFE8', '#BAE6FD'] as c}
+                  <button onclick={() => { highlightColor = c; selectCursorTool('highlight'); }} class={`w-4 h-4 rounded-full border ${highlightColor === c ? 'ring-2 ring-ez-red border-white' : 'border-slate-300'}`} style={`background:${c};`} title={c}></button>
+                {/each}
+              </div>
+              <div class="flex items-center gap-1.5">
+                <span class="text-slate-600">테두리 색:</span>
+                {#each ['#D9432B', '#2563EB', '#059669', '#111827'] as c}
+                  <button onclick={() => { outlineColor = c; selectCursorTool('rect_outline'); }} class={`w-4 h-4 rounded-full border ${outlineColor === c ? 'ring-2 ring-ez-red border-white' : 'border-slate-300'}`} style={`background:${c};`} title={c}></button>
+                {/each}
+              </div>
+            </div>
+            <div class="ribbon-group-label">색상</div>
+          </div>
+
+          <div class="ribbon-group border-r-0">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => { showNavPane = true; navPaneTab = 'comments'; }} class="ribbon-btn"><span class="ribbon-icon">📋</span><span>주석 목록 ({totalLayersCount})</span></button>
+              <button onclick={() => activeTab && activePage && api.clearPageLayers(activeTab.id, activePage.nodeId).then((s) => applySnapshot(s))} disabled={!activePage || activePage.layers.length === 0} class="ribbon-btn"><span class="ribbon-icon">🧹</span><span>페이지 비우기</span></button>
+            </div>
+            <div class="ribbon-group-label">관리</div>
+          </div>
+
+        {:else if ribbonTab === 'security'}
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => selectCursorTool('true_redaction')} class={`ribbon-btn ${cursorTool === 'true_redaction' ? 'ribbon-btn-active' : ''}`}>
+                <svg class="ribbon-icon text-slate-900" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="8" width="12" height="2" fill="#fff"/><rect x="6" y="12" width="8" height="2" fill="#fff"/></svg>
+                <span>영구 가림</span>
+              </button>
+              <button onclick={() => selectCursorTool('visual_mosaic')} class={`ribbon-btn ${cursorTool === 'visual_mosaic' ? 'ribbon-btn-active' : ''}`}>
+                <span class="ribbon-icon rounded-sm mosaic-fill border border-slate-400"></span>
+                <span>모자이크</span>
+              </button>
+              <button onclick={() => selectCursorTool('rect_outline')} class={`ribbon-btn ${cursorTool === 'rect_outline' ? 'ribbon-btn-active' : ''}`}>
+                <span class="ribbon-icon text-ez-red font-bold">▭</span>
+                <span>테두리 강조</span>
+              </button>
+              <div class="flex flex-col justify-center px-2 text-slate-600">
+                <span>모자이크: <strong>{mosaicBlockPx}px</strong></span>
+                <input type="range" min="6" max="28" bind:value={mosaicBlockPx} class="w-24 accent-ez-red" />
+              </div>
+            </div>
+            <div class="ribbon-group-label">영역 가림 · 모자이크</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={handleScanPii} disabled={!activeTab || scanningPii} class="ribbon-btn">
+                <span class="ribbon-icon">🔍</span><span>{scanningPii ? '탐색 중...' : '개인정보 탐색'}</span>
+              </button>
+              <button onclick={() => handleApplyPii(false)} disabled={piiMatches.length === 0} class="ribbon-btn">
+                <span class="ribbon-icon">🛡</span><span>일괄 영구 가림</span>
+              </button>
+              <button onclick={() => handleApplyPii(true)} disabled={piiMatches.length === 0} class="ribbon-btn">
+                <span class="ribbon-icon">▒</span><span>일괄 모자이크</span>
+              </button>
+              <button onclick={copyCurrentPageImageToClipboard} disabled={!activePage} class="ribbon-btn">
+                <span class="ribbon-icon">📋</span><span>이미지 복사</span>
+              </button>
+            </div>
+            <div class="ribbon-group-label">개인정보 자동 비식별</div>
+          </div>
+
+          <div class="ribbon-group border-r-0">
+            <div class="flex flex-col justify-center gap-1 px-2 text-slate-700">
+              <label class="flex items-center gap-1.5 cursor-pointer"><input type="checkbox" bind:checked={settings.stripMetadata} class="accent-ez-red" /><span>메타데이터 삭제</span></label>
+              <label class="flex items-center gap-1.5 cursor-pointer"><input type="checkbox" bind:checked={settings.normalizeA4} class="accent-ez-red" /><span>영구삭제 A4 통일</span></label>
+            </div>
+            <div class="ribbon-group-label">문서 위생</div>
+          </div>
+
+        {:else}
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => pickAndIngestFiles('merge_end', 'hwp')} class="ribbon-btn"><span class="ribbon-icon rounded bg-sky-100 text-sky-700 font-bold text-[10px]">HWP</span><span>한글 → PDF</span></button>
+              <button onclick={() => pickAndIngestFiles('merge_end', 'docx')} class="ribbon-btn"><span class="ribbon-icon rounded bg-blue-100 text-blue-700 font-bold text-[10px]">DOC</span><span>Word → PDF</span></button>
+              <button onclick={() => pickAndIngestFiles('merge_end', 'image')} class="ribbon-btn"><span class="ribbon-icon rounded bg-emerald-100 text-emerald-700 font-bold text-[10px]">IMG</span><span>이미지 → A4 ({(settings.imageMarginMm / 10).toFixed(1)}cm)</span></button>
+            </div>
+            <div class="ribbon-group-label">PDF로 변환 추가</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              <button onclick={handleExportPngs} disabled={!activeTab || activeTab.pages.length === 0} class="ribbon-btn"><span class="ribbon-icon">🖼</span><span>PNG 추출</span></button>
+              <button onclick={handleExtractText} disabled={!activeTab || activeTab.pages.length === 0} class="ribbon-btn"><span class="ribbon-icon">📄</span><span>텍스트 추출</span></button>
+            </div>
+            <div class="ribbon-group-label">PDF 내보내기</div>
+          </div>
+
+          <div class="ribbon-group border-r-0">
+            <div class="flex items-center gap-1 py-1">
+              {#each [
+                { id: 'original', label: '원본 화질' },
+                { id: 'balanced', label: '균형 압축' },
+                { id: 'compact', label: '초경량' },
+              ] as pr}
+                <button
+                  onclick={() => (settings.compression = pr.id as CompressionPreset)}
+                  class={`px-2.5 py-2 rounded border transition ${settings.compression === pr.id ? 'border-ez-softBorder bg-ez-soft text-ez-redDark font-bold' : 'border-slate-200 bg-white hover:bg-slate-50'}`}
+                >{pr.label}</button>
+              {/each}
+            </div>
+            <div class="ribbon-group-label">저장 압축 프리셋</div>
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  <!-- ==================== 3. MAIN SPLIT WORKSPACE (Left Nav Pane + Dark Charcoal Canvas) ==================== -->
+  <div class="flex-1 flex min-h-0 overflow-hidden relative">
+    {#if showNavPane}
+      <aside
+        class={`w-[252px] bg-white border-r flex flex-col shrink-0 min-h-0 transition-all relative ${
+          dropActive && dropZoneHover === 'page_panel'
+            ? 'border-2 border-dashed border-ez-red bg-cream z-50'
+            : 'border-ez-line'
+        }`}
+      >
+        <!-- Direct Page-Panel Drop Highlight Banner -->
+        {#if dropActive && dropZoneHover === 'page_panel'}
+          <div class="absolute inset-0 z-50 bg-cream/95 border-2 border-dashed border-ez-red flex flex-col items-center justify-center p-4 text-center pointer-events-none">
+            <div class="text-2xl text-ez-red font-bold mb-1">＋</div>
+            <div class="text-sm font-extrabold text-ez-redDark">여기에 놓으면 페이지 추가</div>
+            <p class="text-[11px] text-slate-600 mt-1">
+              이미지(A4 2.5cm) · HWP · HWPX · DOCX · PDF를 현재 문서에 바로 추가합니다
+            </p>
+          </div>
+        {/if}
+
+        <!-- Pane Header + [⚙ 옵션 ▾] -->
+        <div class="px-2.5 pt-2 pb-1.5 border-b border-ez-line shrink-0 relative">
+          <div class="flex items-center justify-between">
+            <span class="font-bold text-ez-red">
+              {navPaneTab === 'pages'
+                ? '페이지'
+                : navPaneTab === 'bookmarks'
+                  ? '북마크 · 목차'
+                  : navPaneTab === 'comments'
+                    ? '주석 목록'
+                    : navPaneTab === 'pii'
+                      ? '개인정보 탐색'
+                      : '본문 검색'}
+            </span>
+            {#if navPaneTab === 'pages'}
+              <button
+                onclick={() => (showPageOptionsMenu = !showPageOptionsMenu)}
+                class="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 flex items-center gap-1"
+              >
+                <span class="text-ez-red">⚙</span><span>옵션 ▾</span>
+              </button>
+            {/if}
+          </div>
+
+          {#if showPageOptionsMenu}
+            <div class="absolute right-2 top-8 z-40 w-48 bg-white border border-ez-line shadow-lg rounded py-1">
+              <button onclick={() => { showPageOptionsMenu = false; void pickAndIngestFiles('merge_end'); }} class="w-full px-3 py-1.5 text-left hover:bg-ez-soft">＋ 파일 삽입 (페이지 추가)</button>
+              <button onclick={() => { showPageOptionsMenu = false; void handleAutoNumberEvidence(); }} class="w-full px-3 py-1.5 text-left hover:bg-ez-soft">🔖 증거번호 일괄 자동 채번</button>
+              <button onclick={() => handleRotateAll(90)} class="w-full px-3 py-1.5 text-left hover:bg-ez-soft">↻ 전체 페이지 90° 회전</button>
+              <button onclick={handleReversePages} class="w-full px-3 py-1.5 text-left hover:bg-ez-soft">⇅ 페이지 역순 정렬</button>
+              <button onclick={() => { showPageOptionsMenu = false; viewMode = 'grid'; }} class="w-full px-3 py-1.5 text-left hover:bg-ez-soft">⊞ 전체 그리드로 보기</button>
+            </div>
+          {/if}
+        </div>
+
+        <!-- Pane Content -->
+        <div class="flex-1 overflow-y-auto thin-scroll p-2.5 bg-[#FCFCFD]">
+          {#if navPaneTab === 'pages'}
+            {#if activeTab && activeTab.pages.length > 0}
+              <div class="flex flex-col items-center gap-1.5">
+                {#each activeTab.pages as page, idx (page.nodeId)}
+                  {@const evBadge = pageFirstEvidenceBadge(page)}
+                  <div
+                    draggable="true"
+                    ondragstart={(e) => onThumbDragStart(e, idx)}
+                    ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
+                    ondragleave={() => { if (dragOverIdx === idx) dragOverIdx = null; }}
+                    ondrop={(e) => onThumbDrop(e, idx)}
+                    onclick={() => jumpToPage(idx + 1)}
+                    role="button"
+                    tabindex="0"
+                    onkeydown={(e) => e.key === 'Enter' && jumpToPage(idx + 1)}
+                    class={`group w-full flex flex-col items-center py-1.5 px-2 rounded cursor-grab active:cursor-grabbing transition ${
+                      dragOverIdx === idx && draggingIdx !== null && draggingIdx !== idx
+                        ? idx < draggingIdx ? 'drag-insert-top' : 'drag-insert-bottom'
+                        : ''
+                    }`}
+                  >
+                    <div class="relative">
+                      <div class={`w-[128px] bg-white overflow-hidden transition shadow-sm ${idx === selectedPageIdx ? 'border-2 border-ez-red shadow-md' : 'border border-slate-300 group-hover:border-slate-400'}`}>
+                        {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
+                          <img src={pageRenderUrl(activeTab.id, page.nodeId, 200, page.rotation)} alt={`${idx + 1}페이지`} class="w-full h-auto block bg-white" loading="lazy" />
+                        {:else}
+                          <div class="aspect-[1/1.414] flex items-center justify-center text-slate-400">{idx + 1}</div>
+                        {/if}
+                      </div>
+
+                      <span class="absolute top-1 left-1 px-1 rounded bg-black/65 text-white text-[9px] font-bold">{formatShortName(page.sourceFormat)}</span>
+                      {#if page.role === 'brief'}
+                        <span class="absolute bottom-1 left-1 px-1.5 rounded bg-sky-700/90 text-white text-[9px] font-bold">서면</span>
+                      {:else if evBadge}
+                        <span class="absolute bottom-1 left-1 px-1.5 rounded bg-rose-700/90 text-white text-[9px] font-bold">{evBadge}</span>
+                      {/if}
+
+                      <div class="absolute top-1 right-1 hidden group-hover:flex gap-0.5">
+                        <button onclick={(e) => { e.stopPropagation(); void handleRotate(page.nodeId, 90); }} class="w-5 h-5 rounded bg-white/95 border border-slate-300 text-[10px] hover:bg-ez-soft" title="90° 회전">↻</button>
+                        <button onclick={(e) => { e.stopPropagation(); void handleDelete(page.nodeId); }} class="w-5 h-5 rounded bg-white/95 border border-slate-300 text-[10px] hover:bg-rose-100 hover:text-rose-700" title="삭제">✕</button>
+                      </div>
+                    </div>
+
+                    <div class="mt-1 flex items-center gap-1.5">
+                      <span class={`px-2 py-0.5 rounded-sm text-[11px] font-bold tabular-nums leading-none ${idx === selectedPageIdx ? 'bg-ez-red text-white' : 'text-slate-600'}`}>{idx + 1}</span>
+                      {#if page.layers.length > 0}
+                        <span class="text-[10px] text-ez-red font-semibold">· 편집 {page.layers.length}</span>
+                      {/if}
+                    </div>
+                  </div>
+
+                  {#if idx < activeTab.pages.length - 1}
+                    <button onclick={() => handleSplitAfter(idx)} class="text-[10px] px-2 py-0.5 rounded-full text-slate-400 hover:text-ez-red hover:bg-ez-soft transition">✂ 여기서 분할</button>
+                  {/if}
+                {/each}
+
+                <button
+                  onclick={() => pickAndIngestFiles('merge_end')}
+                  class="mt-2 w-full py-2.5 px-2 rounded border border-dashed border-slate-300 hover:border-ez-red hover:bg-cream text-slate-500 hover:text-ez-red font-semibold transition text-center"
+                >
+                  ＋ 이미지·HWP·DOCX 끌어놓기 / Ctrl+V 추가
+                </button>
+              </div>
+            {:else}
+              <div class="text-slate-400 text-center py-10 leading-relaxed">
+                열린 페이지가 없습니다.<br />이미지·HWP·DOCX·PDF를<br />이 영역에 끌어놓거나 <kbd class="px-1 bg-slate-100 border rounded">Ctrl+V</kbd> 하세요.
+              </div>
+            {/if}
+
+          {:else if navPaneTab === 'bookmarks'}
+            {#if bookmarks.length > 0}
+              <div class="space-y-1">
+                {#each bookmarks as bm}
+                  <button
+                    onclick={() => jumpToPage(bm.pageNumber)}
+                    class={`w-full text-left py-1.5 pr-2 rounded transition flex items-center justify-between gap-2 ${
+                      selectedPageIdx + 1 === bm.pageNumber
+                        ? 'bg-ez-soft text-ez-redDark font-bold'
+                        : 'hover:bg-slate-100 text-slate-700'
+                    }`}
+                    style={`padding-left: ${8 + Math.min(bm.level, 5) * 12}px;`}
+                    title={`${bm.title} (${bm.pageNumber}페이지)`}
+                  >
+                    <span class="truncate flex items-center gap-1.5">
+                      <span class="text-[10px] opacity-70">{bm.isDocumentHeader ? '📄' : '▸'}</span>
+                      <span class="truncate">{bm.title}</span>
+                    </span>
+                    <span class="text-[10px] text-slate-400 tabular-nums shrink-0">{bm.pageNumber}p</span>
+                  </button>
+                {/each}
+              </div>
+            {:else}
+              <div class="text-slate-400 text-center py-10 leading-relaxed">
+                문서를 열면 PDF 북마크와<br />문서 목차가 여기에 표시됩니다.
+              </div>
+            {/if}
+
+          {:else if navPaneTab === 'comments'}
+            {#if activeTab && totalLayersCount > 0}
+              <div class="space-y-1.5">
+                {#each activeTab.pages as page, pIdx (page.nodeId)}
+                  {#each page.layers as layer (layer.id)}
+                    <div
+                      onclick={() => jumpToPage(pIdx + 1)}
+                      role="button"
+                      tabindex="0"
+                      onkeydown={(e) => e.key === 'Enter' && jumpToPage(pIdx + 1)}
+                      class="p-2 rounded border border-slate-200 bg-white hover:border-ez-softBorder cursor-pointer flex items-center justify-between gap-2"
+                    >
+                      <div class="min-w-0">
+                        <div class="font-semibold text-slate-800 truncate">{layerLabel(layer)}</div>
+                        <div class="text-[11px] text-slate-400">{pIdx + 1}페이지 · {page.sourceName}</div>
+                      </div>
+                      <button onclick={(e) => { e.stopPropagation(); void removeLayer(page.nodeId, layer.id); }} class="text-[11px] text-rose-600 hover:underline shrink-0">삭제</button>
+                    </div>
+                  {/each}
+                {/each}
+              </div>
+            {:else}
+              <div class="text-slate-400 text-center py-10 leading-relaxed">추가된 증거번호·주석·가리기가<br />여기에 표시됩니다.</div>
+            {/if}
+
+          {:else if navPaneTab === 'pii'}
+            <div class="space-y-2">
+              <button onclick={handleScanPii} disabled={!activeTab || scanningPii} class="w-full py-2 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold disabled:opacity-40">
+                {scanningPii ? '로컬 탐색 중...' : '🔍 개인정보 자동 탐색'}
+              </button>
+
+              {#if piiKindsPresent.length > 0}
+                <div class="flex flex-wrap gap-1 pt-1">
+                  {#each piiKindsPresent as grp}
+                    <button
+                      onclick={() => togglePiiKindAll(grp.kind)}
+                      class={`px-2 py-0.5 rounded-full text-[11px] border font-semibold transition ${grp.enabled === grp.total ? 'bg-ez-soft border-ez-softBorder text-ez-redDark' : 'bg-white border-slate-300 text-slate-500'}`}
+                    >{grp.label} {grp.enabled}/{grp.total}</button>
+                  {/each}
+                </div>
+
+                <div class="space-y-1.5">
+                  {#each piiMatches as m (m.id)}
+                    <div class="p-2 rounded border border-slate-200 bg-white space-y-1">
+                      <label class="flex items-start gap-2 cursor-pointer">
+                        <input type="checkbox" bind:checked={m.enabled} class="mt-0.5 accent-ez-red" />
+                        <div class="min-w-0 flex-1">
+                          <div class="font-bold text-slate-800 truncate">{m.kindLabel} · {m.value}</div>
+                          <div class="text-[11px] text-slate-500">{m.pageNumber}p → {m.maskPreview}</div>
+                        </div>
+                      </label>
+                      <div class="flex justify-end gap-2 text-[10px]">
+                        <button onclick={() => jumpToPage(m.pageNumber)} class="text-sky-700 hover:underline">이동</button>
+                        <button onclick={() => toggleSamePiiValue(m.value)} class="text-ez-red hover:underline">같은 값 일괄 토글</button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+
+                <div class="grid grid-cols-2 gap-1.5 pt-1">
+                  <button onclick={() => handleApplyPii(false)} class="py-1.5 rounded bg-slate-900 text-white font-bold">■ 영구 가림</button>
+                  <button onclick={() => handleApplyPii(true)} class="py-1.5 rounded border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-50">▒ 모자이크</button>
+                </div>
+              {:else}
+                <p class="text-[11px] text-slate-400 text-center py-6 leading-relaxed">
+                  성명·주민번호·연락처·계좌·이메일을<br />로컬에서 탐색하고 동일 인물은<br />일관 기호(홍AA)로 치환합니다.
+                </p>
+              {/if}
+            </div>
+
+          {:else}
+            <div class="space-y-2">
+              <div class="flex gap-1">
+                <input bind:this={leftSearchInputEl} type="text" bind:value={searchQuery} onkeydown={(e) => e.key === 'Enter' && runSearch('first')} placeholder="검색어 입력..." class="flex-1 min-w-0 px-2 py-1 border border-slate-300 rounded-sm focus:outline-none focus:border-ez-red" />
+                <button onclick={() => runSearch('first')} class="px-2.5 py-1 rounded-sm bg-ez-red text-white font-semibold">찾기</button>
+              </div>
+              {#if searchHits.length > 0}
+                <div class="space-y-1.5">
+                  {#each searchHits as hit, i}
+                    <button
+                      onclick={() => { searchHitCursor = i; jumpToPage(hit.pageNumber); }}
+                      class={`w-full text-left p-2 rounded border transition ${searchHitCursor === i ? 'border-ez-red bg-cream' : 'border-slate-200 bg-white hover:border-slate-300'}`}
+                    >
+                      <div class="flex items-center justify-between font-bold text-slate-800">
+                        <span class="text-ez-red">{hit.pageNumber}페이지</span>
+                        <span class="text-[10px] text-slate-500">{hit.matchCount}건</span>
+                      </div>
+                      <div class="text-[11px] text-slate-600 mt-0.5 line-clamp-2">{hit.snippet}</div>
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <p class="text-[11px] text-slate-400 text-center py-6">검색어를 입력하고 Enter를 누르세요.</p>
+              {/if}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Bottom Left Navigation Sub-Tabs: 페이지 | 북마크 | 주석 | 개인정보 | 검색 -->
+        <div class="h-7 bg-[#F0F1F4] border-t border-ez-line flex items-stretch text-[11px] shrink-0">
+          {#each [
+            { id: 'pages', label: '페이지' },
+            { id: 'bookmarks', label: '북마크' },
+            { id: 'comments', label: '주석' },
+            { id: 'pii', label: '개인정보' },
+            { id: 'search', label: '검색' },
+          ] as st}
+            <button
+              onclick={() => (navPaneTab = st.id as NavPaneTab)}
+              class={`flex-1 border-r border-ez-line last:border-r-0 transition px-0.5 truncate ${
+                navPaneTab === st.id
+                  ? 'bg-white text-ez-red font-bold border-t-2 border-t-ez-red -mt-px'
+                  : 'text-slate-600 hover:bg-slate-200/60'
+              }`}
+            >
+              {st.label}
+            </button>
+          {/each}
+        </div>
+      </aside>
+    {/if}
+
+    <!-- Main Expansive Dark Charcoal Document Canvas (#2B2D30) -->
+    <main class="flex-1 bg-ez-canvas relative flex flex-col min-w-0 overflow-hidden" bind:clientWidth={viewportWidthPx}>
+      {#if cursorTool !== 'hand' && activePage}
+        <div class="min-h-[30px] px-4 py-1 bg-[#202225] border-b border-white/10 text-[11px] text-slate-200 flex items-center justify-between gap-3 shrink-0 flex-wrap">
+          {#if cursorTool === 'image_stamp'}
+            <div class="flex items-center gap-2.5 flex-wrap">
+              <span class="font-bold text-amber-300">🔴 도장 날인:</span>
+              {#if registeredStamps.length > 0}
+                <select
+                  value={selectedStamp?.id ?? ''}
+                  onchange={(e) => {
+                    const id = (e.currentTarget as HTMLSelectElement).value;
+                    selectedStampId = id;
+                    const found = registeredStamps.find((s) => s.id === id);
+                    if (found) stampSizeMm = found.defaultSizeMm;
+                  }}
+                  class="h-6 px-2 rounded bg-[#2F3237] border border-white/20 text-white text-[11px] font-semibold"
+                >
+                  {#each registeredStamps as st (st.id)}
+                    <option value={st.id}>{st.name}</option>
+                  {/each}
+                </select>
+                <div class="flex items-center gap-1.5">
+                  <span class="text-slate-300">크기</span>
+                  <input type="range" min="10" max="65" step="1" bind:value={stampSizeMm} class="w-24 accent-ez-red" />
+                  <span class="font-mono font-bold text-amber-300 w-9">{Math.round(stampSizeMm)}mm</span>
+                </div>
+                <span class="text-slate-400 hidden lg:inline">페이지 원하는 위치를 클릭해 날인하세요</span>
+              {/if}
+              <button
+                onclick={() => (showStampModal = true)}
+                class="px-2 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold"
+              >
+                도장 등록·관리
+              </button>
+            </div>
+          {:else}
+            <span>
+              활성 도구:
+              <strong class="text-amber-300">
+                {cursorTool === 'evidence_stamp'
+                  ? `증거번호 "${evidenceShortText(settings.evidencePrefix, evNumber, evSubNumber)}" — 페이지 어디를 클릭해도 우측 중앙(여백 ${(settings.evidenceRightMarginMm / 10).toFixed(1)}cm) 고정 위치에 찍힙니다`
+                  : cursorTool === 'highlight'
+                    ? '형광펜 (페이지 위를 드래그하세요)'
+                    : cursorTool === 'rect_outline'
+                      ? '강조 테두리 (페이지 위를 드래그하세요)'
+                      : cursorTool === 'true_redaction'
+                        ? '영구 가림 (드래그 영역을 저장 시 복원 불가하게 삭제)'
+                        : cursorTool === 'visual_mosaic'
+                          ? '모자이크 (페이지 위를 드래그하세요)'
+                          : cursorTool === 'stamp'
+                            ? `자유 도장 "${freeStampText}" (원하는 위치를 클릭하세요)`
+                            : cursorTool === 'sticky_note'
+                              ? '스티커 메모 (원하는 위치를 클릭하세요)'
+                              : '텍스트 추가 (원하는 위치를 클릭하세요)'}
+              </strong>
+            </span>
+          {/if}
+          <button onclick={() => selectCursorTool('hand')} class="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white shrink-0">손 도구 (ESC)</button>
+        </div>
+      {/if}
+
+      <!-- Scrollable Viewport -->
+      <div class="flex-1 overflow-auto thin-scroll p-6 flex flex-col items-center gap-5 relative">
+        <!-- Quick Image Viewer Left/Right Floating Arrows when viewing a standalone folder image -->
+        {#if activeTab?.siblingImageNav && activeTab.siblingImageNav.totalCount > 1 && activeTab.pages.length === 1}
+          <button
+            onclick={() => handleNavigateSiblingImage(-1)}
+            class="fixed left-[268px] top-1/2 -translate-y-1/2 z-20 w-9 h-14 rounded-lg bg-black/45 hover:bg-ez-red text-white text-lg font-bold flex items-center justify-center transition shadow-lg"
+            style={!showNavPane ? 'left: 16px;' : ''}
+            title="같은 폴더 이전 그림 (←)"
+          >
+            ‹
+          </button>
+          <button
+            onclick={() => handleNavigateSiblingImage(1)}
+            class="fixed right-4 top-1/2 -translate-y-1/2 z-20 w-9 h-14 rounded-lg bg-black/45 hover:bg-ez-red text-white text-lg font-bold flex items-center justify-center transition shadow-lg"
+            title="같은 폴더 다음 그림 (→)"
+          >
+            ›
+          </button>
+        {/if}
+
+        {#if !activeTab || activeTab.pages.length === 0}
+          <button
+            onclick={() => pickAndIngestFiles('merge_end')}
+            class="my-auto w-full max-w-xl rounded-xl border-2 border-dashed border-slate-500 hover:border-ez-red bg-white/[0.04] hover:bg-white/[0.08] p-12 text-center text-slate-200 transition flex flex-col items-center gap-3"
+          >
+            <div class="w-14 h-14 rounded-xl bg-ez-red/20 text-ez-red flex items-center justify-center text-2xl font-bold">＋</div>
+            <div class="text-lg font-bold text-white">파일을 끌어놓거나 클릭해 바로 열어보세요</div>
+            <p class="text-xs text-slate-300 leading-relaxed max-w-md">
+              <strong>PDF · 그림파일 · HWP · HWPX · DOCX</strong> 즉시 변환·병합·퀵 뷰어<br />
+              그림파일은 <strong>A4 상하좌우 {(settings.imageMarginMm / 10).toFixed(1)}cm</strong> 비율 맞춤 및 폴더 내 <strong>← / → 키</strong>로 넘겨볼 수 있습니다.
+            </p>
+            <div class="text-[11px] text-slate-400">
+              <kbd class="px-1.5 py-0.5 bg-white/10 rounded">Ctrl+V</kbd> 파일·이미지 붙여넣기 · <kbd class="px-1.5 py-0.5 bg-white/10 rounded">{settings.shortcuts.openSettings}</kbd> 설정 · <kbd class="px-1.5 py-0.5 bg-white/10 rounded">{settings.shortcuts.closeTab}</kbd> 탭 닫기
+            </div>
+          </button>
+
+        {:else if viewMode === 'grid'}
+          <div class="w-full max-w-5xl grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-5">
+            {#each activeTab.pages as p, idx (p.nodeId)}
+              <div
+                draggable="true"
+                ondragstart={(e) => onThumbDragStart(e, idx)}
+                ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
+                ondrop={(e) => onThumbDrop(e, idx)}
+                onclick={() => { selectedPageIdx = idx; viewMode = 'single'; }}
+                role="button"
+                tabindex="0"
+                onkeydown={(e) => { if (e.key === 'Enter') { selectedPageIdx = idx; viewMode = 'single'; } }}
+                class="flex flex-col items-center cursor-pointer group"
+              >
+                <div class={`w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${idx === selectedPageIdx ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
+                  {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
+                    <img src={pageRenderUrl(activeTab.id, p.nodeId, 320, p.rotation)} alt={`${idx + 1}페이지`} class="w-full h-full object-contain" loading="lazy" />
+                  {:else}
+                    <div class="w-full h-full flex items-center justify-center text-xs text-slate-400">Page {idx + 1}</div>
+                  {/if}
+                </div>
+                <div class="mt-2 flex items-center gap-1.5 text-xs text-slate-200">
+                  <span class={`px-2 py-0.5 rounded-sm font-bold ${idx === selectedPageIdx ? 'bg-ez-red text-white' : 'bg-white/10'}`}>{idx + 1}</span>
+                  <span class="truncate max-w-[140px] opacity-80">{p.sourceName}</span>
+                </div>
+              </div>
+            {/each}
+          </div>
+
+        {:else if viewMode === 'continuous'}
+          {#each activeTab.pages as p, idx (p.nodeId)}
+            {@render pageSurface(p, idx, singlePageWidthPx)}
+          {/each}
+
+        {:else if viewMode === 'two_page'}
+          {#each spreadPairs as row}
+            <div class="flex items-start justify-center gap-4 shrink-0">
+              {#each row as item (item.page.nodeId)}
+                {@render pageSurface(item.page, item.idx, twoPageWidthPx)}
+              {/each}
+            </div>
+          {/each}
+
+        {:else if viewMode === 'three_page'}
+          {#each tripleRows as row}
+            <div class="flex items-start justify-center gap-3 shrink-0">
+              {#each row as item (item.page.nodeId)}
+                {@render pageSurface(item.page, item.idx, threePageWidthPx)}
+              {/each}
+            </div>
+          {/each}
+
+        {:else if activePage}
+          {@render pageSurface(activePage, selectedPageIdx, singlePageWidthPx)}
+        {/if}
+      </div>
+
+      {#if busyMessage}
+        <div class="absolute inset-0 z-40 bg-black/55 flex items-center justify-center">
+          <div class="bg-white rounded-lg px-5 py-3.5 shadow-2xl flex items-center gap-3 text-xs font-bold text-slate-800">
+            <div class="w-4 h-4 rounded-full border-2 border-ez-red border-t-transparent animate-spin"></div>
+            <span>{busyMessage}</span>
+          </div>
+        </div>
+      {/if}
+
+      {#if toastMessage}
+        <div class={`absolute top-3 right-4 z-50 rounded-md px-3.5 py-2 text-xs shadow-xl flex items-center gap-2 max-w-md border ${toastError ? 'bg-rose-950 text-rose-100 border-rose-500/50' : 'bg-[#1F2328] text-white border-white/15'}`}>
+          <span class={toastError ? 'text-rose-400 font-bold' : 'text-ez-red font-bold'}>{toastError ? '!' : '✓'}</span>
+          <span>{toastMessage}</span>
+        </div>
+      {/if}
+    </main>
+
+    <!-- Smart Split-Zone Drop Overlay (Only over Main Canvas when NOT hovering left page panel!) -->
+    {#if dropActive && dropZoneHover !== 'page_panel'}
+      <div
+        class="fixed top-0 right-0 bottom-0 z-50 bg-[#1B1D20]/90 backdrop-blur-[2px] p-6 flex flex-col gap-4 pointer-events-none"
+        style={`left: ${showNavPane ? '252px' : '0px'};`}
+      >
+        <div class="text-center text-xs text-white font-semibold">
+          📄 {dropFileNames.slice(0, 3).join(', ')}{dropFileNames.length > 3 ? ` 외 ${dropFileNames.length - 3}건` : ''} — 왼쪽 페이지 영역 또는 위쪽 절반에 놓으면 페이지가 추가됩니다
+        </div>
+        <div class={`flex-1 rounded-xl border-2 border-dashed flex flex-col items-center justify-center text-center p-6 transition-all ${dropZoneHover === 'merge' ? 'border-ez-red bg-cream text-slate-900 scale-[1.005]' : 'border-slate-500 bg-[#2B2D30] text-slate-200 opacity-85'}`}>
+          <div class="text-2xl font-bold mb-2 text-ez-red">＋</div>
+          <div class="text-xl font-extrabold">위쪽 절반에 놓아서 현재 문서에 페이지 추가 (병합)</div>
+          <p class="text-xs mt-1.5 opacity-80">
+            PDF · HWP · HWPX · DOCX 자동 변환 / 이미지는 A4 상하좌우 {(settings.imageMarginMm / 10).toFixed(1)}cm 비율 맞춤
+          </p>
+        </div>
+        <div class={`flex-1 rounded-xl border-2 border-dashed flex flex-col items-center justify-center text-center p-6 transition-all ${dropZoneHover === 'new_tab' ? 'border-ez-red bg-cream text-slate-900 scale-[1.005]' : 'border-slate-500 bg-[#2B2D30] text-slate-200 opacity-85'}`}>
+          <div class="text-2xl font-bold mb-2 text-ez-red">❐</div>
+          <div class="text-xl font-extrabold">아래쪽 절반에 놓아서 새 탭으로 열기</div>
+          <p class="text-xs mt-1.5 opacity-80">기존 문서를 유지한 채 새 탭에서 독립적으로 엽니다</p>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Settings Modal (Ctrl + ,) with Shortcuts & Windows Default Viewer -->
+    <SettingsModal
+      bind:open={showSettingsModal}
+      bind:settings={settings}
+      capabilities={snapshot.capabilities}
+      onApplyBackend={syncBackendSettings}
+      onResetDefaults={resetAllSettings}
+      onNotify={notify}
+    />
+
+    <!-- Seal / Stamp Registration & Stamping Modal -->
+    <StampModal
+      bind:open={showStampModal}
+      bind:stamps={registeredStamps}
+      bind:selectedStampId={selectedStampId}
+      bind:stampSizeMm={stampSizeMm}
+      bind:stampOpacity={stampOpacity}
+      onStartStamping={startStampingWith}
+      onNotify={notify}
+    />
+
+    <!-- Startup Default Viewer Prompt -->
+    {#if showDefaultViewerPrompt}
+      <div class="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+        <div class="bg-white rounded-lg max-w-md w-full shadow-2xl border border-ez-line overflow-hidden text-xs">
+          <div class="px-5 py-3 bg-[#F4F5F7] border-b border-ez-line flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="w-5 h-5 rounded-sm bg-ez-red text-white font-bold flex items-center justify-center">S</span>
+              <h2 class="text-sm font-bold text-slate-900">기본 뷰어로 설정할까요?</h2>
+            </div>
+            <button
+              onclick={() => {
+                if (promptDontAsk) settings.dontAskDefaultViewer = true;
+                showDefaultViewerPrompt = false;
+              }}
+              class="text-slate-400 hover:text-slate-700 text-base"
+            >
+              ×
+            </button>
+          </div>
+
+          <div class="p-5 space-y-4">
+            <p class="text-slate-700 leading-relaxed">
+              <strong>SuperPDF</strong>가 아직 Windows 기본 뷰어로 등록되어 있지 않습니다.<br />
+              <strong>PDF(.pdf)</strong>와 <strong>그림파일(.png, .jpg, .webp 등)</strong>을 더블클릭할 때 SuperPDF로 바로 열리도록 등록할까요?
+            </p>
+            <p class="text-[11px] text-slate-500">
+              언제든지 설정(<kbd class="px-1 bg-slate-100 border rounded font-mono">{settings.shortcuts.openSettings}</kbd> → 기본 뷰어 설정)에서 변경할 수 있습니다.
+            </p>
+
+            <label class="flex items-center gap-2 text-slate-700 cursor-pointer pt-1">
+              <input type="checkbox" bind:checked={promptDontAsk} class="accent-ez-red" />
+              <span>다시 묻지 않기</span>
+            </label>
+          </div>
+
+          <div class="px-5 py-3 bg-[#F4F5F7] border-t border-ez-line flex items-center justify-end gap-2">
+            <button
+              onclick={() => {
+                if (promptDontAsk) settings.dontAskDefaultViewer = true;
+                showDefaultViewerPrompt = false;
+              }}
+              class="px-3.5 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold"
+            >
+              나중에
+            </button>
+            <button
+              disabled={promptRegistering}
+              onclick={async () => {
+                if (promptDontAsk) settings.dontAskDefaultViewer = true;
+                promptRegistering = true;
+                try {
+                  const msg = await api.registerDefaultViewer(true);
+                  notify(msg);
+                  showDefaultViewerPrompt = false;
+                } catch (e) {
+                  notify(String(e), true);
+                } finally {
+                  promptRegistering = false;
+                }
+              }}
+              class="px-4 py-1.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold disabled:opacity-50"
+            >
+              {promptRegistering ? '등록 중...' : '기본 뷰어로 설정하기'}
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Safe Reset Confirmation Modal -->
+    {#if showResetConfirm}
+      <div class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-lg max-w-md w-full p-5 shadow-2xl space-y-4 text-xs border border-ez-line">
+          <h2 class="text-sm font-bold text-slate-900">새 문서를 시작할까요?</h2>
+          <p class="text-slate-600 leading-relaxed">
+            현재 열려 있는 탭과 증거번호, 실행 취소 기록을 모두 비웁니다.<br />
+            <strong>PC 원본 파일과 법인 정보·단축키·환경 설정은 유지됩니다.</strong>
+          </p>
+          <div class="flex justify-end gap-2">
+            <button onclick={() => (showResetConfirm = false)} class="px-3.5 py-1.5 rounded border border-slate-300 text-slate-700 font-semibold">취소</button>
+            <button
+              onclick={() => {
+                showResetConfirm = false;
+                piiMatches = [];
+                api.clearWorkspace().then((s) => applySnapshot(s));
+              }}
+              class="px-4 py-1.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold"
+            >모두 비우고 새 문서 시작</button>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Extracted Text Modal -->
+    {#if extractedTextPreview !== null}
+      <div class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-lg max-w-2xl w-full p-5 shadow-2xl space-y-3 text-xs border border-ez-line">
+          <div class="flex items-center justify-between border-b border-ez-line pb-2">
+            <h2 class="text-sm font-bold text-slate-900">추출된 문서 텍스트</h2>
+            <button onclick={() => (extractedTextPreview = null)} class="text-slate-400 hover:text-slate-700 text-base">×</button>
+          </div>
+          <textarea readonly value={extractedTextPreview} class="w-full h-80 p-3 rounded border border-slate-200 bg-slate-50 font-mono text-xs resize-none"></textarea>
+          <div class="flex justify-end gap-2">
+            <button onclick={() => { navigator.clipboard.writeText(extractedTextPreview ?? ''); notify('텍스트를 클립보드에 복사했습니다.'); }} class="px-3.5 py-1.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold">클립보드 복사</button>
+            <button onclick={() => (extractedTextPreview = null)} class="px-3.5 py-1.5 rounded border border-slate-300 text-slate-700 font-semibold">닫기</button>
+          </div>
+        </div>
+      </div>
+    {/if}
+  </div>
+
+  <!-- ==================== 4. ICONIC ezPDF 3.0 CRIMSON-RED BOTTOM STATUS BAR ==================== -->
+  <footer class="h-7 px-3 bg-ez-red text-white flex items-center justify-between gap-3 text-[11px] shrink-0">
+    <div class="flex items-center gap-2 min-w-0 truncate">
+      {#if activeTab?.siblingImageNav && activeTab.pages.length === 1}
+        <span class="px-1.5 py-0.2 rounded bg-white/20 font-bold shrink-0">
+          🖼 폴더 그림 {activeTab.siblingImageNav.currentIndex + 1} / {activeTab.siblingImageNav.totalCount} (←/→)
+        </span>
+        <span class="font-semibold truncate">{activeTab.title}</span>
+      {:else if activePage}
+        <span class="font-semibold truncate">{activePage.sourceName}</span>
+        <span class="opacity-85 hidden sm:inline">· {activePage.conversionLabel}</span>
+        <span class="opacity-75 hidden md:inline">· {Math.round(activePage.widthPt)}×{Math.round(activePage.heightPt)}pt</span>
+      {:else}
+        <span class="opacity-90">준비됨 · 이미지 A4 {(settings.imageMarginMm / 10).toFixed(1)}cm · 설정 {settings.shortcuts.openSettings} · 탭 닫기 {settings.shortcuts.closeTab}</span>
+      {/if}
+    </div>
+
+    <div class="flex items-center gap-2.5 shrink-0">
+      <!-- Page Jumper or Sibling Image Jumper -->
+      {#if activeTab?.siblingImageNav && activeTab.pages.length === 1}
+        <div class="flex items-center gap-1">
+          <button onclick={() => handleNavigateSiblingImage(-1)} class="px-1.5 rounded hover:bg-white/20 font-bold" title="이전 그림 (←)">◀ 이전</button>
+          <span class="tabular-nums font-semibold px-1">{activeTab.siblingImageNav.currentIndex + 1} / {activeTab.siblingImageNav.totalCount}</span>
+          <button onclick={() => handleNavigateSiblingImage(1)} class="px-1.5 rounded hover:bg-white/20 font-bold" title="다음 그림 (→)">다음 ▶</button>
+        </div>
+      {:else}
+        <div class="flex items-center gap-1">
+          <button onclick={() => jumpToPage(1)} disabled={!activeTab || selectedPageIdx === 0} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title="첫 페이지">⏮</button>
+          <button onclick={() => jumpToPage(selectedPageIdx)} disabled={!activeTab || selectedPageIdx === 0} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title="이전 페이지">◀</button>
+          <input type="text" bind:value={pageInputText} onkeydown={(e) => e.key === 'Enter' && commitPageInput()} onblur={commitPageInput} class="w-10 h-4 text-center text-[11px] text-slate-900 bg-white rounded-sm font-semibold focus:outline-none" />
+          <span class="tabular-nums opacity-95">/ {activeTab?.pages.length ?? 0}</span>
+          <button onclick={() => jumpToPage(selectedPageIdx + 2)} disabled={!activeTab || selectedPageIdx >= activeTab.pages.length - 1} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title="다음 페이지">▶</button>
+          <button onclick={() => activeTab && jumpToPage(activeTab.pages.length)} disabled={!activeTab || selectedPageIdx >= activeTab.pages.length - 1} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title="마지막 페이지">⏭</button>
+        </div>
+      {/if}
+
+      <span class="w-px h-3.5 bg-white/30"></span>
+
+      <!-- 5 Quick View Mode Buttons: 1쪽 | 2쪽 | 3쪽 | 연속 | 그리드 -->
+      <div class="flex items-center gap-0.5">
+        <button onclick={() => (viewMode = 'single')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'single' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`1페이지 보기 (${settings.shortcuts.view1Page})`}>1</button>
+        <button onclick={() => (viewMode = 'two_page')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'two_page' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`2페이지 나란히 보기 (${settings.shortcuts.view2Page})`}>2</button>
+        <button onclick={() => (viewMode = 'three_page')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'three_page' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`3페이지 나란히 보기 (${settings.shortcuts.view3Page})`}>3</button>
+        <button onclick={() => (viewMode = 'continuous')} class={`w-6 h-5 rounded-sm flex items-center justify-center transition ${viewMode === 'continuous' ? 'bg-white/25 font-bold' : 'hover:bg-white/15 opacity-85'}`} title="연속 스크롤 보기">☰</button>
+        <button onclick={() => (viewMode = 'grid')} class={`w-6 h-5 rounded-sm flex items-center justify-center transition ${viewMode === 'grid' ? 'bg-white/25 font-bold' : 'hover:bg-white/15 opacity-85'}`} title="썸네일 그리드 보기">⊞</button>
+      </div>
+
+      <span class="w-px h-3.5 bg-white/30"></span>
+
+      <!-- Zoom Slider -->
+      <div class="flex items-center gap-1.5">
+        <button onclick={() => (zoomPct = 100)} class="w-10 text-right tabular-nums hover:underline font-semibold" title="클릭해 100%로 초기화">{zoomPct}%</button>
+        <button onclick={() => (zoomPct = Math.max(50, zoomPct - 10))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="축소">−</button>
+        <input type="range" min="50" max="220" bind:value={zoomPct} class="ez-slider w-20 cursor-pointer" />
+        <button onclick={() => (zoomPct = Math.min(220, zoomPct + 10))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="확대">+</button>
+      </div>
+    </div>
+  </footer>
+</div>

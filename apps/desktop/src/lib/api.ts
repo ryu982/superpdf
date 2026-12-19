@@ -1,0 +1,199 @@
+import { invoke } from '@tauri-apps/api/core';
+import type {
+  BookmarkItem,
+  EditLayer,
+  ExportOptions,
+  ExportReport,
+  PageRole,
+  PiiMatch,
+  RegisteredStamp,
+  SearchHit,
+  WorkspaceSnapshot,
+} from './types';
+
+export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+export function pageRenderUrl(
+  tabId: string,
+  nodeId: string,
+  widthPx: number,
+  rotation: number,
+): string {
+  // On Windows WebView2, custom URI scheme `superpdf` resolves via `http://superpdf.localhost/...`
+  return `http://superpdf.localhost/render/${encodeURIComponent(tabId)}/${encodeURIComponent(nodeId)}/${Math.round(widthPx)}?r=${rotation}`;
+}
+
+export function stampImageUrl(stampId: string): string {
+  return `http://superpdf.localhost/stamp/${encodeURIComponent(stampId)}`;
+}
+
+export const api = {
+  getSnapshot: () => invoke<WorkspaceSnapshot>('get_snapshot'),
+
+  ingestFiles: (paths: string[], mode: 'merge_end' | 'merge_at' | 'new_tab', insertAt?: number) =>
+    invoke<WorkspaceSnapshot>('ingest_files', {
+      paths,
+      mode,
+      insertAt: insertAt ?? null,
+    }),
+
+  ingestClipboardBytes: (
+    base64Data: string,
+    filenameHint: string,
+    mode: 'merge_end' | 'new_tab' = 'merge_end',
+  ) =>
+    invoke<WorkspaceSnapshot>('ingest_clipboard_bytes', {
+      base64Data,
+      filenameHint,
+      mode,
+    }),
+
+  setActiveTab: (tabId: string) => invoke<WorkspaceSnapshot>('set_active_tab', { tabId }),
+  closeTab: (tabId: string) => invoke<WorkspaceSnapshot>('close_tab', { tabId }),
+  renameTab: (tabId: string, newTitle: string) =>
+    invoke<WorkspaceSnapshot>('rename_tab', { tabId, newTitle }),
+
+  reorderPage: (tabId: string, fromIndex: number, toIndex: number) =>
+    invoke<WorkspaceSnapshot>('reorder_page', { tabId, fromIndex, toIndex }),
+
+  rotatePages: (tabId: string, nodeIds: string[], deltaDeg: number) =>
+    invoke<WorkspaceSnapshot>('rotate_pages', { tabId, nodeIds, deltaDeg }),
+
+  deletePages: (tabId: string, nodeIds: string[]) =>
+    invoke<WorkspaceSnapshot>('delete_pages', { tabId, nodeIds }),
+
+  duplicatePages: (tabId: string, nodeIds: string[]) =>
+    invoke<WorkspaceSnapshot>('duplicate_pages', { tabId, nodeIds }),
+
+  splitAtPage: (tabId: string, afterIndex: number) =>
+    invoke<WorkspaceSnapshot>('split_at_page', { tabId, afterIndex }),
+
+  splitByRange: (tabId: string, rangeExpr: string, keepInSource: boolean) =>
+    invoke<WorkspaceSnapshot>('split_by_range', { tabId, rangeExpr, keepInSource }),
+
+  addLayer: (tabId: string, nodeId: string, layer: EditLayer) =>
+    invoke<WorkspaceSnapshot>('add_layer', { tabId, nodeId, layer }),
+
+  removeLayer: (tabId: string, nodeId: string, layerId: string) =>
+    invoke<WorkspaceSnapshot>('remove_layer', { tabId, nodeId, layerId }),
+
+  clearPageLayers: (tabId: string, nodeId: string) =>
+    invoke<WorkspaceSnapshot>('clear_page_layers', { tabId, nodeId }),
+
+  scanTabPii: (tabId: string) => invoke<PiiMatch[]>('scan_tab_pii', { tabId }),
+
+  applyPiiLayers: (tabId: string, matches: PiiMatch[], useMosaic: boolean) =>
+    invoke<WorkspaceSnapshot>('apply_pii_layers', { tabId, matches, useMosaic }),
+
+  undo: () => invoke<WorkspaceSnapshot>('undo'),
+  redo: () => invoke<WorkspaceSnapshot>('redo'),
+  clearWorkspace: () => invoke<WorkspaceSnapshot>('clear_workspace'),
+  setPreferNativeCom: (prefer: boolean) =>
+    invoke<WorkspaceSnapshot>('set_prefer_native_com', { prefer }),
+
+  setImageMarginMm: (marginMm: number) =>
+    invoke<WorkspaceSnapshot>('set_image_margin_mm', { marginMm }),
+
+  setPagesRole: (tabId: string, nodeIds: string[], role: PageRole) =>
+    invoke<WorkspaceSnapshot>('set_pages_role', { tabId, nodeIds, role }),
+
+  placeEvidenceStamp: (args: {
+    tabId: string;
+    nodeId: string;
+    prefix: string;
+    number: number;
+    subNumber: string | null;
+    colorHex: string;
+    fontSizePt: number;
+    rightMarginMm: number;
+    locked: boolean;
+    appendMultiple: boolean;
+  }) => invoke<WorkspaceSnapshot>('place_evidence_stamp', args),
+
+  autoNumberEvidence: (args: {
+    tabId: string;
+    prefix: string;
+    startNumber: number;
+    colorHex: string;
+    fontSizePt: number;
+    rightMarginMm: number;
+    everyPage: boolean;
+  }) => invoke<WorkspaceSnapshot>('auto_number_evidence', args),
+
+  pasteCopiedPage: (
+    sourceTabId: string,
+    sourceNodeId: string,
+    targetTabId: string,
+    afterIndex: number | null,
+  ) =>
+    invoke<WorkspaceSnapshot>('paste_copied_page', {
+      sourceTabId,
+      sourceNodeId,
+      targetTabId,
+      afterIndex,
+    }),
+
+  renderPagePngBase64: (tabId: string, nodeId: string, widthPx: number) =>
+    invoke<string>('render_page_png_base64', { tabId, nodeId, widthPx }),
+
+  exportTab: (tabId: string, options: ExportOptions) =>
+    invoke<ExportReport>('export_tab', { tabId, options }),
+
+  exportTabPngs: (tabId: string, outputDir: string, widthPx: number) =>
+    invoke<string[]>('export_tab_pngs', { tabId, outputDir, widthPx }),
+
+  extractTabText: (tabId: string) => invoke<string>('extract_tab_text', { tabId }),
+  reversePages: (tabId: string) => invoke<WorkspaceSnapshot>('reverse_pages', { tabId }),
+  searchTabText: (tabId: string, query: string) =>
+    invoke<SearchHit[]>('search_tab_text', { tabId, query }),
+
+  getTabBookmarks: (tabId: string) =>
+    invoke<BookmarkItem[]>('get_tab_bookmarks', { tabId }),
+
+  navigateSiblingImage: (tabId: string, delta: number) =>
+    invoke<WorkspaceSnapshot>('navigate_sibling_image', { tabId, delta }),
+
+  pasteOsClipboardFiles: (
+    mode: 'merge_end' | 'merge_at' | 'new_tab',
+    insertAt?: number,
+  ) =>
+    invoke<WorkspaceSnapshot | null>('paste_os_clipboard_files', {
+      mode,
+      insertAt: insertAt ?? null,
+    }),
+
+  quitApp: () => invoke<void>('quit_app'),
+
+  isDefaultViewerRegistered: () => invoke<boolean>('is_default_viewer_registered'),
+  registerDefaultViewer: (openSettings: boolean) =>
+    invoke<string>('register_default_viewer', { openSettings }),
+  unregisterDefaultViewer: () => invoke<string>('unregister_default_viewer'),
+  openWindowsDefaultApps: () => invoke<void>('open_windows_default_apps'),
+
+  listStamps: () => invoke<RegisteredStamp[]>('list_stamps'),
+  registerStampFromFile: (
+    path: string,
+    name: string | null,
+    removeWhiteBg: boolean,
+    defaultSizeMm: number,
+  ) =>
+    invoke<RegisteredStamp>('register_stamp_from_file', {
+      path,
+      name,
+      removeWhiteBg,
+      defaultSizeMm,
+    }),
+  registerStampFromBytes: (
+    base64Data: string,
+    name: string,
+    removeWhiteBg: boolean,
+    defaultSizeMm: number,
+  ) =>
+    invoke<RegisteredStamp>('register_stamp_from_bytes', {
+      base64Data,
+      name,
+      removeWhiteBg,
+      defaultSizeMm,
+    }),
+  deleteStamp: (stampId: string) => invoke<RegisteredStamp[]>('delete_stamp', { stampId }),
+};

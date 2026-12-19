@@ -1,0 +1,62 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SuperPDF",
+  "mainBinaryName": "SuperPDF",
+  "version": "0.1.0",
+  "identifier": "in.cheong.superpdf",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "SuperPDF — 초경량 PDF 편집기 · 퀵 뷰어",
+        "width": 1360,
+        "height": 880,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' http://superpdf.localhost https://superpdf.localhost; img-src 'self' data: blob: http://superpdf.localhost https://superpdf.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["pdf"],
+        "name": "SuperPDF PDF Document",
+        "description": "PDF 문서",
+        "mimeType": "application/pdf",
+        "role": "Editor"
+      },
+      {
+        "ext": ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"],
+        "name": "SuperPDF Image",
+        "description": "이미지 파일",
+        "role": "Viewer"
+      }
+    ],
+    "windows": {
+      "nsis": {
+        "languages": ["Korean", "English"],
+        "displayLanguageSelector": false
+      },
+      "wix": {
+        "language": "ko-KR"
+      }
+    }
+  }
+}

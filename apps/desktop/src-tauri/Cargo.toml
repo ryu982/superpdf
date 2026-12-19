@@ -1,0 +1,28 @@
+[package]
+name = "superpdf-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "SuperPDF"
+
+[[bin]]
+name = "SuperPDF"
+path = "src/main.rs"
+
+[lib]
+name = "superpdf_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+flate2.workspace = true
+
+[dependencies]
+superpdf-core = { path = "../../../crates/superpdf-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+base64.workspace = true
+flate2.workspace = true
