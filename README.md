@@ -6,13 +6,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.3/SuperPDF_0.3.3_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.4/SuperPDF_0.3.4_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.3/SuperPDF.exe">무설치 버전 ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.4/SuperPDF.exe">무설치 버전 ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.3/SuperPDF_0.3.3_x64_ko-KR.msi">MSI ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.4/SuperPDF_0.3.4_x64_ko-KR.msi">MSI ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.3">v0.3.3 변경 내역</a>
+  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.4">v0.3.4 변경 내역</a>
 </p>
 
 ## Windows에서 설치나 실행이 차단될 때

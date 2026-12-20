@@ -49,6 +49,30 @@ fn relaunch_args_path() -> PathBuf {
     update_root_dir().join("relaunch_args.json")
 }
 
+fn updater_log_path() -> PathBuf {
+    update_root_dir().join("updater.log")
+}
+
+fn append_updater_log(msg: &str) {
+    use std::io::Write;
+    let path = updater_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 32 * 1024 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{}][pid={}][v{}] {}", now_epoch_secs(), std::process::id(), CURRENT_VERSION, msg);
+    }
+}
+
 fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -253,6 +277,7 @@ pub fn try_apply_pending_update_on_startup(cli_files: &[PathBuf]) -> bool {
 
         // Case A: An exit applier from moments ago is already patching -> request relaunch & exit fast!
         if is_update_applier_running() {
+            append_updater_log("startup: exit applier active -> wrote relaunch_args and exiting");
             write_relaunch_args_to(&relaunch_args_path(), cli_files);
             return true;
         }
@@ -262,6 +287,7 @@ pub fn try_apply_pending_update_on_startup(cli_files: &[PathBuf]) -> bool {
         if manifest.attempt_count >= MAX_STARTUP_APPLY_ATTEMPTS
             && now.saturating_sub(manifest.last_attempt_epoch) < STARTUP_APPLY_COOLDOWN_SECS
         {
+            append_updater_log("startup: skipped due to anti-loop cooldown");
             return false;
         }
         if now.saturating_sub(manifest.last_attempt_epoch) >= STARTUP_APPLY_COOLDOWN_SECS {
@@ -271,10 +297,15 @@ pub fn try_apply_pending_update_on_startup(cli_files: &[PathBuf]) -> bool {
         manifest.last_attempt_epoch = now;
         save_pending_manifest(&manifest_path, &manifest);
 
+        append_updater_log(&format!(
+            "startup: launching zero-click applier for v{} ({})",
+            manifest.version, manifest.install_kind
+        ));
         write_relaunch_args_to(&relaunch_args_path(), cli_files);
         match launch_update_applier(&asset_path, &manifest.install_kind, true, true) {
             Ok(()) => true,
-            Err(_) => {
+            Err(err) => {
+                append_updater_log(&format!("startup: launch_update_applier failed: {err}"));
                 let _ = std::fs::remove_file(relaunch_args_path());
                 false
             }
@@ -652,6 +683,14 @@ where
             last_attempt_epoch: 0,
         };
         save_pending_manifest(&pending_manifest_path(), &manifest);
+        append_updater_log(&format!(
+            "staged v{} ({}) kind={} silent_capable={} target={}",
+            safe_ver,
+            safe_name,
+            install_kind,
+            silent_capable,
+            current_exe.display()
+        ));
     }
     cleanup_obsolete_staged_files(Some(&staged_path));
 
@@ -684,6 +723,7 @@ fn build_applier_script(
     dl_str: &str,
     pending_str: &str,
     relaunch_args_str: &str,
+    log_str: &str,
     install_kind: &str,
     can_silent: bool,
     relaunch: bool,
@@ -695,47 +735,60 @@ fn build_applier_script(
         && lower_dl.ends_with(".exe")
         && !lower_dl.contains("setup")
     {
-        r#"$bakExe = "$targetExe.old"
-$applied = $false
-for ($try = 0; $try -lt 30; $try++) {
-    try {
-        if (Test-Path -LiteralPath $bakExe) { Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue }
-        Move-Item -LiteralPath $targetExe -Destination $bakExe -Force
-        Copy-Item -LiteralPath $assetPath -Destination $targetExe -Force
-        $applied = $true
-        break
-    } catch {
-        if ((Test-Path -LiteralPath $bakExe) -and -not (Test-Path -LiteralPath $targetExe)) {
-            Move-Item -LiteralPath $bakExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
+        r#"        $bakExe = "$targetExe.old"
+        $applied = $false
+        $lastErr = ''
+        for ($try = 0; $try -lt 40; $try++) {
+            try {
+                if (Test-Path -LiteralPath $bakExe) {
+                    Remove-Item -LiteralPath $bakExe -Force -ErrorAction Stop
+                }
+                Move-Item -LiteralPath $targetExe -Destination $bakExe -Force -ErrorAction Stop
+                Copy-Item -LiteralPath $assetPath -Destination $targetExe -Force -ErrorAction Stop
+                $applied = $true
+                break
+            } catch {
+                $lastErr = $_.Exception.Message
+                if ((Test-Path -LiteralPath $bakExe) -and -not (Test-Path -LiteralPath $targetExe)) {
+                    Move-Item -LiteralPath $bakExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
+                }
+                Start-Sleep -Milliseconds 250
+            }
         }
-        Start-Sleep -Milliseconds 200
-    }
-}
-if ($applied) {
-    Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
-}"#
+        if ($applied) {
+            Write-Log "portable swap succeeded after try=$try"
+            Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
+        } else {
+            Write-Log "portable swap failed: $lastErr"
+        }"#
     } else if lower_dl.ends_with(".msi") {
         if can_silent {
-            r#"$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $assetPath, '/qn', '/norestart') -Wait -PassThru
-if ($proc -and ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010)) {
-    Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
-}"#
+            r#"        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $assetPath, '/qn', '/norestart') -Wait -PassThru
+        $code = if ($proc) { $proc.ExitCode } else { -1 }
+        Write-Log "msi silent upgrade exitCode=$code"
+        if ($code -eq 0 -or $code -eq 3010) {
+            Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
+        }"#
         } else {
-            r#"Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $assetPath)
-$relaunchRequested = $false"#
+            r#"        Write-Log "launching interactive msi installer"
+        Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $assetPath)
+        $relaunchRequested = $false"#
         }
     } else if can_silent {
-        r#"$proc = Start-Process -FilePath $assetPath -ArgumentList @('/S') -Wait -PassThru
-if ($proc -and $proc.ExitCode -eq 0) {
-    Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
-}"#
+        r#"        $proc = Start-Process -FilePath $assetPath -ArgumentList @('/S') -Wait -PassThru
+        $code = if ($proc) { $proc.ExitCode } else { -1 }
+        Write-Log "nsis silent upgrade exitCode=$code"
+        if ($code -eq 0) {
+            Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
+        }"#
     } else {
-        r#"Start-Process -FilePath $assetPath
-$relaunchRequested = $false"#
+        r#"        Write-Log "launching interactive nsis installer"
+        Start-Process -FilePath $assetPath
+        $relaunchRequested = $false"#
     };
 
     format!(
@@ -745,8 +798,17 @@ $targetExe = {target_q}
 $assetPath = {asset_q}
 $pendingPath = {pending_q}
 $relaunchArgsPath = {relaunch_args_q}
+$logPath = {log_q}
 $relaunchRequested = {relaunch_bool}
 
+function Write-Log([string]$m) {{
+    try {{
+        $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        Add-Content -LiteralPath $logPath -Value "[$ts][applier][oldPid=$oldPid] $m" -Encoding UTF8 -ErrorAction SilentlyContinue
+    }} catch {{}}
+}}
+
+Write-Log "applier started (relaunch=$relaunchRequested)"
 $mutex = New-Object System.Threading.Mutex($false, {mutex_q})
 $acquired = $false
 try {{
@@ -755,18 +817,27 @@ try {{
     }} catch [System.Threading.AbandonedMutexException] {{
         $acquired = $true
     }}
-    if (-not $acquired) {{ exit 0 }}
+    if (-not $acquired) {{
+        Write-Log "mutex timeout; exiting"
+        exit 0
+    }}
+    Write-Log "mutex acquired"
 
+    $procBase = [System.IO.Path]::GetFileNameWithoutExtension($targetExe)
     for ($i = 0; $i -lt 150; $i++) {{
-        $alive = @(Get-Process -Name 'SuperPDF' -ErrorAction SilentlyContinue | Where-Object {{
-            try {{ $_.Path -ieq $targetExe }} catch {{ $_.Id -eq $oldPid }}
+        $oldAlive = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+        $samePath = @(Get-Process -Name $procBase -ErrorAction SilentlyContinue | Where-Object {{
+            try {{ $_.Path -ieq $targetExe }} catch {{ $false }}
         }})
-        if ($alive.Count -eq 0) {{ break }}
+        if (-not $oldAlive -and $samePath.Count -eq 0) {{ break }}
         Start-Sleep -Milliseconds 100
     }}
+    Write-Log "target processes exited"
 
     if (Test-Path -LiteralPath $assetPath) {{
 {apply_body}
+    }} else {{
+        Write-Log "asset already consumed or missing: $assetPath"
     }}
 
     $shouldRelaunch = $relaunchRequested
@@ -783,6 +854,7 @@ try {{
     }}
 
     if ($shouldRelaunch -and (Test-Path -LiteralPath $targetExe)) {{
+        Write-Log "relaunching targetExe (args=$($launchArgs.Count))"
         if ($launchArgs.Count -gt 0) {{
             $quotedArgs = @($launchArgs | ForEach-Object {{ '"' + ($_.ToString().Replace('"', '\"')) + '"' }})
             Start-Process -FilePath $targetExe -ArgumentList $quotedArgs
@@ -790,6 +862,7 @@ try {{
             Start-Process -FilePath $targetExe
         }}
     }}
+    Write-Log "applier finished"
 }} finally {{
     if ($acquired) {{
         try {{ $mutex.ReleaseMutex() }} catch {{}}
@@ -805,10 +878,38 @@ try {{
         asset_q = ps_single_quote(dl_str),
         pending_q = ps_single_quote(pending_str),
         relaunch_args_q = ps_single_quote(relaunch_args_str),
+        log_q = ps_single_quote(log_str),
         relaunch_bool = relaunch_bool,
         mutex_q = ps_single_quote(UPDATE_APPLY_MUTEX_NAME),
         apply_body = apply_body,
     )
+}
+
+/// Spawns `powershell.exe` completely hidden (`CREATE_NO_WINDOW`) WITHOUT `DETACHED_PROCESS`.
+/// IMPORTANT: Combining `DETACHED_PROCESS` with `CREATE_NO_WINDOW` causes Windows PowerShell 5.1
+/// to silently exit with code 0 without executing the `-File` script!
+#[cfg(target_os = "windows")]
+fn spawn_hidden_powershell_file(script_path: &Path) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
 }
 
 /// Spawns a detached Windows PowerShell updater script serialized by a named mutex that waits for
@@ -826,10 +927,6 @@ pub fn launch_update_applier(
     silent: bool,
     relaunch: bool,
 ) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
     if APPLIER_LAUNCHED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -846,6 +943,7 @@ pub fn launch_update_applier(
     let exe_str = current_exe.to_string_lossy().to_string();
     let pending_str = pending_manifest_path().to_string_lossy().to_string();
     let relaunch_args_str = relaunch_args_path().to_string_lossy().to_string();
+    let log_str = updater_log_path().to_string_lossy().to_string();
     let can_silent = silent && is_current_install_writable();
 
     let script = build_applier_script(
@@ -854,6 +952,7 @@ pub fn launch_update_applier(
         &dl_str,
         &pending_str,
         &relaunch_args_str,
+        &log_str,
         install_kind,
         can_silent,
         relaunch,
@@ -861,27 +960,23 @@ pub fn launch_update_applier(
 
     if let Err(err) = write_utf8_bom_file(&script_path, &script) {
         APPLIER_LAUNCHED.store(false, Ordering::SeqCst);
+        append_updater_log(&format!("write_script failed: {err}"));
         return Err(err);
     }
 
-    if let Err(e) = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &script_path.to_string_lossy(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-    {
+    if let Err(e) = spawn_hidden_powershell_file(&script_path) {
         APPLIER_LAUNCHED.store(false, Ordering::SeqCst);
+        append_updater_log(&format!("spawn powershell failed: {e}"));
         return Err(format!("업데이트 적용 프로세스 실행 실패: {e}"));
     }
 
+    append_updater_log(&format!(
+        "spawned hidden applier script={} kind={} can_silent={} relaunch={}",
+        script_path.display(),
+        install_kind,
+        can_silent,
+        relaunch
+    ));
     Ok(())
 }
 
@@ -1405,6 +1500,7 @@ mod tests {
                 asset,
                 r"C:\Temp\pending.json",
                 r"C:\Temp\relaunch_args.json",
+                r"C:\Temp\updater.log",
                 kind,
                 true,
                 relaunch,
@@ -1412,7 +1508,34 @@ mod tests {
             assert!(script.contains("Local\\SuperPDF_UpdateApply_Mutex"));
             assert!(script.contains("$relaunchArgsPath"));
             assert!(script.contains("$pendingPath"));
+            assert!(script.contains("Write-Log"));
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_hidden_powershell_spawn_actually_executes_script() {
+        let base = std::env::temp_dir().join(format!(
+            "superpdf_ps_exec_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let marker = base.join("ran_ok.txt");
+        let script = base.join("test_run.ps1");
+        let _ = std::fs::remove_file(&marker);
+        let content = format!(
+            "Set-Content -LiteralPath {} -Value 'SUBMARINE_OK' -Encoding UTF8",
+            ps_single_quote(&marker.to_string_lossy())
+        );
+        write_utf8_bom_file(&script, &content).unwrap();
+
+        let mut child = spawn_hidden_powershell_file(&script).expect("spawn powershell");
+        let status = child.wait().expect("wait powershell");
+        assert!(status.success(), "powershell exited with {status:?}");
+        let got = std::fs::read_to_string(&marker)
+            .expect("marker file MUST exist (proves script actually ran without DETACHED_PROCESS bug)");
+        assert!(got.contains("SUBMARINE_OK"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
