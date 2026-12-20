@@ -224,3 +224,26 @@ export interface BookmarkItem {
   sourceName: string;
   isDocumentHeader: boolean;
 }
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string;
+  updateAvailable: boolean;
+  installKind: 'installer' | 'portable' | string;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSizeBytes: number;
+}
+
+export interface UpdateProgress {
+  stage: 'downloading' | 'verifying' | 'applying' | string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}

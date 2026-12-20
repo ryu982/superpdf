@@ -1,3 +1,4 @@
+mod updater;
 mod win_platform;
 
 use base64::Engine;
@@ -590,6 +591,92 @@ fn delete_stamp(state: State<'_, AppState>, stamp_id: String) -> Result<Vec<Regi
 }
 
 #[tauri::command]
+fn get_app_version() -> String {
+    updater::CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+async fn check_github_update() -> Result<updater::UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_github_update)
+        .await
+        .map_err(|e| format!("업데이트 확인 작업 오류: {e}"))?
+}
+
+#[tauri::command]
+async fn download_and_apply_update(
+    app: tauri::AppHandle,
+    asset_url: String,
+    asset_name: String,
+    install_kind: String,
+) -> Result<String, String> {
+    let app_clone = app.clone();
+    let kind_clone = install_kind.clone();
+    let downloaded_path = tauri::async_runtime::spawn_blocking(move || {
+        let mut last_emit = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut last_pct: u8 = 255;
+
+        let path = updater::download_release_asset(&asset_url, &asset_name, |downloaded, total| {
+            let pct = if total > 0 {
+                ((downloaded.saturating_mul(100)) / total).min(100) as u8
+            } else {
+                0
+            };
+            let now = std::time::Instant::now();
+            if pct != last_pct || now.duration_since(last_emit).as_millis() >= 120 || downloaded == total {
+                last_pct = pct;
+                last_emit = now;
+                let _ = app_clone.emit(
+                    "superpdf://update-progress",
+                    updater::UpdateProgress {
+                        stage: "downloading".into(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent: pct,
+                        message: format!("다운로드 중... ({pct}%)"),
+                    },
+                );
+            }
+        })?;
+
+        let _ = app_clone.emit(
+            "superpdf://update-progress",
+            updater::UpdateProgress {
+                stage: "applying".into(),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                percent: 100,
+                message: if kind_clone == "portable" {
+                    "업데이트 적용 후 SuperPDF를 자동으로 다시 시작합니다...".into()
+                } else {
+                    "설치 프로그램을 실행하여 업데이트를 진행합니다...".into()
+                },
+            },
+        );
+
+        updater::launch_update_applier(&path, &kind_clone)?;
+        Ok::<PathBuf, String>(path)
+    })
+    .await
+    .map_err(|e| format!("업데이트 적용 작업 오류: {e}"))??;
+
+    // Brief pause so the UI receives the final event before exiting cleanly
+    let exit_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        exit_handle.exit(0);
+    });
+
+    Ok(downloaded_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_github_url(&url)
+}
+
+#[tauri::command]
 fn render_page_png_base64(
     state: State<'_, AppState>,
     tab_id: String,
@@ -822,6 +909,10 @@ pub fn run() {
             register_stamp_from_file,
             register_stamp_from_bytes,
             delete_stamp,
+            get_app_version,
+            check_github_update,
+            download_and_apply_update,
+            open_external_url,
             render_page_png_base64,
         ])
         .run(tauri::generate_context!())

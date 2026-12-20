@@ -5,13 +5,13 @@ Windows에서 빠르고 가볍게 PDF를 보고 편집하는 **로컬 전용 PDF
 
 ## 다운로드
 
-[SuperPDF v0.1.0 · Windows x64](https://github.com/ryu982/superpdf/releases/tag/v0.1.0)
+[SuperPDF v0.2.0 · Windows x64](https://github.com/ryu982/superpdf/releases/tag/v0.2.0)
 
 | 용도 | 다운로드 | 사용 방법 |
 | --- | --- | --- |
-| 설치형 (EXE) | [SuperPDF_0.1.0_x64-setup.exe](https://github.com/ryu982/superpdf/releases/download/v0.1.0/SuperPDF_0.1.0_x64-setup.exe) | 시작 메뉴·바탕화면 바로가기와 PDF·이미지 파일 연결을 함께 설치합니다. |
-| 설치형 (MSI) | [SuperPDF_0.1.0_x64_ko-KR.msi](https://github.com/ryu982/superpdf/releases/download/v0.1.0/SuperPDF_0.1.0_x64_ko-KR.msi) | Windows 표준 설치 관리자(MSI) 패키지입니다. |
-| 무설치형 | [SuperPDF.exe](https://github.com/ryu982/superpdf/releases/download/v0.1.0/SuperPDF.exe) | PDFium 엔진이 내장된 단일 실행 파일입니다. 원하는 폴더에 두고 바로 실행합니다. |
+| 설치형 (EXE) | [SuperPDF_0.2.0_x64-setup.exe](https://github.com/ryu982/superpdf/releases/download/v0.2.0/SuperPDF_0.2.0_x64-setup.exe) | 시작 메뉴·바탕화면 바로가기와 PDF·이미지 파일 연결을 함께 설치합니다. |
+| 설치형 (MSI) | [SuperPDF_0.2.0_x64_ko-KR.msi](https://github.com/ryu982/superpdf/releases/download/v0.2.0/SuperPDF_0.2.0_x64_ko-KR.msi) | Windows 표준 설치 관리자(MSI) 패키지입니다. |
+| 무설치형 | [SuperPDF.exe](https://github.com/ryu982/superpdf/releases/download/v0.2.0/SuperPDF.exe) | PDFium 엔진이 내장된 단일 실행 파일입니다. 원하는 폴더에 두고 바로 실행합니다. |
 
 ## 주요 기능
 
@@ -30,6 +30,8 @@ Windows에서 빠르고 가볍게 PDF를 보고 편집하는 **로컬 전용 PDF
 - **개인정보 탐색 및 영구 가림**
   - 성명·주민등록번호·연락처·이메일·계좌번호·사업자번호를 100% 로컬에서 자동 탐색합니다.
   - 드래그 모자이크와 **300DPI 픽셀 치환 영구 가림(True Redaction)** 및 PDF 메타데이터 자동 삭제를 지원합니다.
+- **GitHub 자동 업데이트 확인 및 원클릭 업그레이드**
+  - 프로그램 실행 시 GitHub Releases 최신 배포 버전을 백그라운드로 자동 확인하며, 새 버전이 있으면 변경 내역과 함께 한 번의 클릭으로 다운로드·검증·업데이트(포터블 자동 교체·재시작 / 설치형 업그레이드)를 진행합니다. (`설정 → 업데이트 · 버전`에서 자동 확인 켜기/끄기 및 수동 확인 가능)
 
 ## 기본 단축키 (`Ctrl + ,` 설정에서 변경 가능)
 

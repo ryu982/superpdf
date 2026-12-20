@@ -5,6 +5,7 @@
   import { api, isTauri, pageRenderUrl, stampImageUrl } from './lib/api';
   import SettingsModal, { DEFAULT_SHORTCUTS, type AppSettings } from './lib/SettingsModal.svelte';
   import StampModal from './lib/StampModal.svelte';
+  import UpdateModal from './lib/UpdateModal.svelte';
   import type {
     BookmarkItem,
     CompressionPreset,
@@ -17,6 +18,7 @@
     PiiMatch,
     RegisteredStamp,
     SearchHit,
+    UpdateInfo,
     WorkspaceSnapshot,
   } from './lib/types';
 
@@ -61,6 +63,8 @@
       maskChar: '*',
       partialMasking: true,
       dontAskDefaultViewer: false,
+      autoCheckUpdates: true,
+      skippedUpdateVersion: '',
       shortcuts: { ...DEFAULT_SHORTCUTS },
     };
   }
@@ -130,6 +134,11 @@
   let showDefaultViewerPrompt = $state(false);
   let promptDontAsk = $state(false);
   let promptRegistering = $state(false);
+
+  // GitHub Release Auto-Updater State
+  let appVersion = $state('0.2.0');
+  let availableUpdate = $state<UpdateInfo | null>(null);
+  let showUpdateModal = $state(false);
 
   // Registered Seal / Stamp Library State
   let registeredStamps = $state<RegisteredStamp[]>([]);
@@ -324,6 +333,31 @@
     settings = defaultSettings();
     void syncBackendSettings();
     notify('모든 설정과 단축키를 기본값으로 복원했습니다.');
+  }
+
+  async function checkForUpdates(manual: boolean): Promise<UpdateInfo | null> {
+    if (!isTauri()) return null;
+    try {
+      const info = await api.checkGithubUpdate();
+      appVersion = info.currentVersion;
+      if (info.updateAvailable) {
+        availableUpdate = info;
+        if (manual || (info.latestVersion !== settings.skippedUpdateVersion && !showDefaultViewerPrompt)) {
+          showUpdateModal = true;
+        }
+      } else {
+        availableUpdate = info;
+        if (manual) {
+          notify(`현재 최신 버전(v${info.currentVersion})을 사용 중입니다.`);
+        }
+      }
+      return info;
+    } catch (e) {
+      if (manual) {
+        notify(`업데이트 확인 실패: ${e}`, true);
+      }
+      return null;
+    }
   }
 
   async function runBusy<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
@@ -1088,9 +1122,11 @@
 
   onMount(() => {
     let unlistenDrag: (() => void) | null = null;
+    let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 
     if (isTauri()) {
       api.getSnapshot().then((s) => (snapshot = s)).catch(() => {});
+      api.getAppVersion().then((v) => (appVersion = v)).catch(() => {});
       api
         .listStamps()
         .then((list) => {
@@ -1102,6 +1138,13 @@
         })
         .catch(() => {});
       void syncBackendSettings();
+
+      // Silent background check against GitHub Releases on launch
+      updateCheckTimer = setTimeout(() => {
+        if (settings.autoCheckUpdates) {
+          void checkForUpdates(false);
+        }
+      }, 1200);
 
       // Ask on startup if SuperPDF is not yet registered as a Windows default viewer
       if (!settings.dontAskDefaultViewer) {
@@ -1336,6 +1379,7 @@
 
     return () => {
       unlistenDrag?.();
+      if (updateCheckTimer) clearTimeout(updateCheckTimer);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('paste', onPaste);
       window.removeEventListener('wheel', onWheel);
@@ -1600,6 +1644,15 @@
     </div>
 
     <div class="flex items-center gap-2 shrink-0 text-slate-600">
+      {#if availableUpdate?.updateAvailable}
+        <button
+          onclick={() => (showUpdateModal = true)}
+          class="px-2 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
+          title={`새 버전 v${availableUpdate.latestVersion} 업데이트 가능`}
+        >
+          <span>⬆ v{availableUpdate.latestVersion} 업데이트</span>
+        </button>
+      {/if}
       <span class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px]">
         🔒 로컬 전용
         {#if snapshot.capabilities.hancomComAvailable}· 한글{/if}
@@ -1715,6 +1768,9 @@
         </button>
         <button onclick={() => { showFileMenu = false; showSettingsModal = true; }} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between text-slate-700">
           <span>⚙ 설정 · 단축키 · 기본 뷰어</span><span class="text-slate-400 text-[11px]">{settings.shortcuts.openSettings}</span>
+        </button>
+        <button onclick={() => { showFileMenu = false; void checkForUpdates(true); }} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between text-slate-700">
+          <span>⬆ GitHub 업데이트 확인</span><span class="text-slate-400 text-[11px]">v{appVersion}</span>
         </button>
         <div class="my-1 border-t border-ez-line"></div>
         <button onclick={() => isTauri() && api.quitApp()} class="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-700 flex items-center justify-between">
@@ -2593,13 +2649,28 @@
       </div>
     {/if}
 
-    <!-- Settings Modal (Ctrl + ,) with Shortcuts & Windows Default Viewer -->
+    <!-- Settings Modal (Ctrl + ,) with Shortcuts, Windows Default Viewer & Updates -->
     <SettingsModal
       bind:open={showSettingsModal}
       bind:settings={settings}
       capabilities={snapshot.capabilities}
+      appVersion={appVersion}
+      availableUpdate={availableUpdate}
+      onCheckUpdates={() => checkForUpdates(true)}
+      onOpenUpdateModal={() => (showUpdateModal = true)}
       onApplyBackend={syncBackendSettings}
       onResetDefaults={resetAllSettings}
+      onNotify={notify}
+    />
+
+    <!-- GitHub Release Auto-Update Modal -->
+    <UpdateModal
+      bind:open={showUpdateModal}
+      info={availableUpdate}
+      onSkipVersion={(ver) => {
+        settings.skippedUpdateVersion = ver;
+        notify(`v${ver} 자동 알림을 건너뜁니다. (설정에서 언제든 다시 확인 가능)`);
+      }}
       onNotify={notify}
     />
 

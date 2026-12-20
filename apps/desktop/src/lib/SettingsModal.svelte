@@ -74,18 +74,24 @@
     maskChar: '*' | '●' | '■';
     partialMasking: boolean;
     dontAskDefaultViewer: boolean;
+    autoCheckUpdates: boolean;
+    skippedUpdateVersion: string;
     shortcuts: ShortcutMap;
   }
 </script>
 
 <script lang="ts">
   import { api, isTauri } from './api';
-  import type { EngineCapabilities } from './types';
+  import type { EngineCapabilities, UpdateInfo } from './types';
 
   let {
     open = $bindable(false),
     settings = $bindable<AppSettings>(),
     capabilities,
+    appVersion = '0.2.0',
+    availableUpdate = null,
+    onCheckUpdates,
+    onOpenUpdateModal,
     onApplyBackend,
     onResetDefaults,
     onNotify,
@@ -93,15 +99,21 @@
     open: boolean;
     settings: AppSettings;
     capabilities: EngineCapabilities;
+    appVersion?: string;
+    availableUpdate?: UpdateInfo | null;
+    onCheckUpdates?: () => Promise<UpdateInfo | null>;
+    onOpenUpdateModal?: () => void;
     onApplyBackend: () => void;
     onResetDefaults: () => void;
     onNotify: (msg: string, isError?: boolean) => void;
   } = $props();
 
-  let activeTab = $state<'ui' | 'shortcuts' | 'viewer' | 'convert' | 'evidence' | 'security'>('ui');
+  let activeTab = $state<'ui' | 'shortcuts' | 'viewer' | 'convert' | 'evidence' | 'security' | 'update'>('ui');
   let recordingKey = $state<keyof ShortcutMap | null>(null);
   let viewerRegistered = $state(false);
   let viewerBusy = $state(false);
+  let checkingUpdate = $state(false);
+  let updateStatusText = $state<string | null>(null);
 
   $effect(() => {
     if (open && isTauri()) {
@@ -216,6 +228,7 @@
             { id: 'convert', label: '🖼 이미지 · 변환 엔진' },
             { id: 'evidence', label: '🔖 증거번호 · 법인정보' },
             { id: 'security', label: '🛡 개인정보 · 저장' },
+            { id: 'update', label: '⬆ 업데이트 · 버전' },
           ] as item}
             <button
               onclick={() => {
@@ -498,7 +511,7 @@
               </div>
             </div>
 
-          {:else}
+          {:else if activeTab === 'security'}
             <div class="space-y-4">
               <div class="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
                 <div class="font-bold text-slate-800">개인정보 마스킹 기본 설정</div>
@@ -527,6 +540,85 @@
                   <input type="checkbox" bind:checked={settings.normalizeA4} class="accent-ez-red" />
                   <span>영구 삭제 페이지 A4 크기 통일</span>
                 </label>
+              </div>
+            </div>
+
+          {:else}
+            <div class="space-y-4">
+              <div class="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-3">
+                <div class="flex items-center justify-between">
+                  <div>
+                    <div class="font-bold text-slate-800">SuperPDF 버전 및 GitHub 자동 업데이트</div>
+                    <div class="text-[11px] text-slate-500 mt-0.5">
+                      현재 버전: <strong class="font-mono text-slate-800">v{appVersion}</strong> · 배포 저장소: <span class="font-mono">ryu982/superpdf</span>
+                    </div>
+                  </div>
+                  {#if availableUpdate?.updateAvailable}
+                    <span class="px-2 py-0.5 rounded-full bg-ez-red text-white font-bold text-[11px]">
+                      v{availableUpdate.latestVersion} 사용 가능
+                    </span>
+                  {:else}
+                    <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold text-[11px]">
+                      최신 확인 준비됨
+                    </span>
+                  {/if}
+                </div>
+
+                <label class="flex items-center gap-2 text-slate-700 cursor-pointer pt-1">
+                  <input type="checkbox" bind:checked={settings.autoCheckUpdates} class="accent-ez-red" />
+                  <span>프로그램 실행 시 GitHub 최신 배포 버전 자동 확인</span>
+                </label>
+
+                <div class="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    disabled={checkingUpdate || !onCheckUpdates}
+                    onclick={async () => {
+                      if (!onCheckUpdates) return;
+                      checkingUpdate = true;
+                      updateStatusText = null;
+                      try {
+                        const info = await onCheckUpdates();
+                        if (info) {
+                          updateStatusText = info.updateAvailable
+                            ? `새 버전 v${info.latestVersion}이 배포되었습니다.`
+                            : `현재 최신 버전(v${info.currentVersion})을 사용 중입니다.`;
+                        }
+                      } finally {
+                        checkingUpdate = false;
+                      }
+                    }}
+                    class="px-3.5 py-2 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold disabled:opacity-50"
+                  >
+                    {checkingUpdate ? 'GitHub 확인 중...' : '지금 업데이트 확인'}
+                  </button>
+
+                  {#if availableUpdate?.updateAvailable && onOpenUpdateModal}
+                    <button
+                      onclick={() => {
+                        open = false;
+                        onOpenUpdateModal();
+                      }}
+                      class="px-3.5 py-2 rounded border border-ez-red bg-ez-soft text-ez-redDark font-bold hover:bg-ez-red hover:text-white transition"
+                    >
+                      v{availableUpdate.latestVersion} 업데이트 진행
+                    </button>
+                  {/if}
+
+                  <button
+                    onclick={() => api.openExternalUrl('https://github.com/ryu982/superpdf/releases').catch(() => {})}
+                    class="px-3 py-2 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold"
+                  >
+                    GitHub 릴리스 열기 ↗
+                  </button>
+                </div>
+
+                {#if updateStatusText}
+                  <div class="text-[11px] font-semibold text-slate-700 pt-1">{updateStatusText}</div>
+                {/if}
+              </div>
+
+              <div class="p-3.5 rounded-lg bg-emerald-50/70 border border-emerald-200 text-[11px] text-emerald-900 leading-relaxed">
+                <strong>개인정보 보호 안내:</strong> 열람·편집하는 PDF·한글·이미지 문서는 100% 로컬 PC에서만 처리되며 외부로 전송되지 않습니다. 업데이트 확인 기능은 GitHub 릴리스 버전 번호(<code class="font-mono">api.github.com/repos/ryu982/superpdf/releases/latest</code>)만 조회합니다.
               </div>
             </div>
           {/if}

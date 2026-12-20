@@ -8,6 +8,7 @@ import type {
   PiiMatch,
   RegisteredStamp,
   SearchHit,
+  UpdateInfo,
   WorkspaceSnapshot,
 } from './types';
 
@@ -196,4 +197,10 @@ export const api = {
       defaultSizeMm,
     }),
   deleteStamp: (stampId: string) => invoke<RegisteredStamp[]>('delete_stamp', { stampId }),
+
+  getAppVersion: () => invoke<string>('get_app_version'),
+  checkGithubUpdate: () => invoke<UpdateInfo>('check_github_update'),
+  downloadAndApplyUpdate: (assetUrl: string, assetName: string, installKind: string) =>
+    invoke<string>('download_and_apply_update', { assetUrl, assetName, installKind }),
+  openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
 };
