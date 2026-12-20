@@ -139,7 +139,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.0');
+  let appVersion = $state('0.3.1');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
