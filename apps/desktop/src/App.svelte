@@ -3,6 +3,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { api, isTauri, pageRenderUrl, stampImageUrl } from './lib/api';
+  import ImageInfoPanel from './lib/ImageInfoPanel.svelte';
   import SettingsModal, { DEFAULT_SHORTCUTS, type AppSettings } from './lib/SettingsModal.svelte';
   import StampModal from './lib/StampModal.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
@@ -13,6 +14,7 @@
     DragDropEventPayload,
     EditLayer,
     FileFormat,
+    ImageDetailedInfo,
     PageNode,
     PageRole,
     PiiMatch,
@@ -139,7 +141,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.2');
+  let appVersion = $state('0.3.3');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -193,6 +195,14 @@
   let searchHits = $state<SearchHit[]>([]);
   let searchHitCursor = $state(0);
 
+  // Right-side Pro Image Metadata Inspector & File Delete State
+  let showImageInfoPane = $state(true);
+  let imageInfo = $state<ImageDetailedInfo | null>(null);
+  let imageInfoLoading = $state(false);
+  let imageInfoError = $state<string | null>(null);
+  let imageInfoLoadedKey = $state('');
+  let deletingImageFile = $state(false);
+
   // First-paint coordination for zero-flicker handoff from native Win32 preview
   let uiReadySignaled = false;
   let thumbnailsReady = $state(false);
@@ -236,6 +246,19 @@
     activeTab && activeTab.pages.length > 0
       ? activeTab.pages[Math.min(selectedPageIdx, activeTab.pages.length - 1)]
       : null,
+  );
+
+  const isStandaloneImageTab = $derived(
+    Boolean(activeTab?.siblingImageNav && activeTab.pages.length === 1),
+  );
+
+  const showImageInfoEligible = $derived(
+    Boolean(
+      activeTab &&
+        activePage &&
+        activePage.sourceFormat === 'IMAGE' &&
+        (activeTab.siblingImageNav || activeTab.pages.length === 1),
+    ),
   );
 
   const briefCount = $derived(
@@ -429,6 +452,45 @@
       })
       .catch(() => {
         bookmarks = [];
+      });
+  });
+
+  // Load detailed image metadata (EXIF, DPI, ICC, RGB/Luma histogram) lazily when viewing an image file
+  $effect(() => {
+    const tabId = activeTab?.id ?? '';
+    const nodeId = activePage?.nodeId ?? '';
+    const eligible = showImageInfoEligible && showImageInfoPane;
+    if (!eligible || !tabId || !nodeId || !isTauri()) {
+      if (!showImageInfoEligible) {
+        imageInfo = null;
+        imageInfoError = null;
+        imageInfoLoadedKey = '';
+      }
+      return;
+    }
+    const key = `${tabId}:${nodeId}`;
+    if (imageInfoLoadedKey === key) return;
+    imageInfoLoadedKey = key;
+    imageInfoLoading = true;
+    imageInfoError = null;
+    api
+      .getImageMetadata(tabId, nodeId)
+      .then((meta) => {
+        if (activeTab?.id === tabId && activePage?.nodeId === nodeId) {
+          imageInfo = meta;
+          imageInfoError = null;
+        }
+      })
+      .catch((err) => {
+        if (activeTab?.id === tabId && activePage?.nodeId === nodeId) {
+          imageInfo = null;
+          imageInfoError = String(err);
+        }
+      })
+      .finally(() => {
+        if (activeTab?.id === tabId && activePage?.nodeId === nodeId) {
+          imageInfoLoading = false;
+        }
       });
   });
 
@@ -843,6 +905,36 @@
       return null;
     });
     if (next) applySnapshot(next);
+  }
+
+  async function handleDeleteCurrentImageFile() {
+    if (!activeTab || !isStandaloneImageTab || deletingImageFile || !isTauri()) return;
+    deletingImageFile = true;
+    try {
+      const next = await api.deleteSiblingImage(activeTab.id);
+      imageInfoLoadedKey = '';
+      applySnapshot(next);
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      deletingImageFile = false;
+    }
+  }
+
+  async function handleRevealCurrentImageInExplorer() {
+    if (!activeTab || !activePage || !isTauri()) return;
+    try {
+      await api.revealImageInExplorer(activeTab.id, activePage.nodeId);
+    } catch (e) {
+      notify(String(e), true);
+    }
+  }
+
+  function copyInfoText(text: string, label: string) {
+    navigator.clipboard
+      ?.writeText(text)
+      .then(() => notify(`${label}을(를) 복사했습니다.`))
+      .catch(() => notify('클립보드 복사에 실패했습니다.', true));
   }
 
   async function handleCloseActiveTab() {
@@ -1552,9 +1644,16 @@
       } else if (matchesShortcut(e, sc.rotateCw) && activePage) {
         e.preventDefault();
         void handleRotate(activePage.nodeId, 90);
-      } else if (matchesShortcut(e, sc.deletePage) && activePage) {
+      } else if (
+        activePage &&
+        (matchesShortcut(e, sc.deletePage) || (isStandaloneImageTab && e.key === 'Delete'))
+      ) {
         e.preventDefault();
-        void handleDelete(activePage.nodeId);
+        if (isStandaloneImageTab) {
+          void handleDeleteCurrentImageFile();
+        } else {
+          void handleDelete(activePage.nodeId);
+        }
       } else if (matchesShortcut(e, sc.view1Page)) {
         e.preventDefault();
         setPageViewMode('single');
@@ -2893,30 +2992,30 @@
         </div>
       {/if}
 
+      <!-- Quick Image Viewer Left/Right Floating Arrows positioned safely inside main canvas -->
+      {#if activeTab?.siblingImageNav && activeTab.siblingImageNav.totalCount > 1 && activeTab.pages.length === 1}
+        <button
+          onclick={() => handleNavigateSiblingImage(-1)}
+          class="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-9 h-14 rounded-lg bg-black/45 hover:bg-ez-red text-white text-lg font-bold flex items-center justify-center transition shadow-lg"
+          title="같은 폴더 이전 그림 (←)"
+        >
+          ‹
+        </button>
+        <button
+          onclick={() => handleNavigateSiblingImage(1)}
+          class="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-9 h-14 rounded-lg bg-black/45 hover:bg-ez-red text-white text-lg font-bold flex items-center justify-center transition shadow-lg"
+          title="같은 폴더 다음 그림 (→)"
+        >
+          ›
+        </button>
+      {/if}
+
       <!-- Scrollable Viewport -->
       <div
         bind:this={viewportEl}
         onscroll={onViewportScroll}
         class="flex-1 overflow-auto thin-scroll p-6 flex flex-col items-center gap-5 relative"
       >
-        <!-- Quick Image Viewer Left/Right Floating Arrows when viewing a standalone folder image -->
-        {#if activeTab?.siblingImageNav && activeTab.siblingImageNav.totalCount > 1 && activeTab.pages.length === 1}
-          <button
-            onclick={() => handleNavigateSiblingImage(-1)}
-            class="fixed left-[268px] top-1/2 -translate-y-1/2 z-20 w-9 h-14 rounded-lg bg-black/45 hover:bg-ez-red text-white text-lg font-bold flex items-center justify-center transition shadow-lg"
-            style={!showNavPane ? 'left: 16px;' : ''}
-            title="같은 폴더 이전 그림 (←)"
-          >
-            ‹
-          </button>
-          <button
-            onclick={() => handleNavigateSiblingImage(1)}
-            class="fixed right-4 top-1/2 -translate-y-1/2 z-20 w-9 h-14 rounded-lg bg-black/45 hover:bg-ez-red text-white text-lg font-bold flex items-center justify-center transition shadow-lg"
-            title="같은 폴더 다음 그림 (→)"
-          >
-            ›
-          </button>
-        {/if}
 
         {#if !activeTab || activeTab.pages.length === 0}
           <button
@@ -3023,6 +3122,22 @@
         </div>
       {/if}
     </main>
+
+    <!-- Right-Side Professional Image Details Panel (Auto-shown when opening image files) -->
+    {#if showImageInfoEligible && showImageInfoPane}
+      <ImageInfoPanel
+        info={imageInfo}
+        loading={imageInfoLoading}
+        error={imageInfoError}
+        siblingNav={activeTab?.siblingImageNav ?? null}
+        canDeleteFile={isStandaloneImageTab}
+        deletingFile={deletingImageFile}
+        onClose={() => (showImageInfoPane = false)}
+        onRevealInExplorer={handleRevealCurrentImageInExplorer}
+        onDeleteFile={handleDeleteCurrentImageFile}
+        onCopyText={copyInfoText}
+      />
+    {/if}
 
     <!-- Smart Split-Zone Drop Overlay (Only over Main Canvas when NOT hovering left page panel!) -->
     {#if dropActive && dropZoneHover !== 'page_panel'}
@@ -3203,7 +3318,7 @@
     <div class="flex items-center gap-2 min-w-0 truncate">
       {#if activeTab?.siblingImageNav && activeTab.pages.length === 1}
         <span class="px-1.5 py-0.2 rounded bg-white/20 font-bold shrink-0">
-          🖼 폴더 그림 {activeTab.siblingImageNav.currentIndex + 1} / {activeTab.siblingImageNav.totalCount} (←/→)
+          🖼 폴더 그림 {activeTab.siblingImageNav.currentIndex + 1} / {activeTab.siblingImageNav.totalCount} (←/→ · Del 삭제)
         </span>
         <span class="font-semibold truncate">{activeTab.title}</span>
       {:else if activePage}
@@ -3222,6 +3337,14 @@
           <button onclick={() => handleNavigateSiblingImage(-1)} class="px-1.5 rounded hover:bg-white/20 font-bold" title="이전 그림 (←)">◀ 이전</button>
           <span class="tabular-nums font-semibold px-1">{activeTab.siblingImageNav.currentIndex + 1} / {activeTab.siblingImageNav.totalCount}</span>
           <button onclick={() => handleNavigateSiblingImage(1)} class="px-1.5 rounded hover:bg-white/20 font-bold" title="다음 그림 (→)">다음 ▶</button>
+          <button
+            onclick={handleDeleteCurrentImageFile}
+            disabled={deletingImageFile}
+            class="ml-1 px-1.5 rounded bg-black/25 hover:bg-rose-800/80 disabled:opacity-40 font-bold transition"
+            title="현재 이미지 파일 휴지통으로 삭제 (Delete)"
+          >
+            🗑 삭제
+          </button>
         </div>
       {:else}
         <div class="flex items-center gap-1">
@@ -3253,6 +3376,16 @@
           <span>☰</span><span>연속</span>
         </button>
         <button onclick={() => (viewMode = 'grid')} class={`w-6 h-5 rounded-sm flex items-center justify-center transition ${viewMode === 'grid' ? 'bg-white/25 font-bold' : 'hover:bg-white/15 opacity-85'}`} title="썸네일 그리드 보기">⊞</button>
+        {#if showImageInfoEligible}
+          <button
+            onclick={() => (showImageInfoPane = !showImageInfoPane)}
+            class={`px-1.5 h-5 rounded-sm flex items-center gap-1 transition text-[10px] font-bold ${showImageInfoPane ? 'bg-white/30 text-white ring-1 ring-white/50' : 'hover:bg-white/15 opacity-80'}`}
+            aria-pressed={showImageInfoPane}
+            title={showImageInfoPane ? '오른쪽 이미지 정보 패널 숨기기' : '오른쪽 이미지 정보 패널 보이기'}
+          >
+            <span>ℹ</span><span>정보</span>
+          </button>
+        {/if}
       </div>
 
       <span class="w-px h-3.5 bg-white/30"></span>

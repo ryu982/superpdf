@@ -1345,6 +1345,167 @@ impl WorkspaceSession {
         Ok(self.snapshot())
     }
 
+    /// Resolves the original image file path on disk for a given tab/page node when the source is an Image.
+    pub fn resolve_page_original_image_path(&self, tab_id: &str, node_id: &str) -> Option<PathBuf> {
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        let page = tab.pages.iter().find(|p| p.node_id == node_id)?;
+        if page.source_format != FileFormat::Image {
+            return None;
+        }
+        let src = self.sources.get(&page.source_id)?;
+        if src.original_path.is_file() {
+            Some(src.original_path.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Quick Image Viewer: deletes the currently viewed standalone image file using `delete_fn`
+    /// (typically Windows Recycle Bin) and automatically advances to the next/previous image in the folder.
+    pub fn delete_current_sibling_image<F>(
+        &mut self,
+        tab_id: &str,
+        delete_fn: F,
+    ) -> Result<WorkspaceSnapshot>
+    where
+        F: FnOnce(&Path) -> std::result::Result<(), String>,
+    {
+        let Some((orig_path, orig_name, folder_name)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| {
+                if t.pages.len() == 1 && t.pages[0].source_format == FileFormat::Image {
+                    let src = self.sources.get(&t.pages[0].source_id)?;
+                    if src.original_path.starts_with(&self.cache_dir) || !src.original_path.is_file() {
+                        return None;
+                    }
+                    let folder = src
+                        .original_path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Some((src.original_path.clone(), src.original_name.clone(), folder))
+                } else {
+                    None
+                }
+            })
+        else {
+            return Err(SuperPdfError::NotFound(
+                "삭제할 원본 이미지 파일을 찾을 수 없습니다.".into(),
+            ));
+        };
+
+        let siblings = list_sibling_images(&orig_path);
+        let cur_idx = siblings
+            .iter()
+            .position(|p| paths_equal_ci(p, &orig_path))
+            .unwrap_or(0);
+        let next_path = if siblings.len() > 1 {
+            if cur_idx + 1 < siblings.len() {
+                Some(siblings[cur_idx + 1].clone())
+            } else {
+                Some(siblings[cur_idx - 1].clone())
+            }
+        } else {
+            None
+        };
+
+        delete_fn(&orig_path)
+            .map_err(|msg| SuperPdfError::Image(format!("이미지 삭제 실패: {msg}")))?;
+
+        if let Some(next_p) = next_path {
+            let conv = ingest_and_convert(
+                &next_p,
+                &self.cache_dir,
+                self.prefer_native_com,
+                self.image_margin_mm,
+            )?;
+            let (page_count, dims) = if self.renderer.is_available() {
+                self.renderer
+                    .inspect_pdf(&conv.pdf_path)
+                    .or_else(|_| inspect_pdf(&conv.pdf_path))?
+            } else {
+                inspect_pdf(&conv.pdf_path)?
+            };
+            let file_name = next_p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("image")
+                .to_string();
+            let remaining = list_sibling_images(&next_p);
+            let new_idx = remaining
+                .iter()
+                .position(|p| paths_equal_ci(p, &next_p))
+                .unwrap_or(0);
+
+            let source_id = Uuid::new_v4().to_string();
+            let tier_label = conv.tier.display_label().to_string();
+            self.sources.insert(
+                source_id.clone(),
+                SourceDocument {
+                    id: source_id.clone(),
+                    original_path: next_p,
+                    original_name: file_name.clone(),
+                    format: conv.format,
+                    conversion_tier: conv.tier,
+                    conversion_label: tier_label.clone(),
+                    pdf_backing_path: conv.pdf_path,
+                    content_hash: conv.content_hash,
+                    page_count,
+                    conversion_ms: conv.elapsed_ms,
+                    notice: conv.notice,
+                },
+            );
+
+            let (w_pt, h_pt) = dims.first().copied().unwrap_or((595.28, 841.89));
+            let new_node = PageNode {
+                node_id: Uuid::new_v4().to_string(),
+                source_id,
+                source_name: file_name.clone(),
+                source_format: conv.format,
+                conversion_tier: conv.tier,
+                conversion_label: tier_label,
+                source_page_index: 0,
+                rotation: 0,
+                width_pt: w_pt,
+                height_pt: h_pt,
+                role: PageRole::General,
+                layers: Vec::new(),
+            };
+
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.title = file_name.clone();
+                tab.pages = vec![new_node];
+                tab.dirty = false;
+                tab.sibling_image_nav = Some(SiblingImageNav {
+                    current_index: new_idx,
+                    total_count: remaining.len().max(1),
+                    folder_name,
+                });
+            }
+
+            self.last_status = Some(format!(
+                "🗑 {orig_name} 휴지통으로 삭제됨 ({}/{})",
+                new_idx + 1,
+                remaining.len().max(1)
+            ));
+            Ok(self.snapshot())
+        } else {
+            // No more sibling images left in this folder -> close the tab cleanly
+            self.tabs.retain(|t| t.id != tab_id);
+            if self.active_tab_id.as_deref() == Some(tab_id) {
+                self.active_tab_id = self.tabs.first().map(|t| t.id.clone());
+            }
+            self.last_status = Some(format!(
+                "🗑 {orig_name} 휴지통으로 삭제됨 (폴더에 남은 이미지가 없습니다)"
+            ));
+            Ok(self.snapshot())
+        }
+    }
+
     fn refresh_tab_sibling_nav(&mut self, tab_id: &str) {
         let nav = self
             .tabs

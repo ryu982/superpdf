@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use superpdf_core::{
-    prepare_ingest_files, BookmarkItem, DropTargetMode, EditLayer, ExportOptions, ExportReport,
-    PageRole, PdfRenderer, PiiMatch, RegisteredStamp, SearchHit, WorkspaceSession,
-    WorkspaceSnapshot,
+    inspect_image_detailed, prepare_ingest_files, BookmarkItem, DropTargetMode, EditLayer,
+    ExportOptions, ExportReport, ImageDetailedInfo, PageRole, PdfRenderer, PiiMatch,
+    RegisteredStamp, SearchHit, WorkspaceSession, WorkspaceSnapshot,
 };
 use tauri::{Emitter, Manager, State, UriSchemeResponder};
 
@@ -756,6 +756,51 @@ async fn paste_os_clipboard_files(
         .commit_prepared_files(prepared, target)
         .map(Some)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_image_metadata(
+    state: State<'_, AppState>,
+    tab_id: String,
+    node_id: String,
+) -> Result<ImageDetailedInfo, String> {
+    let img_path = {
+        let guard = state.session.lock();
+        guard
+            .resolve_page_original_image_path(&tab_id, &node_id)
+            .ok_or_else(|| "원본 이미지 파일을 찾을 수 없습니다.".to_string())?
+    };
+    tauri::async_runtime::spawn_blocking(move || inspect_image_detailed(&img_path))
+        .await
+        .map_err(|e| format!("이미지 정보 분석 오류: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_sibling_image(
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .session
+        .lock()
+        .delete_current_sibling_image(&tab_id, win_platform::move_file_to_recycle_bin)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reveal_image_in_explorer(
+    state: State<'_, AppState>,
+    tab_id: String,
+    node_id: String,
+) -> Result<(), String> {
+    let img_path = {
+        let guard = state.session.lock();
+        guard
+            .resolve_page_original_image_path(&tab_id, &node_id)
+            .ok_or_else(|| "원본 이미지 파일을 찾을 수 없습니다.".to_string())?
+    };
+    win_platform::reveal_file_in_explorer(&img_path)
 }
 
 #[tauri::command]
@@ -1524,6 +1569,9 @@ pub fn run() {
             search_tab_text,
             get_tab_bookmarks,
             navigate_sibling_image,
+            get_image_metadata,
+            delete_sibling_image,
+            reveal_image_in_explorer,
             paste_os_clipboard_files,
             quit_app,
             is_default_viewer_registered,

@@ -256,3 +256,72 @@ export interface UpdateProgress {
   percent: number;
   message: string;
 }
+
+export interface ImageGpsInfo {
+  latitude: number;
+  longitude: number;
+  latDms: string;
+  lngDms: string;
+  altitudeM: number | null;
+}
+
+export interface ImageExifInfo {
+  make: string | null;
+  model: string | null;
+  lensMake: string | null;
+  lensModel: string | null;
+  software: string | null;
+  artist: string | null;
+  copyright: string | null;
+  dateTaken: string | null;
+  dateDigitized: string | null;
+  dateModified: string | null;
+  focalLength: string | null;
+  focalLength35mm: string | null;
+  fNumber: string | null;
+  exposureTime: string | null;
+  iso: number | null;
+  exposureBias: string | null;
+  exposureProgram: string | null;
+  meteringMode: string | null;
+  whiteBalance: string | null;
+  flash: string | null;
+  gps: ImageGpsInfo | null;
+}
+
+export interface ImageDetailedInfo {
+  fileName: string;
+  filePath: string;
+  folderPath: string;
+  formatLabel: string;
+  formatDetail: string | null;
+  fileSizeBytes: number;
+  createdMs: number | null;
+  modifiedMs: number | null;
+  widthPx: number;
+  heightPx: number;
+  megapixels: number;
+  aspectRatioLabel: string;
+  orientationLabel: string;
+  exifOrientation: string | null;
+  colorType: string;
+  bitsPerPixel: number;
+  channels: number;
+  hasAlpha: boolean;
+  hasTransparentPixels: boolean;
+  dpiX: number | null;
+  dpiY: number | null;
+  printSizeMm: [number, number] | null;
+  compressionRatio: string | null;
+  iccProfile: string | null;
+  colorSpace: string | null;
+  frameCount: number;
+  exif: ImageExifInfo | null;
+  extraTags: Array<[string, string]>;
+  histR: number[];
+  histG: number[];
+  histB: number[];
+  histLuma: number[];
+  avgBrightnessPct: number;
+  dominantColors: string[];
+}

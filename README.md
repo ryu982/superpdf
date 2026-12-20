@@ -6,13 +6,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.2/SuperPDF_0.3.2_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.3/SuperPDF_0.3.3_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.2/SuperPDF.exe">무설치 버전 ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.3/SuperPDF.exe">무설치 버전 ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.2/SuperPDF_0.3.2_x64_ko-KR.msi">MSI ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.3/SuperPDF_0.3.3_x64_ko-KR.msi">MSI ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.2">v0.3.2 변경 내역</a>
+  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.3">v0.3.3 변경 내역</a>
 </p>
 
 ## Windows에서 설치나 실행이 차단될 때
@@ -44,7 +44,7 @@
 | **증거번호** | 페이지 오른쪽 중앙에 세로로 표시합니다. 여러 쪽에 연속 번호를 매기거나 가지번호를 붙일 수 있습니다. |
 | **도장 날인** | 도장 사진의 흰 배경을 투명하게 처리합니다. 원형·사각 직인, 타원형 막도장, 가로 고무인도 직접 만들 수 있습니다. |
 | **개인정보 가림** | 이름, 주민등록번호, 연락처, 이메일, 계좌번호, 사업자번호를 탐색합니다. 영구 가림은 해당 영역의 픽셀을 교체하며 PDF 메타데이터도 삭제할 수 있습니다. |
-| **이미지 탐색** | Windows 기본 뷰어로 지정할 수 있습니다. 이미지 탭에서 `←`와 `→`로 같은 폴더의 사진을 넘겨봅니다. |
+| **이미지 탐색** | Windows 기본 뷰어로 지정할 수 있습니다. 이미지 탭에서 `←`·`→`로 같은 폴더의 사진을 넘기고, 오른쪽 전문 정보 패널(EXIF·GPS·DPI·히스토그램) 확인 및 `Delete`로 휴지통 삭제를 지원합니다. |
 
 <details>
 <summary><strong>한글·Word 변환과 이미지 여백</strong></summary>

@@ -4,6 +4,7 @@ import type {
   EditLayer,
   ExportOptions,
   ExportReport,
+  ImageDetailedInfo,
   PageRole,
   PiiMatch,
   RegisteredStamp,
@@ -155,6 +156,12 @@ export const api = {
 
   navigateSiblingImage: (tabId: string, delta: number) =>
     invoke<WorkspaceSnapshot>('navigate_sibling_image', { tabId, delta }),
+  getImageMetadata: (tabId: string, nodeId: string) =>
+    invoke<ImageDetailedInfo>('get_image_metadata', { tabId, nodeId }),
+  deleteSiblingImage: (tabId: string) =>
+    invoke<WorkspaceSnapshot>('delete_sibling_image', { tabId }),
+  revealImageInExplorer: (tabId: string, nodeId: string) =>
+    invoke<void>('reveal_image_in_explorer', { tabId, nodeId }),
 
   pasteOsClipboardFiles: (
     mode: 'merge_end' | 'merge_at' | 'new_tab',

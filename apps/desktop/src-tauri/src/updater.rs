@@ -138,7 +138,6 @@ fn cleanup_obsolete_staged_files(keep_asset: Option<&Path>) {
 
 #[cfg(target_os = "windows")]
 fn is_update_applier_running() -> bool {
-    use std::ffi::c_void;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
@@ -146,11 +145,10 @@ fn is_update_applier_running() -> bool {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn OpenMutexW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16)
-            -> *mut c_void;
-        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
-        fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn OpenMutexW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn ReleaseMutex(h_mutex: isize) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
     }
 
     let wide: Vec<u16> = UPDATE_APPLY_MUTEX_NAME
@@ -159,7 +157,7 @@ fn is_update_applier_running() -> bool {
         .collect();
     unsafe {
         let h = OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr());
-        if h.is_null() {
+        if h == 0 {
             return false;
         }
         let wait_res = WaitForSingleObject(h, 0);

@@ -636,3 +636,107 @@ pub fn open_windows_default_apps() -> Result<(), String> {
 pub fn open_windows_default_apps() -> Result<(), String> {
     Ok(())
 }
+
+/// Moves a file safely into the Windows Recycle Bin (`SHFileOperationW` with `FOF_ALLOWUNDO`)
+/// without showing confirmation popups, matching standard Windows image viewers on `Del`.
+#[cfg(target_os = "windows")]
+pub fn move_file_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    if !path.exists() {
+        return Err("파일이 이미 존재하지 않습니다.".into());
+    }
+
+    const FO_DELETE: u32 = 0x0003;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+
+    #[repr(C)]
+    struct ShFileOpStructW {
+        hwnd: isize,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: *mut c_void,
+        lpsz_progress_title: *const u16,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
+    }
+
+    // SHFileOperationW requires an absolute path WITHOUT the `\\?\` verbatim prefix and double-NUL termination.
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw_str = abs.to_string_lossy();
+    let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+    let mut from_wide: Vec<u16> = std::ffi::OsStr::new(clean_str).encode_wide().collect();
+    from_wide.push(0);
+    from_wide.push(0);
+
+    let mut op = ShFileOpStructW {
+        hwnd: 0,
+        w_func: FO_DELETE,
+        p_from: from_wide.as_ptr(),
+        p_to: std::ptr::null(),
+        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        f_any_operations_aborted: 0,
+        h_name_mappings: std::ptr::null_mut(),
+        lpsz_progress_title: std::ptr::null(),
+    };
+
+    let res = unsafe { SHFileOperationW(&mut op) };
+    if res != 0 {
+        return Err(format!("휴지통 이동 실패 (code {res})"));
+    }
+    if op.f_any_operations_aborted != 0 {
+        return Err("파일 삭제가 취소되었습니다.".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn move_file_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
+    std::fs::remove_file(path).map_err(|e| format!("파일 삭제 실패: {e}"))
+}
+
+/// Opens Windows File Explorer with the given file highlighted.
+#[cfg(target_os = "windows")]
+pub fn reveal_file_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw_str = abs.to_string_lossy();
+    let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+    std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{clean_str}"))
+        .spawn()
+        .map_err(|e| format!("탐색기를 열지 못했습니다: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn reveal_file_in_explorer(_path: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_move_file_to_recycle_bin_deletes_temp_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "superpdf_recycle_test_{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, b"superpdf recycle bin test").unwrap();
+        assert!(tmp.exists());
+        move_file_to_recycle_bin(&tmp).expect("SHFileOperationW recycle bin delete should succeed");
+        assert!(!tmp.exists(), "file should be moved to Recycle Bin");
+    }
+}

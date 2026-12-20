@@ -1,6 +1,7 @@
 pub mod convert;
 pub mod error;
 pub mod history;
+pub mod image_meta;
 pub mod model;
 pub mod overlay_pdf;
 pub mod pdf_ops;
@@ -10,6 +11,7 @@ pub mod session;
 pub mod stamps;
 
 pub use error::{Result, SuperPdfError};
+pub use image_meta::{inspect_image_detailed, ImageDetailedInfo, ImageExifInfo, ImageGpsInfo};
 pub use model::*;
 pub use render::{PdfRenderer, RenderedBmp};
 pub use session::{prepare_ingest_files, PreparedFile, WorkspaceSession};
@@ -485,5 +487,178 @@ mod tests {
             .unwrap();
         assert_eq!(report.page_count, 1);
         assert!(native_pdf.exists());
+    }
+
+    #[test]
+    fn test_image_detailed_metadata_exif_dpi_histogram_and_sibling_delete() {
+        let dir = tempdir().unwrap();
+
+        // 1. Build a synthetic JPEG with APP0 JFIF (300 DPI) + APP1 Little-Endian EXIF (Camera + Lens + Exposure + GPS)
+        let jpg_path = dir.path().join("photo_01.jpg");
+        {
+            let mut img = RgbImage::new(160, 120);
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                *p = if x < 80 {
+                    Rgb([220, 40, 30])
+                } else if y < 60 {
+                    Rgb([30, 140, 230])
+                } else {
+                    Rgb([245, 220, 80])
+                };
+            }
+            let mut base_jpeg = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut base_jpeg), ImageFormat::Jpeg)
+                .unwrap();
+
+            // Build minimal valid Little-Endian TIFF EXIF block
+            let mut tiff = Vec::new();
+            tiff.extend_from_slice(b"II");
+            tiff.extend_from_slice(&42u16.to_le_bytes());
+            tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+
+            // IFD0: 5 entries -> Make, Model, XRes, ExifIFD, GPSIFD
+            let ifd0_count: u16 = 5;
+            tiff.extend_from_slice(&ifd0_count.to_le_bytes());
+            let ifd0_end = 8 + 2 + (ifd0_count as usize) * 12 + 4; // 74
+            let make_str = b"Canon\0";
+            let model_str = b"EOS R5\0";
+            let make_off = ifd0_end as u32;
+            let model_off = make_off + make_str.len() as u32;
+            let xres_off = model_off + model_str.len() as u32;
+            let exif_ifd_off = xres_off + 8;
+
+            // ExifIFD: 4 entries -> ExposureTime(1/250), FNumber(f/2.8), ISO(400), FocalLength(50mm)
+            let exif_count: u16 = 4;
+            let exif_data_off = exif_ifd_off + 2 + (exif_count as u32) * 12 + 4;
+            let exp_off = exif_data_off;
+            let fn_off = exp_off + 8;
+            let fl_off = fn_off + 8;
+            let gps_ifd_off = fl_off + 8;
+
+            // GPSIFD: 4 entries -> LatRef('N'), Lat(37,33,58), LngRef('E'), Lng(126,58,40)
+            let gps_count: u16 = 4;
+            let gps_data_off = gps_ifd_off + 2 + (gps_count as u32) * 12 + 4;
+            let lat_off = gps_data_off;
+            let lng_off = lat_off + 24;
+
+            let push_entry = |buf: &mut Vec<u8>, tag: u16, typ: u16, cnt: u32, val: u32| {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&typ.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            };
+            push_entry(&mut tiff, 0x010F, 2, make_str.len() as u32, make_off);
+            push_entry(&mut tiff, 0x0110, 2, model_str.len() as u32, model_off);
+            push_entry(&mut tiff, 0x011A, 5, 1, xres_off);
+            push_entry(&mut tiff, 0x8769, 4, 1, exif_ifd_off);
+            push_entry(&mut tiff, 0x8825, 4, 1, gps_ifd_off);
+            tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+
+            tiff.extend_from_slice(make_str);
+            tiff.extend_from_slice(model_str);
+            tiff.extend_from_slice(&300u32.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+
+            assert_eq!(tiff.len(), exif_ifd_off as usize);
+            tiff.extend_from_slice(&exif_count.to_le_bytes());
+            push_entry(&mut tiff, 0x829A, 5, 1, exp_off);
+            push_entry(&mut tiff, 0x829D, 5, 1, fn_off);
+            push_entry(&mut tiff, 0x8827, 3, 1, 400);
+            push_entry(&mut tiff, 0x920A, 5, 1, fl_off);
+            tiff.extend_from_slice(&0u32.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&250u32.to_le_bytes());
+            tiff.extend_from_slice(&28u32.to_le_bytes());
+            tiff.extend_from_slice(&10u32.to_le_bytes());
+            tiff.extend_from_slice(&50u32.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+
+            assert_eq!(tiff.len(), gps_ifd_off as usize);
+            tiff.extend_from_slice(&gps_count.to_le_bytes());
+            push_entry(&mut tiff, 0x0001, 2, 2, u32::from_le_bytes(*b"N\0\0\0"));
+            push_entry(&mut tiff, 0x0002, 5, 3, lat_off);
+            push_entry(&mut tiff, 0x0003, 2, 2, u32::from_le_bytes(*b"E\0\0\0"));
+            push_entry(&mut tiff, 0x0004, 5, 3, lng_off);
+            tiff.extend_from_slice(&0u32.to_le_bytes());
+            for &(n, d) in &[(37u32, 1u32), (33, 1), (58, 1), (126, 1), (58, 1), (40, 1)] {
+                tiff.extend_from_slice(&n.to_le_bytes());
+                tiff.extend_from_slice(&d.to_le_bytes());
+            }
+
+            // Inject APP1 EXIF right after SOI (FF D8)
+            let mut app1 = Vec::new();
+            app1.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+            let app1_len = (2 + 6 + tiff.len()) as u16;
+            app1.extend_from_slice(&app1_len.to_be_bytes());
+            app1.extend_from_slice(b"Exif\0\0");
+            app1.extend_from_slice(&tiff);
+            app1.extend_from_slice(&base_jpeg[2..]);
+            std::fs::write(&jpg_path, &app1).unwrap();
+        }
+
+        let info = inspect_image_detailed(&jpg_path).unwrap();
+        assert_eq!(info.format_label, "JPEG");
+        assert_eq!(info.width_px, 160);
+        assert_eq!(info.height_px, 120);
+        assert_eq!(info.aspect_ratio_label, "4:3 (1.33)");
+        assert_eq!(info.hist_r.len(), 64);
+        assert_eq!(info.hist_luma.len(), 64);
+        assert!(!info.dominant_colors.is_empty());
+
+        let exif = info.exif.expect("EXIF must be parsed");
+        assert_eq!(exif.make.as_deref(), Some("Canon"));
+        assert_eq!(exif.model.as_deref(), Some("EOS R5"));
+        assert_eq!(exif.exposure_time.as_deref(), Some("1/250 s"));
+        assert_eq!(exif.f_number.as_deref(), Some("f/2.8"));
+        assert_eq!(exif.iso, Some(400));
+        assert_eq!(exif.focal_length.as_deref(), Some("50 mm"));
+        let gps = exif.gps.expect("GPS must be parsed");
+        assert!((gps.latitude - 37.5661).abs() < 0.01);
+        assert!((gps.longitude - 126.9778).abs() < 0.01);
+
+        // 2. Test standalone sibling image deletion: 3 images -> delete #1 -> advances to #2 -> delete #2 -> #3 -> delete #3 -> empty
+        let p2 = dir.path().join("photo_02.png");
+        let p3 = dir.path().join("photo_03.png");
+        make_sample_png(&p2);
+        make_sample_png(&p3);
+
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        let s0 = session
+            .ingest_files(&[jpg_path.clone()], DropTargetMode::NewTab)
+            .unwrap();
+        let tab_id = s0.active_tab_id.clone().unwrap();
+        assert_eq!(s0.tabs[0].sibling_image_nav.as_ref().unwrap().total_count, 3);
+
+        // Delete photo_01.jpg -> should delete from disk and show photo_02.png (1/2)
+        let s1 = session
+            .delete_current_sibling_image(&tab_id, |p| {
+                std::fs::remove_file(p).map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert!(!jpg_path.exists());
+        assert_eq!(s1.tabs[0].title, "photo_02.png");
+        assert_eq!(s1.tabs[0].sibling_image_nav.as_ref().unwrap().current_index, 0);
+        assert_eq!(s1.tabs[0].sibling_image_nav.as_ref().unwrap().total_count, 2);
+
+        // Navigate to photo_03.png (index 1) and delete it -> should step back to photo_02.png (1/1)
+        let s2 = session.navigate_sibling_image(&tab_id, 1).unwrap();
+        assert_eq!(s2.tabs[0].title, "photo_03.png");
+        let s3 = session
+            .delete_current_sibling_image(&tab_id, |p| {
+                std::fs::remove_file(p).map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert!(!p3.exists());
+        assert_eq!(s3.tabs[0].title, "photo_02.png");
+        assert_eq!(s3.tabs[0].sibling_image_nav.as_ref().unwrap().total_count, 1);
+
+        // Delete final remaining photo_02.png -> tab closes cleanly
+        let s4 = session
+            .delete_current_sibling_image(&tab_id, |p| {
+                std::fs::remove_file(p).map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert!(!p2.exists());
+        assert!(s4.tabs.is_empty());
     }
 }
