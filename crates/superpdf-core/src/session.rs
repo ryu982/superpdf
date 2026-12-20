@@ -222,6 +222,44 @@ impl WorkspaceSession {
             .map(|s| s.pdf_backing_path.as_path())
     }
 
+    /// Collects unique existing original disk file paths for currently open tabs
+    /// (with the active tab placed last so reopening restores active focus).
+    pub fn open_original_file_paths(&self) -> Vec<PathBuf> {
+        let mut seen = std::collections::HashSet::<String>::new();
+        let mut ordered_tabs: Vec<&DocumentTab> = self
+            .tabs
+            .iter()
+            .filter(|t| self.active_tab_id.as_deref() != Some(t.id.as_str()))
+            .collect();
+        if let Some(active_id) = self.active_tab_id.as_deref() {
+            if let Some(active) = self.tabs.iter().find(|t| t.id == active_id) {
+                ordered_tabs.push(active);
+            }
+        }
+
+        let mut out = Vec::new();
+        for tab in ordered_tabs {
+            let Some(first_page) = tab.pages.first() else {
+                continue;
+            };
+            let Some(src) = self.sources.get(&first_page.source_id) else {
+                continue;
+            };
+            if !src.original_path.is_file() {
+                continue;
+            }
+            // Skip internal temp conversion/cache files so we only reopen real user documents
+            if src.original_path.starts_with(&self.cache_dir) {
+                continue;
+            }
+            let key = src.original_path.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(src.original_path.clone());
+            }
+        }
+        out
+    }
+
     pub fn get_page_node(&self, tab_id: &str, node_id: &str) -> Option<&PageNode> {
         self.tabs
             .iter()

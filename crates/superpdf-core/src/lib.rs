@@ -661,4 +661,26 @@ mod tests {
         assert!(!p2.exists());
         assert!(s4.tabs.is_empty());
     }
+
+    #[test]
+    fn test_open_original_file_paths_preserves_active_tab_last() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("img_a.png");
+        let b = dir.path().join("img_b.png");
+        make_sample_png(&a);
+        make_sample_png(&b);
+
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        session.set_prefer_native_com(false);
+        session.ingest_files(&[a.clone()], DropTargetMode::NewTab).unwrap();
+        let snap = session.ingest_files(&[b.clone()], DropTargetMode::NewTab).unwrap();
+        let tab_a_id = snap.tabs[0].id.clone();
+
+        // Active tab is currently b -> [a, b]
+        assert_eq!(session.open_original_file_paths(), vec![a.clone(), b.clone()]);
+
+        // Switch active tab to a -> [b, a] so reopening restores a as active
+        session.set_active_tab(&tab_a_id).unwrap();
+        assert_eq!(session.open_original_file_paths(), vec![b, a]);
+    }
 }

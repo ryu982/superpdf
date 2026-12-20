@@ -90,7 +90,7 @@
     open = $bindable(false),
     settings = $bindable<AppSettings>(),
     capabilities,
-    appVersion = '0.3.4',
+    appVersion = '0.3.5',
     availableUpdate = null,
     stagedUpdate = null,
     onCheckUpdates,
@@ -620,7 +620,7 @@
                         }}
                         class="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white font-bold shrink-0"
                       >
-                        지금 재시작 적용
+                        지금 업데이트 적용 · 재실행
                       </button>
                     {/if}
                   </div>

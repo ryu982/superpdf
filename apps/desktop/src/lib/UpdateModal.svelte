@@ -173,11 +173,11 @@
 
         <div class="text-[11px] text-slate-500 leading-relaxed">
           {#if staged && staged.version === info.latestVersion && staged.silentCapable}
-            이미 백그라운드로 다운로드·검증이 완료되었습니다. 지금 재시작해 바로 적용하거나, 이 창을 닫고 평소처럼 작업하신 뒤 <strong>프로그램을 종료하면 자동으로 무음 적용</strong>됩니다.
+            이미 백그라운드로 다운로드·검증이 완료되었습니다. 아래 버튼을 누르면 즉시 업데이트를 적용하고 <strong>SuperPDF가 자동으로 다시 실행</strong>됩니다. (이 창을 닫아도 종료·재시작 시 무음 자동 적용)
           {:else if info.installKind === 'portable'}
-            업데이트를 누르면 최신 SuperPDF.exe를 내려받아 자동 교체한 뒤 프로그램이 다시 실행됩니다.
+            업데이트 적용을 누르면 최신 SuperPDF.exe를 내려받아 교체한 뒤 <strong>SuperPDF가 자동으로 다시 실행</strong>됩니다.
           {:else}
-            업데이트를 누르면 최신 설치 패키지를 내려받아 무음 업그레이드를 진행합니다.
+            업데이트 적용을 누르면 최신 설치 패키지를 내려받아 업그레이드한 뒤 <strong>SuperPDF가 자동으로 다시 실행</strong>됩니다.
           {/if}
         </div>
       </div>
@@ -217,11 +217,7 @@
             onclick={handleStartUpdate}
             class="px-4 py-1.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold disabled:opacity-50"
           >
-            {updating
-              ? '업데이트 중...'
-              : staged && staged.version === info.latestVersion
-                ? '지금 재시작하여 적용'
-                : '지금 업데이트'}
+            {updating ? '업데이트 적용 및 재실행 중...' : '지금 업데이트 적용 · 재실행'}
           </button>
         </div>
       </div>

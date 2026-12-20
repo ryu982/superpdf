@@ -230,7 +230,10 @@ fn notify_ui_ready(app: tauri::AppHandle, state: State<'_, AppState>) {
     if instant_preview::is_active() {
         instant_preview::handoff_to_tauri_window(hwnd);
     } else if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
         let _ = win.show();
+        let _ = win.set_focus();
+        win_platform::bring_hwnd_to_foreground(hwnd);
     }
 }
 
@@ -962,20 +965,37 @@ async fn stage_github_update(
     Ok(staged)
 }
 
+fn collect_open_relaunch_files(app: &tauri::AppHandle) -> Vec<PathBuf> {
+    app.try_state::<AppState>()
+        .map(|st| st.session.lock().open_original_file_paths())
+        .unwrap_or_default()
+}
+
+fn schedule_fast_exit_for_update(app: tauri::AppHandle, delay_ms: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        app.exit(0);
+        // Safety net: if WebView2 delays teardown, guarantee exit so the applier never stalls
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        std::process::exit(0);
+    });
+}
+
 #[tauri::command]
 fn apply_staged_update_now(app: tauri::AppHandle, relaunch: bool) -> Result<bool, String> {
     let maybe_staged = app
         .try_state::<AppState>()
-        .and_then(|st| st.staged_update.lock().take());
+        .and_then(|st| st.staged_update.lock().take())
+        .or_else(updater::load_ready_pending_update_for_current_exe);
     let Some(staged) = maybe_staged else {
         return Ok(false);
     };
+    if relaunch {
+        let open_files = collect_open_relaunch_files(&app);
+        updater::save_relaunch_args(&open_files);
+    }
     updater::launch_update_applier(&staged.asset_path, &staged.install_kind, true, relaunch)?;
-    let exit_handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        exit_handle.exit(0);
-    });
+    schedule_fast_exit_for_update(app, 200);
     Ok(true)
 }
 
@@ -986,18 +1006,25 @@ async fn download_and_apply_update(
     asset_name: String,
     install_kind: String,
 ) -> Result<String, String> {
-    let cached_staged = app.try_state::<AppState>().and_then(|st| {
-        let mut guard = st.staged_update.lock();
-        if guard
-            .as_ref()
-            .map(|s| s.asset_name == asset_name && s.asset_path.exists())
-            .unwrap_or(false)
-        {
-            guard.take()
-        } else {
-            None
-        }
-    });
+    let open_files = collect_open_relaunch_files(&app);
+    let cached_staged = app
+        .try_state::<AppState>()
+        .and_then(|st| {
+            let mut guard = st.staged_update.lock();
+            if guard
+                .as_ref()
+                .map(|s| s.asset_name == asset_name && s.asset_path.exists())
+                .unwrap_or(false)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            updater::load_ready_pending_update_for_current_exe()
+                .filter(|s| s.asset_name == asset_name && s.asset_path.exists())
+        });
 
     let downloaded_path = if let Some(staged) = cached_staged {
         let _ = app.emit(
@@ -1007,14 +1034,16 @@ async fn download_and_apply_update(
                 downloaded_bytes: 0,
                 total_bytes: 0,
                 percent: 100,
-                message: "준비된 업데이트를 즉시 적용하고 다시 시작합니다...".into(),
+                message: "준비된 업데이트를 즉시 적용하고 다시 실행합니다...".into(),
             },
         );
+        updater::save_relaunch_args(&open_files);
         updater::launch_update_applier(&staged.asset_path, &staged.install_kind, true, true)?;
         staged.asset_path
     } else {
         let app_clone = app.clone();
         let kind_clone = install_kind.clone();
+        let relaunch_files = open_files.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let mut last_emit = std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
@@ -1056,13 +1085,14 @@ async fn download_and_apply_update(
                     total_bytes: 0,
                     percent: 100,
                     message: if kind_clone == "portable" {
-                        "업데이트 적용 후 SuperPDF를 자동으로 다시 시작합니다...".into()
+                        "업데이트 적용 후 SuperPDF를 자동으로 다시 실행합니다...".into()
                     } else {
-                        "무음 업그레이드 적용 후 SuperPDF를 다시 시작합니다...".into()
+                        "업그레이드 적용 후 SuperPDF를 자동으로 다시 실행합니다...".into()
                     },
                 },
             );
 
+            updater::save_relaunch_args(&relaunch_files);
             updater::launch_update_applier(&path, &kind_clone, true, true)?;
             Ok::<PathBuf, String>(path)
         })
@@ -1070,11 +1100,7 @@ async fn download_and_apply_update(
         .map_err(|e| format!("업데이트 적용 작업 오류: {e}"))??
     };
 
-    let exit_handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(350));
-        exit_handle.exit(0);
-    });
+    schedule_fast_exit_for_update(app, 250);
 
     Ok(downloaded_path.to_string_lossy().to_string())
 }
@@ -1123,6 +1149,9 @@ pub fn run() {
     for arg in std::env::args_os().skip(1) {
         if arg == "--new-window" {
             allow_new_window = true;
+            continue;
+        }
+        if arg == "--relaunch-focus" {
             continue;
         }
         let p = PathBuf::from(&arg);
@@ -1401,8 +1430,10 @@ pub fn run() {
                     }
                 });
             } else if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
                 let _ = win.show();
                 let _ = win.set_focus();
+                win_platform::bring_hwnd_to_foreground(main_hwnd);
             }
 
             Ok(())

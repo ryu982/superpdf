@@ -283,6 +283,7 @@ pub fn is_default_viewer_registered() -> bool {
 /// Brings a Win32 HWND reliably to the foreground (used when a 2nd instance hands off files).
 #[cfg(target_os = "windows")]
 pub fn bring_hwnd_to_foreground(hwnd: isize) {
+    const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
     #[link(name = "user32")]
     extern "system" {
@@ -290,6 +291,13 @@ pub fn bring_hwnd_to_foreground(hwnd: isize) {
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
         fn BringWindowToTop(hwnd: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
     }
     if hwnd == 0 {
         return;
@@ -297,9 +305,22 @@ pub fn bring_hwnd_to_foreground(hwnd: isize) {
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
         }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg != 0 {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(fg_tid, cur_tid, 0);
+        }
     }
 }
 

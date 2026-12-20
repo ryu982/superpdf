@@ -114,6 +114,10 @@ fn load_pending_manifest(path: &Path) -> Option<PendingUpdateManifest> {
     serde_json::from_slice(&raw).ok()
 }
 
+pub fn save_relaunch_args(cli_files: &[PathBuf]) {
+    write_relaunch_args_to(&relaunch_args_path(), cli_files);
+}
+
 fn write_relaunch_args_to(path: &Path, cli_files: &[PathBuf]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -773,22 +777,54 @@ fn build_applier_script(
             Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
         }"#
         } else {
-            r#"        Write-Log "launching interactive msi installer"
-        Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $assetPath)
-        $relaunchRequested = $false"#
+            r#"        try {
+            Write-Log "launching elevated passive msi installer"
+            $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $assetPath, '/passive', '/norestart') -Verb RunAs -Wait -PassThru -ErrorAction Stop
+            $code = if ($proc) { $proc.ExitCode } else { -1 }
+            Write-Log "msi elevated upgrade exitCode=$code"
+            if ($code -eq 0 -or $code -eq 3010) {
+                Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            Write-Log "msi elevated launch canceled/failed: $($_.Exception.Message)"
+        }"#
         }
     } else if can_silent {
         r#"        $proc = Start-Process -FilePath $assetPath -ArgumentList @('/S') -Wait -PassThru
         $code = if ($proc) { $proc.ExitCode } else { -1 }
         Write-Log "nsis silent upgrade exitCode=$code"
         if ($code -eq 0) {
+            $nsisRan = $true
             Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
         }"#
     } else {
-        r#"        Write-Log "launching interactive nsis installer"
-        Start-Process -FilePath $assetPath
-        $relaunchRequested = $false"#
+        r#"        try {
+            Write-Log "launching elevated silent nsis installer"
+            $proc = Start-Process -FilePath $assetPath -ArgumentList @('/S', '/UPDATE') -Verb RunAs -Wait -PassThru -ErrorAction Stop
+            $code = if ($proc) { $proc.ExitCode } else { -1 }
+            Write-Log "nsis elevated silent upgrade exitCode=$code"
+            if ($code -eq 0) {
+                $nsisRan = $true
+                Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            Write-Log "nsis elevated silent failed ($($_.Exception.Message)); trying interactive wait"
+            try {
+                $proc2 = Start-Process -FilePath $assetPath -ArgumentList @('/UPDATE') -Wait -PassThru -ErrorAction Stop
+                $code2 = if ($proc2) { $proc2.ExitCode } else { -1 }
+                Write-Log "nsis interactive upgrade exitCode=$code2"
+                if ($code2 -eq 0) {
+                    $nsisRan = $true
+                    Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
+                }
+            } catch {
+                Write-Log "nsis interactive launch failed: $($_.Exception.Message)"
+            }
+        }"#
     };
 
     format!(
@@ -800,6 +836,7 @@ $pendingPath = {pending_q}
 $relaunchArgsPath = {relaunch_args_q}
 $logPath = {log_q}
 $relaunchRequested = {relaunch_bool}
+$nsisRan = $false
 
 function Write-Log([string]$m) {{
     try {{
@@ -853,14 +890,58 @@ try {{
         Remove-Item -LiteralPath $relaunchArgsPath -Force -ErrorAction SilentlyContinue
     }}
 
-    if ($shouldRelaunch -and (Test-Path -LiteralPath $targetExe)) {{
-        Write-Log "relaunching targetExe (args=$($launchArgs.Count))"
-        if ($launchArgs.Count -gt 0) {{
-            $quotedArgs = @($launchArgs | ForEach-Object {{ '"' + ($_.ToString().Replace('"', '\"')) + '"' }})
-            Start-Process -FilePath $targetExe -ArgumentList $quotedArgs
-        }} else {{
-            Start-Process -FilePath $targetExe
+    $relaunchExe = $targetExe
+    if ($nsisRan -or -not (Test-Path -LiteralPath $relaunchExe)) {{
+        $regDir = $null
+        try {{
+            $regObj = Get-ItemProperty -Path 'HKCU:\Software\cheong\SuperPDF' -ErrorAction SilentlyContinue
+            if ($regObj -and $regObj.'(default)') {{ $regDir = $regObj.'(default)'.ToString() }}
+        }} catch {{}}
+        $candLocal = Join-Path $env:LOCALAPPDATA 'SuperPDF\SuperPDF.exe'
+        if ($regDir -and (Test-Path -LiteralPath (Join-Path $regDir 'SuperPDF.exe'))) {{
+            $relaunchExe = Join-Path $regDir 'SuperPDF.exe'
+        }} elseif ((-not (Test-Path -LiteralPath $relaunchExe)) -and (Test-Path -LiteralPath $candLocal)) {{
+            $relaunchExe = $candLocal
+        }} elseif ($nsisRan -and ($relaunchExe -imatch '\\Program Files') -and (Test-Path -LiteralPath $candLocal)) {{
+            $relaunchExe = $candLocal
         }}
+    }}
+
+    if ($shouldRelaunch -and (Test-Path -LiteralPath $relaunchExe)) {{
+        $relaunchBase = [System.IO.Path]::GetFileNameWithoutExtension($relaunchExe)
+        $alreadyRunning = @(Get-Process -Name $relaunchBase -ErrorAction SilentlyContinue | Where-Object {{
+            try {{ $_.Path -ieq $relaunchExe }} catch {{ $false }}
+        }})
+        if ($alreadyRunning.Count -gt 0) {{
+            Write-Log "relaunch skipped: already running pid=$($alreadyRunning[0].Id)"
+        }} else {{
+            Start-Sleep -Milliseconds 250
+            $relaunchDir = Split-Path -Parent $relaunchExe
+            $allArgs = @('--relaunch-focus')
+            if ($launchArgs.Count -gt 0) {{
+                $allArgs += @($launchArgs | ForEach-Object {{ '"' + ($_.ToString().Replace('"', '\"')) + '"' }})
+            }}
+            Write-Log "relaunching exe=$relaunchExe (files=$($launchArgs.Count))"
+            $relaunched = $false
+            for ($r = 0; $r -lt 8; $r++) {{
+                try {{
+                    $newProc = Start-Process -FilePath $relaunchExe -ArgumentList $allArgs -WorkingDirectory $relaunchDir -WindowStyle Normal -PassThru -ErrorAction Stop
+                    if ($newProc -and $newProc.Id -gt 0) {{
+                        Write-Log "relaunched pid=$($newProc.Id) try=$r"
+                        $relaunched = $true
+                        break
+                    }}
+                }} catch {{
+                    Write-Log "relaunch try=$r failed: $($_.Exception.Message)"
+                }}
+                Start-Sleep -Milliseconds 400
+            }}
+            if (-not $relaunched) {{
+                Write-Log "relaunch exhausted all retries"
+            }}
+        }}
+    }} elseif ($shouldRelaunch) {{
+        Write-Log "relaunch skipped: target not found ($relaunchExe)"
     }}
     Write-Log "applier finished"
 }} finally {{
@@ -1488,11 +1569,13 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn test_applier_script_generation_is_valid_powershell() {
-        for (kind, asset, relaunch) in [
-            ("installer", r"C:\Temp\SuperPDF_0.3.2_x64-setup.exe", false),
-            ("installer", r"C:\Temp\SuperPDF_0.3.2_x64-setup.exe", true),
-            ("portable", r"C:\Temp\SuperPDF.exe", true),
-            ("installer", r"C:\Temp\SuperPDF_0.3.2_x64_ko-KR.msi", true),
+        for (kind, asset, can_silent, relaunch) in [
+            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64-setup.exe", true, false),
+            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64-setup.exe", true, true),
+            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64-setup.exe", false, true),
+            ("portable", r"C:\Temp\SuperPDF.exe", true, true),
+            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64_ko-KR.msi", true, true),
+            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64_ko-KR.msi", false, true),
         ] {
             let script = build_applier_script(
                 4242,
@@ -1502,13 +1585,20 @@ mod tests {
                 r"C:\Temp\relaunch_args.json",
                 r"C:\Temp\updater.log",
                 kind,
-                true,
+                can_silent,
                 relaunch,
             );
             assert!(script.contains("Local\\SuperPDF_UpdateApply_Mutex"));
             assert!(script.contains("$relaunchArgsPath"));
             assert!(script.contains("$pendingPath"));
+            assert!(script.contains("$relaunchExe"));
+            assert!(script.contains("--relaunch-focus"));
             assert!(script.contains("Write-Log"));
+            // When user clicked Apply Update (relaunch=true), NEVER suppress relaunch even for non-silent installs
+            if relaunch {
+                assert!(script.contains("$relaunchRequested = $true"));
+                assert!(!script.contains("$relaunchRequested = $false"));
+            }
         }
     }
 

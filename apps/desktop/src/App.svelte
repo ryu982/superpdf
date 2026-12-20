@@ -141,7 +141,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.4');
+  let appVersion = $state('0.3.5');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -557,9 +557,20 @@
   }
 
   async function applyStagedRestartNow() {
-    if (!isTauri() || !stagedUpdate) return;
+    if (!isTauri()) return;
     try {
-      await api.applyStagedUpdateNow(true);
+      const applied = await api.applyStagedUpdateNow(true);
+      if (applied) return;
+      if (availableUpdate?.assetUrl && availableUpdate?.assetName) {
+        showUpdateModal = true;
+        await api.downloadAndApplyUpdate(
+          availableUpdate.assetUrl,
+          availableUpdate.assetName,
+          availableUpdate.installKind,
+        );
+      } else if (availableUpdate?.updateAvailable) {
+        showUpdateModal = true;
+      }
     } catch (e) {
       notify(`업데이트 적용 실패: ${e}`, true);
     }
@@ -2100,8 +2111,8 @@
           onclick={() => (showUpdateModal = true)}
           class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
           title={stagedUpdate.silentCapable
-            ? `v${stagedUpdate.version} 백그라운드 준비 완료 (배지를 누르지 않아도 종료·재시작 시 자동 적용 · 클릭해 지금 재시작)`
-            : `v${stagedUpdate.version} 다운로드 완료 (클릭해 업그레이드)`}
+            ? `v${stagedUpdate.version} 백그라운드 준비 완료 (배지를 누르지 않아도 종료·재시작 시 자동 적용 · 클릭해 즉시 적용 후 재실행)`
+            : `v${stagedUpdate.version} 다운로드 완료 (클릭해 업데이트 적용 후 자동 재실행)`}
         >
           <span>✨ v{stagedUpdate.version} 준비됨</span>
         </button>
