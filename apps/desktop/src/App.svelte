@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { api, isTauri, pageRenderUrl, stampImageUrl } from './lib/api';
@@ -25,7 +25,7 @@
 
   type RibbonTab = 'home' | 'edit' | 'view' | 'page' | 'comment' | 'security' | 'convert';
   type NavPaneTab = 'pages' | 'bookmarks' | 'comments' | 'pii' | 'search';
-  type ViewMode = 'single' | 'two_page' | 'three_page' | 'continuous' | 'grid';
+  type ViewMode = 'single' | 'two_page' | 'three_page' | 'grid';
   type CursorTool =
     | 'hand'
     | 'highlight'
@@ -64,6 +64,7 @@
       maskChar: '*',
       partialMasking: true,
       dontAskDefaultViewer: false,
+      continuousScroll: false,
       autoCheckUpdates: true,
       silentAutoUpdate: true,
       skippedUpdateVersion: '',
@@ -154,11 +155,20 @@
 
   // Viewer State
   let viewMode = $state<ViewMode>('single');
+  let lastPageViewMode = $state<'single' | 'two_page' | 'three_page'>('single');
   let cursorTool = $state<CursorTool>('hand');
   let selectedPageIdx = $state(0);
   let pageInputText = $state('0');
   let zoomPct = $state(100);
   let viewportWidthPx = $state(1040);
+  let viewportEl = $state<HTMLDivElement | null>(null);
+  let wheelDeltaAccum = 0;
+  let lastWheelEventAt = 0;
+  let lastWheelFlipAt = 0;
+  let lastInnerScrollAt = 0;
+  let programmaticScrollUntil = 0;
+  let scrollSyncRaf: number | null = null;
+  let prevContinuousSetting: boolean | null = null;
 
   // Status & Toast
   let busyMessage = $state<string | null>(null);
@@ -276,6 +286,41 @@
     return rows;
   });
 
+  const pagesPerSpread = $derived(
+    viewMode === 'three_page' ? 3 : viewMode === 'two_page' ? 2 : 1,
+  );
+
+  const currentSpreadStart = $derived.by(() => {
+    if (!activeTab || activeTab.pages.length === 0) return 0;
+    const clamped = Math.min(selectedPageIdx, activeTab.pages.length - 1);
+    return Math.floor(clamped / pagesPerSpread) * pagesPerSpread;
+  });
+
+  const currentSpreadPages = $derived.by(() => {
+    if (!activeTab || activeTab.pages.length === 0) {
+      return [] as Array<{ page: PageNode; idx: number }>;
+    }
+    const start = currentSpreadStart;
+    const end = Math.min(activeTab.pages.length, start + pagesPerSpread);
+    const list: Array<{ page: PageNode; idx: number }> = [];
+    for (let i = start; i < end; i++) {
+      list.push({ page: activeTab.pages[i], idx: i });
+    }
+    return list;
+  });
+
+  const canStepPrev = $derived(
+    Boolean(activeTab && activeTab.pages.length > 0 && currentSpreadStart > 0),
+  );
+
+  const canStepNext = $derived(
+    Boolean(
+      activeTab &&
+        activeTab.pages.length > 0 &&
+        currentSpreadStart + pagesPerSpread < activeTab.pages.length,
+    ),
+  );
+
   const piiKindsPresent = $derived.by(() => {
     const map = new Map<string, { label: string; total: number; enabled: number }>();
     for (const m of piiMatches) {
@@ -289,6 +334,22 @@
 
   $effect(() => {
     pageInputText = String(activeTab && activeTab.pages.length > 0 ? selectedPageIdx + 1 : 0);
+  });
+
+  $effect(() => {
+    const cur = settings.continuousScroll;
+    if (prevContinuousSetting === null) {
+      prevContinuousSetting = cur;
+      return;
+    }
+    if (cur !== prevContinuousSetting) {
+      prevContinuousSetting = cur;
+      if (cur) {
+        void scrollToPageInContinuous(selectedPageIdx);
+      } else {
+        void resetPagedViewportScroll();
+      }
+    }
   });
 
   function startDeferredBootTasks() {
@@ -387,6 +448,7 @@
     if (tab && tab.pages.length > 0) {
       if (next.activeTabId !== prevTabId) {
         selectedPageIdx = 0;
+        void resetPagedViewportScroll();
       } else {
         selectedPageIdx = Math.min(selectedPageIdx, tab.pages.length - 1);
       }
@@ -479,10 +541,104 @@
     }
   }
 
+  async function resetPagedViewportScroll() {
+    await tick();
+    if (!viewportEl) return;
+    viewportEl.scrollTop = 0;
+  }
+
+  async function scrollToPageInContinuous(targetIdx: number) {
+    programmaticScrollUntil = performance.now() + 260;
+    await tick();
+    if (!viewportEl) return;
+    const targetEl = viewportEl.querySelector<HTMLElement>(`[data-page-index="${targetIdx}"]`);
+    if (!targetEl) return;
+    const vpRect = viewportEl.getBoundingClientRect();
+    const elRect = targetEl.getBoundingClientRect();
+    viewportEl.scrollTop += elRect.top - vpRect.top - 20;
+  }
+
+  function setPageViewMode(mode: 'single' | 'two_page' | 'three_page') {
+    lastPageViewMode = mode;
+    viewMode = mode;
+    if (settings.continuousScroll) {
+      void scrollToPageInContinuous(selectedPageIdx);
+    } else {
+      void resetPagedViewportScroll();
+    }
+  }
+
+  function toggleContinuousScroll() {
+    const next = !settings.continuousScroll;
+    settings.continuousScroll = next;
+    if (viewMode === 'grid') {
+      viewMode = lastPageViewMode;
+    }
+    if (next) {
+      notify(`연속 스크롤 켜짐 (${pagesPerSpread}페이지 보기)`);
+    } else {
+      notify(`연속 스크롤 꺼짐 — 휠 스크롤 시 ${pagesPerSpread}페이지 단위로 넘어갑니다`);
+    }
+  }
+
+  function stepSpread(dir: -1 | 1): boolean {
+    if (!activeTab || activeTab.pages.length === 0) return false;
+    const step = pagesPerSpread;
+    const nextIdx = dir > 0 ? currentSpreadStart + step : currentSpreadStart - step;
+    if (nextIdx < 0 || nextIdx >= activeTab.pages.length) return false;
+    selectedPageIdx = nextIdx;
+    if (viewMode === 'grid') viewMode = lastPageViewMode;
+    if (settings.continuousScroll) {
+      void scrollToPageInContinuous(nextIdx);
+    } else {
+      void resetPagedViewportScroll();
+    }
+    return true;
+  }
+
+  function onViewportScroll() {
+    if (!settings.continuousScroll || viewMode === 'grid' || !viewportEl || !activeTab) return;
+    if (performance.now() < programmaticScrollUntil) return;
+    if (scrollSyncRaf !== null) return;
+    scrollSyncRaf = requestAnimationFrame(() => {
+      scrollSyncRaf = null;
+      if (!viewportEl || !activeTab || !settings.continuousScroll || viewMode === 'grid') return;
+      const vpRect = viewportEl.getBoundingClientRect();
+      const focusY = vpRect.top + Math.min(180, vpRect.height * 0.28);
+      const nodes = viewportEl.querySelectorAll<HTMLElement>('[data-page-index]');
+      let bestIdx = selectedPageIdx;
+      let bestDist = Infinity;
+      for (const el of nodes) {
+        const idx = Number(el.dataset.pageIndex);
+        if (Number.isNaN(idx)) continue;
+        if (pagesPerSpread > 1 && idx % pagesPerSpread !== 0) continue;
+        const r = el.getBoundingClientRect();
+        const dist =
+          focusY >= r.top && focusY <= r.bottom
+            ? 0
+            : Math.min(Math.abs(r.top - focusY), Math.abs(r.bottom - focusY));
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+          if (dist === 0) break;
+        }
+      }
+      if (bestIdx !== selectedPageIdx && bestIdx >= 0 && bestIdx < activeTab.pages.length) {
+        selectedPageIdx = bestIdx;
+      }
+    });
+  }
+
   function jumpToPage(oneBased: number) {
     if (!activeTab || activeTab.pages.length === 0) return;
-    selectedPageIdx = Math.max(0, Math.min(activeTab.pages.length - 1, oneBased - 1));
-    if (viewMode === 'grid') viewMode = 'single';
+    const nextIdx = Math.max(0, Math.min(activeTab.pages.length - 1, oneBased - 1));
+    selectedPageIdx = nextIdx;
+    if (viewMode === 'grid') viewMode = lastPageViewMode;
+    if (settings.continuousScroll) {
+      void scrollToPageInContinuous(nextIdx);
+    } else {
+      void resetPagedViewportScroll();
+    }
   }
 
   function commitPageInput() {
@@ -500,7 +656,7 @@
       stampHover = null;
     }
     if (tool !== 'hand' && viewMode === 'grid') {
-      viewMode = 'single';
+      viewMode = lastPageViewMode;
     }
   }
 
@@ -1401,13 +1557,13 @@
         void handleDelete(activePage.nodeId);
       } else if (matchesShortcut(e, sc.view1Page)) {
         e.preventDefault();
-        viewMode = 'single';
+        setPageViewMode('single');
       } else if (matchesShortcut(e, sc.view2Page)) {
         e.preventDefault();
-        viewMode = 'two_page';
+        setPageViewMode('two_page');
       } else if (matchesShortcut(e, sc.view3Page)) {
         e.preventDefault();
-        viewMode = 'three_page';
+        setPageViewMode('three_page');
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && activeTab && activePage) {
         if (!window.getSelection()?.toString()) {
           e.preventDefault();
@@ -1419,18 +1575,18 @@
         if (activeTab?.siblingImageNav && activeTab.pages.length === 1) {
           e.preventDefault();
           void handleNavigateSiblingImage(1);
-        } else if (activeTab && selectedPageIdx < activeTab.pages.length - 1) {
-          const step = viewMode === 'three_page' ? 3 : viewMode === 'two_page' ? 2 : 1;
-          selectedPageIdx = Math.min(activeTab.pages.length - 1, selectedPageIdx + step);
+        } else if (activeTab && viewMode !== 'grid') {
+          e.preventDefault();
+          stepSpread(1);
         }
       } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         // Standalone Image File -> Navigate to PREVIOUS image in the same folder!
         if (activeTab?.siblingImageNav && activeTab.pages.length === 1) {
           e.preventDefault();
           void handleNavigateSiblingImage(-1);
-        } else if (selectedPageIdx > 0) {
-          const step = viewMode === 'three_page' ? 3 : viewMode === 'two_page' ? 2 : 1;
-          selectedPageIdx = Math.max(0, selectedPageIdx - step);
+        } else if (activeTab && viewMode !== 'grid') {
+          e.preventDefault();
+          stepSpread(-1);
         }
       }
     };
@@ -1473,9 +1629,84 @@
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey) {
+      if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         zoomPct = Math.max(50, Math.min(220, zoomPct + (e.deltaY < 0 ? 10 : -10)));
+        return;
+      }
+
+      // Paged (non-continuous) mouse-wheel spread flipping (1 / 2 / 3 pages per step)
+      if (
+        settings.continuousScroll ||
+        viewMode === 'grid' ||
+        !activeTab ||
+        activeTab.pages.length <= 1 ||
+        !viewportEl ||
+        !(e.target instanceof Node) ||
+        !viewportEl.contains(e.target) ||
+        showSettingsModal ||
+        showStampModal ||
+        showUpdateModal ||
+        showResetConfirm ||
+        showDefaultViewerPrompt ||
+        Boolean(extractedTextPreview)
+      ) {
+        return;
+      }
+
+      if (e.shiftKey || e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        return;
+      }
+
+      const normDeltaY =
+        e.deltaMode === 1
+          ? e.deltaY * 40
+          : e.deltaMode === 2
+            ? e.deltaY * viewportEl.clientHeight
+            : e.deltaY;
+
+      const now = performance.now();
+      if (now - lastWheelFlipAt < 220) {
+        e.preventDefault();
+        return;
+      }
+
+      const dir: -1 | 1 = normDeltaY > 0 ? 1 : -1;
+      const maxScrollTop = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+      const fitsVertically = maxScrollTop <= 2;
+      const atEdge =
+        fitsVertically ||
+        (dir > 0 ? viewportEl.scrollTop >= maxScrollTop - 2 : viewportEl.scrollTop <= 2);
+
+      if (!atEdge) {
+        wheelDeltaAccum = 0;
+        lastInnerScrollAt = now;
+        return;
+      }
+
+      const canMove = dir > 0 ? canStepNext : canStepPrev;
+      if (!canMove) {
+        wheelDeltaAccum = 0;
+        return;
+      }
+
+      e.preventDefault();
+
+      // Let gentle trackpad momentum settle at the edge of a zoomed/tall page before flipping
+      if (!fitsVertically && e.deltaMode === 0 && now - lastInnerScrollAt < 180 && Math.abs(normDeltaY) < 48) {
+        return;
+      }
+
+      if (Math.sign(wheelDeltaAccum) !== dir || now - lastWheelEventAt > 260) {
+        wheelDeltaAccum = 0;
+      }
+      lastWheelEventAt = now;
+      wheelDeltaAccum += normDeltaY;
+
+      if (Math.abs(wheelDeltaAccum) >= 30) {
+        wheelDeltaAccum = 0;
+        lastWheelFlipAt = now;
+        stepSpread(dir);
       }
     };
 
@@ -1488,6 +1719,7 @@
       unlistenSnapshot?.();
       if (updateCheckTimer) clearTimeout(updateCheckTimer);
       if (uiReadyFailsafeTimer) clearTimeout(uiReadyFailsafeTimer);
+      if (scrollSyncRaf !== null) cancelAnimationFrame(scrollSyncRaf);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('paste', onPaste);
       window.removeEventListener('wheel', onWheel);
@@ -1500,13 +1732,14 @@
   {@const effH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt}
   {@const scaleRatio = widthPx / Math.max(1, effW)}
   <div
+    data-page-index={idx}
     class={`relative bg-white a4-shadow overflow-hidden shrink-0 ${
       cursorTool === 'hand'
         ? 'cursor-default'
         : cursorTool === 'evidence_stamp' || cursorTool === 'image_stamp'
           ? 'cursor-pointer'
           : 'cursor-crosshair'
-    } ${idx === selectedPageIdx && viewMode !== 'single' ? 'ring-2 ring-ez-red' : ''}`}
+    } ${idx === selectedPageIdx && (viewMode !== 'single' || settings.continuousScroll) ? 'ring-2 ring-ez-red' : ''}`}
     style={`width: ${widthPx}px; aspect-ratio: ${effW} / ${effH};`}
     onmousedown={(e) => onPageMouseDown(e, page, idx)}
     onmousemove={(e) => onPageMouseMove(e, page)}
@@ -2080,23 +2313,28 @@
         {:else if ribbonTab === 'view'}
           <div class="ribbon-group">
             <div class="flex items-center gap-0.5">
-              <button onclick={() => (viewMode = 'single')} class={`ribbon-btn ${viewMode === 'single' ? 'ribbon-btn-active' : ''}`} title={`1쪽 보기 (${settings.shortcuts.view1Page})`}>
+              <button onclick={() => setPageViewMode('single')} class={`ribbon-btn ${viewMode === 'single' ? 'ribbon-btn-active' : ''}`} title={`1쪽 보기 (${settings.shortcuts.view1Page})`}>
                 <span class="ribbon-icon font-bold">1</span><span>1페이지</span>
               </button>
-              <button onclick={() => (viewMode = 'two_page')} class={`ribbon-btn ${viewMode === 'two_page' ? 'ribbon-btn-active' : ''}`} title={`2쪽 나란히 보기 (${settings.shortcuts.view2Page})`}>
+              <button onclick={() => setPageViewMode('two_page')} class={`ribbon-btn ${viewMode === 'two_page' ? 'ribbon-btn-active' : ''}`} title={`2쪽 나란히 보기 (${settings.shortcuts.view2Page})`}>
                 <span class="ribbon-icon font-bold">2</span><span>2페이지</span>
               </button>
-              <button onclick={() => (viewMode = 'three_page')} class={`ribbon-btn ${viewMode === 'three_page' ? 'ribbon-btn-active' : ''}`} title={`3쪽 나란히 보기 (${settings.shortcuts.view3Page})`}>
+              <button onclick={() => setPageViewMode('three_page')} class={`ribbon-btn ${viewMode === 'three_page' ? 'ribbon-btn-active' : ''}`} title={`3쪽 나란히 보기 (${settings.shortcuts.view3Page})`}>
                 <span class="ribbon-icon font-bold">3</span><span>3페이지</span>
               </button>
-              <button onclick={() => (viewMode = 'continuous')} class={`ribbon-btn ${viewMode === 'continuous' ? 'ribbon-btn-active' : ''}`}>
-                <span class="ribbon-icon">☰</span><span>연속 보기</span>
+              <button
+                onclick={toggleContinuousScroll}
+                class={`ribbon-btn ${settings.continuousScroll && viewMode !== 'grid' ? 'ribbon-btn-active' : ''}`}
+                aria-pressed={settings.continuousScroll}
+                title={settings.continuousScroll ? '연속 스크롤 켜짐 (클릭하여 끄기 — 페이지 단위 넘김)' : '연속 스크롤 꺼짐 — 페이지 단위 넘김 (클릭하여 켜기)'}
+              >
+                <span class="ribbon-icon">☰</span><span>연속 {settings.continuousScroll ? 'ON' : 'OFF'}</span>
               </button>
               <button onclick={() => (viewMode = 'grid')} class={`ribbon-btn ${viewMode === 'grid' ? 'ribbon-btn-active' : ''}`}>
                 <span class="ribbon-icon">⊞</span><span>그리드</span>
               </button>
             </div>
-            <div class="ribbon-group-label">한 화면 페이지 수 · 보기</div>
+            <div class="ribbon-group-label">한 화면 페이지 수 · 스크롤</div>
           </div>
 
           <div class="ribbon-group">
@@ -2656,7 +2894,11 @@
       {/if}
 
       <!-- Scrollable Viewport -->
-      <div class="flex-1 overflow-auto thin-scroll p-6 flex flex-col items-center gap-5 relative">
+      <div
+        bind:this={viewportEl}
+        onscroll={onViewportScroll}
+        class="flex-1 overflow-auto thin-scroll p-6 flex flex-col items-center gap-5 relative"
+      >
         <!-- Quick Image Viewer Left/Right Floating Arrows when viewing a standalone folder image -->
         {#if activeTab?.siblingImageNav && activeTab.siblingImageNav.totalCount > 1 && activeTab.pages.length === 1}
           <button
@@ -2700,10 +2942,10 @@
                 ondragstart={(e) => onThumbDragStart(e, idx)}
                 ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
                 ondrop={(e) => onThumbDrop(e, idx)}
-                onclick={() => { selectedPageIdx = idx; viewMode = 'single'; }}
+                onclick={() => jumpToPage(idx + 1)}
                 role="button"
                 tabindex="0"
-                onkeydown={(e) => { if (e.key === 'Enter') { selectedPageIdx = idx; viewMode = 'single'; } }}
+                onkeydown={(e) => { if (e.key === 'Enter') jumpToPage(idx + 1); }}
                 class="flex flex-col items-center cursor-pointer group"
               >
                 <div class={`w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${idx === selectedPageIdx ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
@@ -2721,31 +2963,47 @@
             {/each}
           </div>
 
-        {:else if viewMode === 'continuous'}
-          {#each activeTab.pages as p, idx (p.nodeId)}
-            {@render pageSurface(p, idx, singlePageWidthPx)}
-          {/each}
+        {:else if settings.continuousScroll}
+          {#if viewMode === 'two_page'}
+            {#each spreadPairs as row (row[0].page.nodeId)}
+              <div class="flex items-start justify-center gap-4 shrink-0">
+                {#each row as item (item.page.nodeId)}
+                  {@render pageSurface(item.page, item.idx, twoPageWidthPx)}
+                {/each}
+              </div>
+            {/each}
+          {:else if viewMode === 'three_page'}
+            {#each tripleRows as row (row[0].page.nodeId)}
+              <div class="flex items-start justify-center gap-3 shrink-0">
+                {#each row as item (item.page.nodeId)}
+                  {@render pageSurface(item.page, item.idx, threePageWidthPx)}
+                {/each}
+              </div>
+            {/each}
+          {:else}
+            {#each activeTab.pages as p, idx (p.nodeId)}
+              {@render pageSurface(p, idx, singlePageWidthPx)}
+            {/each}
+          {/if}
 
         {:else if viewMode === 'two_page'}
-          {#each spreadPairs as row}
-            <div class="flex items-start justify-center gap-4 shrink-0">
-              {#each row as item (item.page.nodeId)}
-                {@render pageSurface(item.page, item.idx, twoPageWidthPx)}
-              {/each}
-            </div>
-          {/each}
+          <div class="my-auto flex items-start justify-center gap-4 shrink-0">
+            {#each currentSpreadPages as item (item.page.nodeId)}
+              {@render pageSurface(item.page, item.idx, twoPageWidthPx)}
+            {/each}
+          </div>
 
         {:else if viewMode === 'three_page'}
-          {#each tripleRows as row}
-            <div class="flex items-start justify-center gap-3 shrink-0">
-              {#each row as item (item.page.nodeId)}
-                {@render pageSurface(item.page, item.idx, threePageWidthPx)}
-              {/each}
-            </div>
-          {/each}
+          <div class="my-auto flex items-start justify-center gap-3 shrink-0">
+            {#each currentSpreadPages as item (item.page.nodeId)}
+              {@render pageSurface(item.page, item.idx, threePageWidthPx)}
+            {/each}
+          </div>
 
         {:else if activePage}
-          {@render pageSurface(activePage, selectedPageIdx, singlePageWidthPx)}
+          <div class="my-auto shrink-0">
+            {@render pageSurface(activePage, selectedPageIdx, singlePageWidthPx)}
+          </div>
         {/if}
       </div>
 
@@ -2968,22 +3226,32 @@
       {:else}
         <div class="flex items-center gap-1">
           <button onclick={() => jumpToPage(1)} disabled={!activeTab || selectedPageIdx === 0} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title="첫 페이지">⏮</button>
-          <button onclick={() => jumpToPage(selectedPageIdx)} disabled={!activeTab || selectedPageIdx === 0} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title="이전 페이지">◀</button>
+          <button onclick={() => stepSpread(-1)} disabled={!canStepPrev} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title={pagesPerSpread > 1 ? `이전 ${pagesPerSpread}페이지 (← / PageUp)` : '이전 페이지 (← / PageUp)'}>◀</button>
           <input type="text" bind:value={pageInputText} onkeydown={(e) => e.key === 'Enter' && commitPageInput()} onblur={commitPageInput} class="w-10 h-4 text-center text-[11px] text-slate-900 bg-white rounded-sm font-semibold focus:outline-none" />
           <span class="tabular-nums opacity-95">/ {activeTab?.pages.length ?? 0}</span>
-          <button onclick={() => jumpToPage(selectedPageIdx + 2)} disabled={!activeTab || selectedPageIdx >= activeTab.pages.length - 1} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title="다음 페이지">▶</button>
+          {#if !settings.continuousScroll && viewMode !== 'grid' && currentSpreadPages.length > 1}
+            <span class="tabular-nums opacity-80 text-[10px]">({currentSpreadPages[0].idx + 1}-{currentSpreadPages[currentSpreadPages.length - 1].idx + 1})</span>
+          {/if}
+          <button onclick={() => stepSpread(1)} disabled={!canStepNext} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title={pagesPerSpread > 1 ? `다음 ${pagesPerSpread}페이지 (→ / PageDown)` : '다음 페이지 (→ / PageDown)'}>▶</button>
           <button onclick={() => activeTab && jumpToPage(activeTab.pages.length)} disabled={!activeTab || selectedPageIdx >= activeTab.pages.length - 1} class="px-1 rounded hover:bg-white/20 disabled:opacity-35" title="마지막 페이지">⏭</button>
         </div>
       {/if}
 
       <span class="w-px h-3.5 bg-white/30"></span>
 
-      <!-- 5 Quick View Mode Buttons: 1쪽 | 2쪽 | 3쪽 | 연속 | 그리드 -->
+      <!-- Quick View Mode Buttons: 1쪽 | 2쪽 | 3쪽 | 연속 토글 | 그리드 -->
       <div class="flex items-center gap-0.5">
-        <button onclick={() => (viewMode = 'single')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'single' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`1페이지 보기 (${settings.shortcuts.view1Page})`}>1</button>
-        <button onclick={() => (viewMode = 'two_page')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'two_page' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`2페이지 나란히 보기 (${settings.shortcuts.view2Page})`}>2</button>
-        <button onclick={() => (viewMode = 'three_page')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'three_page' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`3페이지 나란히 보기 (${settings.shortcuts.view3Page})`}>3</button>
-        <button onclick={() => (viewMode = 'continuous')} class={`w-6 h-5 rounded-sm flex items-center justify-center transition ${viewMode === 'continuous' ? 'bg-white/25 font-bold' : 'hover:bg-white/15 opacity-85'}`} title="연속 스크롤 보기">☰</button>
+        <button onclick={() => setPageViewMode('single')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'single' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`1페이지 보기 (${settings.shortcuts.view1Page})`}>1</button>
+        <button onclick={() => setPageViewMode('two_page')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'two_page' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`2페이지 나란히 보기 (${settings.shortcuts.view2Page})`}>2</button>
+        <button onclick={() => setPageViewMode('three_page')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'three_page' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`3페이지 나란히 보기 (${settings.shortcuts.view3Page})`}>3</button>
+        <button
+          onclick={toggleContinuousScroll}
+          class={`px-1.5 h-5 rounded-sm flex items-center gap-1 transition text-[10px] font-bold ${settings.continuousScroll && viewMode !== 'grid' ? 'bg-white/30 text-white ring-1 ring-white/50' : 'hover:bg-white/15 opacity-80'}`}
+          aria-pressed={settings.continuousScroll}
+          title={settings.continuousScroll ? '연속 스크롤 켜짐 (클릭하여 끄기 — 페이지 단위 넘김)' : '연속 스크롤 꺼짐 — 페이지 단위 넘김 (클릭하여 연속 스크롤 켜기)'}
+        >
+          <span>☰</span><span>연속</span>
+        </button>
         <button onclick={() => (viewMode = 'grid')} class={`w-6 h-5 rounded-sm flex items-center justify-center transition ${viewMode === 'grid' ? 'bg-white/25 font-bold' : 'hover:bg-white/15 opacity-85'}`} title="썸네일 그리드 보기">⊞</button>
       </div>
 

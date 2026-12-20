@@ -74,6 +74,7 @@
     maskChar: '*' | '●' | '■';
     partialMasking: boolean;
     dontAskDefaultViewer: boolean;
+    continuousScroll: boolean;
     autoCheckUpdates: boolean;
     silentAutoUpdate: boolean;
     skippedUpdateVersion: string;
@@ -298,6 +299,22 @@
                     >{p.label}</button>
                   {/each}
                 </div>
+              </div>
+
+              <div class="pt-3 border-t border-slate-200">
+                <label class="flex items-start justify-between gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer hover:bg-slate-100/70 transition">
+                  <div>
+                    <div class="font-bold text-slate-800">연속 스크롤 보기</div>
+                    <div class="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+                      켜면 모든 페이지를 세로로 이어서 스크롤합니다. 끄면 1·2·3페이지 보기 모두 마우스 휠로 페이지(화면) 단위로 깔끔하게 넘어갑니다.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    bind:checked={settings.continuousScroll}
+                    class="mt-0.5 w-4 h-4 accent-ez-red cursor-pointer shrink-0"
+                  />
+                </label>
               </div>
 
               <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">

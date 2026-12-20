@@ -19,5 +19,7 @@ Thumbs.db
 # Downloaded binary runtime (re-fetched via setup script)
 apps/desktop/src-tauri/resources/pdfium.dll
 
-# Local development history archive
+# Local development history archive & reports
 superpdf_dev_history.html
+SuperPDF_개발과정_리포트.html
+*_개발과정*.html
