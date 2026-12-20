@@ -23,3 +23,7 @@ apps/desktop/src-tauri/resources/pdfium.dll
 superpdf_dev_history.html
 SuperPDF_개발과정_리포트.html
 *_개발과정*.html
+
+# Local AI agent instructions
+AGENTS.md
+agents.md
