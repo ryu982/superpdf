@@ -186,23 +186,27 @@ pub struct AppState {
 }
 
 fn apply_silent_staged_update_on_exit(app: &tauri::AppHandle) {
-    if let Some(state) = app.try_state::<AppState>() {
-        let maybe_staged = {
+    let maybe_staged = app
+        .try_state::<AppState>()
+        .and_then(|state| {
             let mut guard = state.staged_update.lock();
             if guard.as_ref().map(|s| s.silent_capable).unwrap_or(false) {
                 guard.take()
             } else {
                 None
             }
-        };
-        if let Some(staged) = maybe_staged {
-            let _ = updater::launch_update_applier(
-                &staged.asset_path,
-                &staged.install_kind,
-                true,
-                false,
-            );
-        }
+        })
+        .or_else(|| {
+            updater::load_ready_pending_update_for_current_exe().filter(|s| s.silent_capable)
+        });
+
+    if let Some(staged) = maybe_staged {
+        let _ = updater::launch_update_applier(
+            &staged.asset_path,
+            &staged.install_kind,
+            true,
+            false,
+        );
     }
 }
 
@@ -896,7 +900,7 @@ async fn stage_github_update(
                 total_bytes: asset_size_bytes,
                 percent: 100,
                 message: if staged.silent_capable {
-                    format!("v{} 준비 완료 — 종료 시 자동 적용됩니다", staged.version)
+                    format!("v{} 준비 완료 — 재시작 시 자동 적용됩니다", staged.version)
                 } else {
                     format!("v{} 다운로드 완료 — 클릭하여 업그레이드하세요", staged.version)
                 },
@@ -1085,6 +1089,13 @@ pub fn run() {
     // 2. Ultra-fast (< 0.5ms) Win32 Named Pipe Single-Instance handoff:
     //    If SuperPDF is already running, open files in a new tab in ~40-80ms and exit immediately!
     if !allow_new_window && win_platform::try_forward_to_existing_instance(&cli_files) {
+        return;
+    }
+
+    // 2.5. Zero-click submarine patch on restart:
+    //      If a verified newer update was pre-staged in background (or an exit applier is mid-flight),
+    //      apply it silently right now without clicking any badge and auto-relaunch with `cli_files`!
+    if updater::try_apply_pending_update_on_startup(&cli_files) {
         return;
     }
 
@@ -1531,6 +1542,14 @@ pub fn run() {
             open_external_url,
             render_page_png_base64,
         ])
-        .run(tauri::generate_context!())
-        .expect("SuperPDF 실행 중 오류가 발생했습니다.");
+        .build(tauri::generate_context!())
+        .expect("SuperPDF 초기화 중 오류가 발생했습니다.")
+        .run(|app_handle, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                apply_silent_staged_update_on_exit(app_handle);
+            }
+        });
 }
