@@ -235,13 +235,22 @@ export interface UpdateInfo {
   publishedAt: string;
   updateAvailable: boolean;
   installKind: 'installer' | 'portable' | string;
+  silentCapable: boolean;
   assetName: string | null;
   assetUrl: string | null;
   assetSizeBytes: number;
 }
 
+export interface StagedUpdate {
+  version: string;
+  assetName: string;
+  assetPath: string;
+  installKind: 'installer' | 'portable' | string;
+  silentCapable: boolean;
+}
+
 export interface UpdateProgress {
-  stage: 'downloading' | 'verifying' | 'applying' | string;
+  stage: 'downloading' | 'verifying' | 'ready' | 'applying' | string;
   downloadedBytes: number;
   totalBytes: number;
   percent: number;

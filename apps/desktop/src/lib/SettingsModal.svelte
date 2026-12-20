@@ -75,6 +75,7 @@
     partialMasking: boolean;
     dontAskDefaultViewer: boolean;
     autoCheckUpdates: boolean;
+    silentAutoUpdate: boolean;
     skippedUpdateVersion: string;
     shortcuts: ShortcutMap;
   }
@@ -82,16 +83,18 @@
 
 <script lang="ts">
   import { api, isTauri } from './api';
-  import type { EngineCapabilities, UpdateInfo } from './types';
+  import type { EngineCapabilities, StagedUpdate, UpdateInfo } from './types';
 
   let {
     open = $bindable(false),
     settings = $bindable<AppSettings>(),
     capabilities,
-    appVersion = '0.2.0',
+    appVersion = '0.3.0',
     availableUpdate = null,
+    stagedUpdate = null,
     onCheckUpdates,
     onOpenUpdateModal,
+    onApplyStagedNow,
     onApplyBackend,
     onResetDefaults,
     onNotify,
@@ -101,8 +104,10 @@
     capabilities: EngineCapabilities;
     appVersion?: string;
     availableUpdate?: UpdateInfo | null;
+    stagedUpdate?: StagedUpdate | null;
     onCheckUpdates?: () => Promise<UpdateInfo | null>;
     onOpenUpdateModal?: () => void;
+    onApplyStagedNow?: () => void;
     onApplyBackend: () => void;
     onResetDefaults: () => void;
     onNotify: (msg: string, isError?: boolean) => void;
@@ -568,6 +573,41 @@
                   <input type="checkbox" bind:checked={settings.autoCheckUpdates} class="accent-ez-red" />
                   <span>프로그램 실행 시 GitHub 최신 배포 버전 자동 확인</span>
                 </label>
+
+                <label class="flex items-start gap-2 text-slate-700 cursor-pointer pl-4">
+                  <input
+                    type="checkbox"
+                    bind:checked={settings.silentAutoUpdate}
+                    disabled={!settings.autoCheckUpdates}
+                    class="mt-0.5 accent-ez-red"
+                  />
+                  <div>
+                    <div class="font-semibold text-slate-800">무음 자동 업데이트 (잠수함 패치)</div>
+                    <div class="text-[11px] text-slate-500">
+                      팝업이나 설치 창 없이 백그라운드로 새 버전을 미리 내려받아 두고, 프로그램을 닫을 때 자동으로 교체합니다.
+                    </div>
+                  </div>
+                </label>
+
+                {#if stagedUpdate}
+                  <div class="p-2.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-900 flex items-center justify-between gap-2 text-[11px]">
+                    <span>
+                      ✨ <strong>v{stagedUpdate.version}</strong> 백그라운드 준비 완료 —
+                      {stagedUpdate.silentCapable ? '프로그램 종료 시 자동 적용됩니다.' : '아래 버튼으로 업그레이드할 수 있습니다.'}
+                    </span>
+                    {#if onApplyStagedNow}
+                      <button
+                        onclick={() => {
+                          open = false;
+                          onApplyStagedNow();
+                        }}
+                        class="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white font-bold shrink-0"
+                      >
+                        지금 재시작 적용
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
 
                 <div class="flex flex-wrap items-center gap-2 pt-1">
                   <button

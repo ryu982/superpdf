@@ -1,16 +1,17 @@
 <script lang="ts">
   import { listen } from '@tauri-apps/api/event';
   import { api, isTauri } from './api';
-  import type { UpdateInfo, UpdateProgress } from './types';
+  import type { StagedUpdate, UpdateInfo, UpdateProgress } from './types';
 
   interface Props {
     open: boolean;
     info: UpdateInfo | null;
+    staged?: StagedUpdate | null;
     onSkipVersion: (version: string) => void;
     onNotify: (msg: string, isError?: boolean) => void;
   }
 
-  let { open = $bindable(false), info, onSkipVersion, onNotify }: Props = $props();
+  let { open = $bindable(false), info, staged = null, onSkipVersion, onNotify }: Props = $props();
 
   let updating = $state(false);
   let progress = $state<UpdateProgress | null>(null);
@@ -35,6 +36,26 @@
 
     updating = true;
     errorMsg = null;
+
+    if (staged && staged.version === info.latestVersion) {
+      progress = {
+        stage: 'applying',
+        downloadedBytes: info.assetSizeBytes,
+        totalBytes: info.assetSizeBytes,
+        percent: 100,
+        message: '미리 내려받은 업데이트를 즉시 적용하고 다시 시작합니다...',
+      };
+      try {
+        const applied = await api.applyStagedUpdateNow(true);
+        if (applied) return;
+      } catch (e) {
+        errorMsg = String(e);
+        updating = false;
+        onNotify(`업데이트 적용 실패: ${e}`, true);
+        return;
+      }
+    }
+
     progress = {
       stage: 'downloading',
       downloadedBytes: 0,
@@ -151,9 +172,13 @@
         {/if}
 
         <div class="text-[11px] text-slate-500 leading-relaxed">
-          {info.installKind === 'portable'
-            ? '업데이트를 누르면 최신 SuperPDF.exe를 내려받아 자동 교체한 뒤 프로그램이 다시 실행됩니다.'
-            : '업데이트를 누르면 최신 설치 패키지를 내려받아 업그레이드를 진행합니다.'}
+          {#if staged && staged.version === info.latestVersion && staged.silentCapable}
+            이미 백그라운드로 다운로드·검증이 완료되었습니다. 지금 재시작해 바로 적용하거나, 이 창을 닫고 평소처럼 작업하신 뒤 <strong>프로그램을 종료하면 자동으로 무음 적용</strong>됩니다.
+          {:else if info.installKind === 'portable'}
+            업데이트를 누르면 최신 SuperPDF.exe를 내려받아 자동 교체한 뒤 프로그램이 다시 실행됩니다.
+          {:else}
+            업데이트를 누르면 최신 설치 패키지를 내려받아 무음 업그레이드를 진행합니다.
+          {/if}
         </div>
       </div>
 
@@ -185,14 +210,18 @@
             onclick={() => (open = false)}
             class="px-3.5 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold disabled:opacity-40"
           >
-            나중에
+            {staged && staged.version === info.latestVersion && staged.silentCapable ? '종료 시 자동 적용' : '나중에'}
           </button>
           <button
             disabled={updating}
             onclick={handleStartUpdate}
             class="px-4 py-1.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold disabled:opacity-50"
           >
-            {updating ? '업데이트 중...' : '지금 업데이트'}
+            {updating
+              ? '업데이트 중...'
+              : staged && staged.version === info.latestVersion
+                ? '지금 재시작하여 적용'
+                : '지금 업데이트'}
           </button>
         </div>
       </div>

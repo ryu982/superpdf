@@ -58,6 +58,28 @@ fn ensure_embedded_pdfium(app: &tauri::App) -> Option<PathBuf> {
 
 pub struct AppState {
     pub session: Mutex<WorkspaceSession>,
+    pub staged_update: Mutex<Option<updater::StagedUpdate>>,
+}
+
+fn apply_silent_staged_update_on_exit(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let maybe_staged = {
+            let mut guard = state.staged_update.lock();
+            if guard.as_ref().map(|s| s.silent_capable).unwrap_or(false) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(staged) = maybe_staged {
+            let _ = updater::launch_update_applier(
+                &staged.asset_path,
+                &staged.install_kind,
+                true,
+                false,
+            );
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -520,6 +542,7 @@ fn paste_os_clipboard_files(
 
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
+    apply_silent_staged_update_on_exit(&app);
     app.exit(0);
 }
 
@@ -603,68 +626,192 @@ async fn check_github_update() -> Result<updater::UpdateInfo, String> {
 }
 
 #[tauri::command]
+async fn stage_github_update(
+    app: tauri::AppHandle,
+    version: String,
+    asset_url: String,
+    asset_name: String,
+    asset_size_bytes: u64,
+    install_kind: String,
+) -> Result<updater::StagedUpdate, String> {
+    let app_clone = app.clone();
+    let staged = tauri::async_runtime::spawn_blocking(move || {
+        let mut last_emit = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut last_pct: u8 = 255;
+
+        let staged = updater::stage_release_asset(
+            &version,
+            &asset_url,
+            &asset_name,
+            asset_size_bytes,
+            &install_kind,
+            |downloaded, total| {
+                let pct = if total > 0 {
+                    ((downloaded.saturating_mul(100)) / total).min(100) as u8
+                } else {
+                    0
+                };
+                let now = std::time::Instant::now();
+                if pct != last_pct
+                    || now.duration_since(last_emit).as_millis() >= 200
+                    || downloaded == total
+                {
+                    last_pct = pct;
+                    last_emit = now;
+                    let _ = app_clone.emit(
+                        "superpdf://update-progress",
+                        updater::UpdateProgress {
+                            stage: "downloading".into(),
+                            downloaded_bytes: downloaded,
+                            total_bytes: total,
+                            percent: pct,
+                            message: format!("백그라운드 업데이트 다운로드 중... ({pct}%)"),
+                        },
+                    );
+                }
+            },
+        )?;
+
+        let _ = app_clone.emit(
+            "superpdf://update-progress",
+            updater::UpdateProgress {
+                stage: "ready".into(),
+                downloaded_bytes: asset_size_bytes,
+                total_bytes: asset_size_bytes,
+                percent: 100,
+                message: if staged.silent_capable {
+                    format!("v{} 준비 완료 — 종료 시 자동 적용됩니다", staged.version)
+                } else {
+                    format!("v{} 다운로드 완료 — 클릭하여 업그레이드하세요", staged.version)
+                },
+            },
+        );
+        Ok::<updater::StagedUpdate, String>(staged)
+    })
+    .await
+    .map_err(|e| format!("백그라운드 업데이트 준비 오류: {e}"))??;
+
+    if let Some(state) = app.try_state::<AppState>() {
+        *state.staged_update.lock() = Some(staged.clone());
+    }
+    Ok(staged)
+}
+
+#[tauri::command]
+fn apply_staged_update_now(app: tauri::AppHandle, relaunch: bool) -> Result<bool, String> {
+    let maybe_staged = app
+        .try_state::<AppState>()
+        .and_then(|st| st.staged_update.lock().take());
+    let Some(staged) = maybe_staged else {
+        return Ok(false);
+    };
+    updater::launch_update_applier(&staged.asset_path, &staged.install_kind, true, relaunch)?;
+    let exit_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        exit_handle.exit(0);
+    });
+    Ok(true)
+}
+
+#[tauri::command]
 async fn download_and_apply_update(
     app: tauri::AppHandle,
     asset_url: String,
     asset_name: String,
     install_kind: String,
 ) -> Result<String, String> {
-    let app_clone = app.clone();
-    let kind_clone = install_kind.clone();
-    let downloaded_path = tauri::async_runtime::spawn_blocking(move || {
-        let mut last_emit = std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(1))
-            .unwrap_or_else(std::time::Instant::now);
-        let mut last_pct: u8 = 255;
+    // Instant 0ms path if already silently pre-downloaded in the background!
+    let cached_staged = app.try_state::<AppState>().and_then(|st| {
+        let mut guard = st.staged_update.lock();
+        if guard
+            .as_ref()
+            .map(|s| s.asset_name == asset_name && s.asset_path.exists())
+            .unwrap_or(false)
+        {
+            guard.take()
+        } else {
+            None
+        }
+    });
 
-        let path = updater::download_release_asset(&asset_url, &asset_name, |downloaded, total| {
-            let pct = if total > 0 {
-                ((downloaded.saturating_mul(100)) / total).min(100) as u8
-            } else {
-                0
-            };
-            let now = std::time::Instant::now();
-            if pct != last_pct || now.duration_since(last_emit).as_millis() >= 120 || downloaded == total {
-                last_pct = pct;
-                last_emit = now;
-                let _ = app_clone.emit(
-                    "superpdf://update-progress",
-                    updater::UpdateProgress {
-                        stage: "downloading".into(),
-                        downloaded_bytes: downloaded,
-                        total_bytes: total,
-                        percent: pct,
-                        message: format!("다운로드 중... ({pct}%)"),
-                    },
-                );
-            }
-        })?;
-
-        let _ = app_clone.emit(
+    let downloaded_path = if let Some(staged) = cached_staged {
+        let _ = app.emit(
             "superpdf://update-progress",
             updater::UpdateProgress {
                 stage: "applying".into(),
                 downloaded_bytes: 0,
                 total_bytes: 0,
                 percent: 100,
-                message: if kind_clone == "portable" {
-                    "업데이트 적용 후 SuperPDF를 자동으로 다시 시작합니다...".into()
-                } else {
-                    "설치 프로그램을 실행하여 업데이트를 진행합니다...".into()
-                },
+                message: "준비된 업데이트를 즉시 적용하고 다시 시작합니다...".into(),
             },
         );
+        updater::launch_update_applier(&staged.asset_path, &staged.install_kind, true, true)?;
+        staged.asset_path
+    } else {
+        let app_clone = app.clone();
+        let kind_clone = install_kind.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut last_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut last_pct: u8 = 255;
 
-        updater::launch_update_applier(&path, &kind_clone)?;
-        Ok::<PathBuf, String>(path)
-    })
-    .await
-    .map_err(|e| format!("업데이트 적용 작업 오류: {e}"))??;
+            let path =
+                updater::download_release_asset(&asset_url, &asset_name, |downloaded, total| {
+                    let pct = if total > 0 {
+                        ((downloaded.saturating_mul(100)) / total).min(100) as u8
+                    } else {
+                        0
+                    };
+                    let now = std::time::Instant::now();
+                    if pct != last_pct
+                        || now.duration_since(last_emit).as_millis() >= 120
+                        || downloaded == total
+                    {
+                        last_pct = pct;
+                        last_emit = now;
+                        let _ = app_clone.emit(
+                            "superpdf://update-progress",
+                            updater::UpdateProgress {
+                                stage: "downloading".into(),
+                                downloaded_bytes: downloaded,
+                                total_bytes: total,
+                                percent: pct,
+                                message: format!("다운로드 중... ({pct}%)"),
+                            },
+                        );
+                    }
+                })?;
+
+            let _ = app_clone.emit(
+                "superpdf://update-progress",
+                updater::UpdateProgress {
+                    stage: "applying".into(),
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    percent: 100,
+                    message: if kind_clone == "portable" {
+                        "업데이트 적용 후 SuperPDF를 자동으로 다시 시작합니다...".into()
+                    } else {
+                        "무음 업그레이드 적용 후 SuperPDF를 다시 시작합니다...".into()
+                    },
+                },
+            );
+
+            updater::launch_update_applier(&path, &kind_clone, true, true)?;
+            Ok::<PathBuf, String>(path)
+        })
+        .await
+        .map_err(|e| format!("업데이트 적용 작업 오류: {e}"))??
+    };
 
     // Brief pause so the UI receives the final event before exiting cleanly
     let exit_handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        std::thread::sleep(std::time::Duration::from_millis(350));
         exit_handle.exit(0);
     });
 
@@ -755,6 +902,7 @@ pub fn run() {
 
             app.manage(AppState {
                 session: Mutex::new(session),
+                staged_update: Mutex::new(None),
             });
             Ok(())
         })
@@ -815,6 +963,9 @@ pub fn run() {
                 .unwrap()
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                apply_silent_staged_update_on_exit(window.app_handle());
+            }
             if let tauri::WindowEvent::DragDrop(dd) = event {
                 match dd {
                     tauri::DragDropEvent::Enter { paths, position } => {
@@ -911,6 +1062,8 @@ pub fn run() {
             delete_stamp,
             get_app_version,
             check_github_update,
+            stage_github_update,
+            apply_staged_update_now,
             download_and_apply_update,
             open_external_url,
             render_page_png_base64,

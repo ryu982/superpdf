@@ -1,9 +1,22 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const GITHUB_REPO_OWNER: &str = "ryu982";
 pub const GITHUB_REPO_NAME: &str = "superpdf";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static APPLIER_LAUNCHED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedUpdate {
+    pub version: String,
+    pub asset_name: String,
+    pub asset_path: PathBuf,
+    pub install_kind: String,
+    pub silent_capable: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +31,7 @@ pub struct UpdateInfo {
     pub update_available: bool,
     /// `"installer"` when installed via NSIS/MSI, `"portable"` for standalone SuperPDF.exe
     pub install_kind: String,
+    pub silent_capable: bool,
     pub asset_name: Option<String>,
     pub asset_url: Option<String>,
     pub asset_size_bytes: u64,
@@ -106,6 +120,25 @@ pub fn detect_install_kind() -> &'static str {
     "portable"
 }
 
+/// Returns true when the current executable directory is user-writable without UAC elevation
+/// (true for portable `SuperPDF.exe` and per-user NSIS `%LOCALAPPDATA%\SuperPDF` installs).
+pub fn is_current_install_writable() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let probe = dir.join(format!(".superpdf_probe_{}.tmp", std::process::id()));
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn is_allowed_github_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
@@ -170,6 +203,7 @@ pub fn check_github_update_for_version(current_ver: &str) -> Result<UpdateInfo, 
             published_at: String::new(),
             update_available: false,
             install_kind: detect_install_kind().to_string(),
+            silent_capable: is_current_install_writable(),
             asset_name: None,
             asset_url: None,
             asset_size_bytes: 0,
@@ -196,6 +230,7 @@ pub fn check_github_update_for_version(current_ver: &str) -> Result<UpdateInfo, 
         published_at: release.published_at.unwrap_or_default(),
         update_available,
         install_kind,
+        silent_capable: is_current_install_writable(),
         asset_name: chosen.map(|a| a.name.clone()),
         asset_url: chosen.map(|a| a.browser_download_url.clone()),
         asset_size_bytes: chosen.map(|a| a.size).unwrap_or(0),
@@ -204,6 +239,32 @@ pub fn check_github_update_for_version(current_ver: &str) -> Result<UpdateInfo, 
 
 pub fn check_github_update() -> Result<UpdateInfo, String> {
     check_github_update_for_version(CURRENT_VERSION)
+}
+
+pub fn validate_binary_file(path: &Path, asset_name: &str) -> Result<(), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("다운로드된 파일 확인 실패: {e}"))?;
+    if meta.len() < 100_000 {
+        return Err("다운로드된 업데이트 파일이 손상되었거나 불완전합니다.".into());
+    }
+
+    let mut header = [0u8; 8];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path)
+            .map_err(|e| format!("다운로드된 파일 열기 실패: {e}"))?;
+        f.read_exact(&mut header)
+            .map_err(|e| format!("다운로드된 파일 헤더 검사 실패: {e}"))?;
+    }
+
+    let lower = asset_name.to_ascii_lowercase();
+    if lower.ends_with(".exe") && &header[..2] != b"MZ" {
+        return Err("다운로드된 실행 파일 형식이 올바르지 않습니다 (PE 헤더 불일치).".into());
+    }
+    if lower.ends_with(".msi") && header != [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
+        return Err("다운로드된 MSI 패키지 형식이 올바르지 않습니다.".into());
+    }
+    Ok(())
 }
 
 pub fn download_release_asset<F>(
@@ -233,31 +294,9 @@ where
 
     http_download_to_file(asset_url, &tmp_path, &mut on_progress)?;
 
-    // Basic binary integrity check (Windows PE EXE or MSI compound file)
-    let meta = std::fs::metadata(&tmp_path)
-        .map_err(|e| format!("다운로드된 파일 확인 실패: {e}"))?;
-    if meta.len() < 100_000 {
+    if let Err(err) = validate_binary_file(&tmp_path, &safe_name) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err("다운로드된 업데이트 파일이 손상되었거나 불완전합니다.".into());
-    }
-
-    let mut header = [0u8; 8];
-    {
-        use std::io::Read;
-        let mut f = std::fs::File::open(&tmp_path)
-            .map_err(|e| format!("다운로드된 파일 열기 실패: {e}"))?;
-        f.read_exact(&mut header)
-            .map_err(|e| format!("다운로드된 파일 헤더 검사 실패: {e}"))?;
-    }
-
-    let lower = safe_name.to_ascii_lowercase();
-    if lower.ends_with(".exe") && &header[..2] != b"MZ" {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err("다운로드된 실행 파일 형식이 올바르지 않습니다 (PE 헤더 불일치).".into());
-    }
-    if lower.ends_with(".msi") && header != [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err("다운로드된 MSI 패키지 형식이 올바르지 않습니다.".into());
+        return Err(err);
     }
 
     if target_path.exists() {
@@ -266,6 +305,73 @@ where
     std::fs::rename(&tmp_path, &target_path)
         .map_err(|e| format!("업데이트 파일 이동 실패: {e}"))?;
     Ok(target_path)
+}
+
+/// Silently downloads (or reuses cached) update asset into `%TEMP%\SuperPDF_Update\staged\`
+/// and verifies binary integrity so it can be applied instantaneously on app exit or restart.
+pub fn stage_release_asset<F>(
+    version: &str,
+    asset_url: &str,
+    asset_name: &str,
+    expected_size: u64,
+    install_kind: &str,
+    mut on_progress: F,
+) -> Result<StagedUpdate, String>
+where
+    F: FnMut(u64, u64),
+{
+    if !is_allowed_github_url(asset_url) {
+        return Err("허용되지 않은 업데이트 다운로드 주소입니다.".into());
+    }
+    let safe_ver = normalize_version(version);
+    let safe_name: String = asset_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if safe_name.is_empty() {
+        return Err("올바르지 않은 배포 파일명입니다.".into());
+    }
+
+    let staged_dir = std::env::temp_dir().join("SuperPDF_Update").join("staged");
+    std::fs::create_dir_all(&staged_dir)
+        .map_err(|e| format!("임시 스테이징 폴더 생성 실패: {e}"))?;
+    let staged_path = staged_dir.join(format!("{safe_ver}_{safe_name}"));
+
+    // Reuse already-staged binary if present and valid
+    let cache_valid = if staged_path.exists() {
+        let size_ok = expected_size == 0
+            || std::fs::metadata(&staged_path)
+                .map(|m| m.len() == expected_size)
+                .unwrap_or(false);
+        size_ok && validate_binary_file(&staged_path, &safe_name).is_ok()
+    } else {
+        false
+    };
+
+    if cache_valid {
+        let sz = std::fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(expected_size);
+        on_progress(sz, sz);
+    } else {
+        let tmp_path = staged_dir.join(format!("{safe_ver}_{safe_name}.part"));
+        http_download_to_file(asset_url, &tmp_path, &mut on_progress)?;
+        if let Err(err) = validate_binary_file(&tmp_path, &safe_name) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if staged_path.exists() {
+            let _ = std::fs::remove_file(&staged_path);
+        }
+        std::fs::rename(&tmp_path, &staged_path)
+            .map_err(|e| format!("스테이징 파일 이동 실패: {e}"))?;
+    }
+
+    Ok(StagedUpdate {
+        version: safe_ver,
+        asset_name: safe_name,
+        asset_path: staged_path,
+        install_kind: install_kind.to_string(),
+        silent_capable: is_current_install_writable(),
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -282,13 +388,25 @@ fn write_utf8_bom_file(path: &Path, content: &str) -> Result<(), String> {
 }
 
 /// Spawns a detached Windows PowerShell updater script that waits for the current SuperPDF
-/// process to exit, then either replaces the portable `SuperPDF.exe` in-place and relaunches it,
-/// or runs the downloaded NSIS/MSI installer.
+/// process to exit, then applies the update:
+/// - `silent = true`: zero UI/wizard (`SuperPDF.exe` in-place atomic swap, NSIS `/S`, or MSI `/qn`)
+///   whenever the current install directory is user-writable.
+/// - `relaunch = true`: automatically relaunches SuperPDF after patching;
+///   `relaunch = false`: silently patches in the background after normal exit without reopening.
 #[cfg(target_os = "windows")]
-pub fn launch_update_applier(downloaded_path: &Path, install_kind: &str) -> Result<(), String> {
+pub fn launch_update_applier(
+    downloaded_path: &Path,
+    install_kind: &str,
+    silent: bool,
+    relaunch: bool,
+) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    if APPLIER_LAUNCHED.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
 
     let current_pid = std::process::id();
     let current_exe =
@@ -301,6 +419,12 @@ pub fn launch_update_applier(downloaded_path: &Path, install_kind: &str) -> Resu
     let dl_str = downloaded_path.to_string_lossy().to_string();
     let exe_str = current_exe.to_string_lossy().to_string();
     let lower_dl = dl_str.to_ascii_lowercase();
+    let can_silent = silent && is_current_install_writable();
+    let relaunch_line = if relaunch {
+        "if (Test-Path $targetExe) { Start-Process -FilePath $targetExe }"
+    } else {
+        "# Silent exit patch: do not reopen after user closed the app"
+    };
 
     let script = if install_kind == "portable"
         && lower_dl.ends_with(".exe")
@@ -313,13 +437,13 @@ $targetExe = {target_q}
 $newExe = {new_q}
 $bakExe = "$targetExe.old"
 
-for ($i = 0; $i -lt 60; $i++) {{
+for ($i = 0; $i -lt 80; $i++) {{
     if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
 
 $copied = $false
-for ($try = 0; $try -lt 20; $try++) {{
+for ($try = 0; $try -lt 25; $try++) {{
     try {{
         if (Test-Path $bakExe) {{ Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }}
         Move-Item -Path $targetExe -Destination $bakExe -Force
@@ -337,31 +461,71 @@ for ($try = 0; $try -lt 20; $try++) {{
 if ($copied) {{
     Remove-Item -Force $bakExe -ErrorAction SilentlyContinue
     Remove-Item -Force $newExe -ErrorAction SilentlyContinue
-    Start-Process -FilePath $targetExe
+    {relaunch_line}
 }}
 "#,
             current_pid = current_pid,
             target_q = ps_single_quote(&exe_str),
             new_q = ps_single_quote(&dl_str),
+            relaunch_line = relaunch_line,
         )
     } else if lower_dl.ends_with(".msi") {
-        format!(
-            r#"$oldPid = {current_pid}
+        if can_silent {
+            format!(
+                r#"$oldPid = {current_pid}
 $msiPath = {msi_q}
-for ($i = 0; $i -lt 60; $i++) {{
+$targetExe = {target_q}
+for ($i = 0; $i -lt 80; $i++) {{
+    if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiPath, '/qn', '/norestart') -Wait
+Remove-Item -Force $msiPath -ErrorAction SilentlyContinue
+{relaunch_line}
+"#,
+                current_pid = current_pid,
+                msi_q = ps_single_quote(&dl_str),
+                target_q = ps_single_quote(&exe_str),
+                relaunch_line = relaunch_line,
+            )
+        } else {
+            format!(
+                r#"$oldPid = {current_pid}
+$msiPath = {msi_q}
+for ($i = 0; $i -lt 80; $i++) {{
     if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
 Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiPath)
 "#,
+                current_pid = current_pid,
+                msi_q = ps_single_quote(&dl_str),
+            )
+        }
+    } else if can_silent {
+        // NSIS silent upgrade (/S): zero wizard UI, upgrades in-place in ~2 seconds!
+        format!(
+            r#"$oldPid = {current_pid}
+$setupPath = {setup_q}
+$targetExe = {target_q}
+for ($i = 0; $i -lt 80; $i++) {{
+    if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Start-Process -FilePath $setupPath -ArgumentList @('/S') -Wait
+Remove-Item -Force $setupPath -ErrorAction SilentlyContinue
+{relaunch_line}
+"#,
             current_pid = current_pid,
-            msi_q = ps_single_quote(&dl_str),
+            setup_q = ps_single_quote(&dl_str),
+            target_q = ps_single_quote(&exe_str),
+            relaunch_line = relaunch_line,
         )
     } else {
         format!(
             r#"$oldPid = {current_pid}
 $setupPath = {setup_q}
-for ($i = 0; $i -lt 60; $i++) {{
+for ($i = 0; $i -lt 80; $i++) {{
     if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
@@ -372,9 +536,12 @@ Start-Process -FilePath $setupPath
         )
     };
 
-    write_utf8_bom_file(&script_path, &script)?;
+    if let Err(err) = write_utf8_bom_file(&script_path, &script) {
+        APPLIER_LAUNCHED.store(false, Ordering::SeqCst);
+        return Err(err);
+    }
 
-    std::process::Command::new("powershell.exe")
+    if let Err(e) = std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -387,13 +554,21 @@ Start-Process -FilePath $setupPath
         ])
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
-        .map_err(|e| format!("업데이트 적용 프로세스 실행 실패: {e}"))?;
+    {
+        APPLIER_LAUNCHED.store(false, Ordering::SeqCst);
+        return Err(format!("업데이트 적용 프로세스 실행 실패: {e}"));
+    }
 
     Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn launch_update_applier(_downloaded_path: &Path, _install_kind: &str) -> Result<(), String> {
+pub fn launch_update_applier(
+    _downloaded_path: &Path,
+    _install_kind: &str,
+    _silent: bool,
+    _relaunch: bool,
+) -> Result<(), String> {
     Err("자동 업데이트 적용은 Windows 환경에서만 지원됩니다.".into())
 }
 

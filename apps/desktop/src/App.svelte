@@ -18,6 +18,7 @@
     PiiMatch,
     RegisteredStamp,
     SearchHit,
+    StagedUpdate,
     UpdateInfo,
     WorkspaceSnapshot,
   } from './lib/types';
@@ -64,6 +65,7 @@
       partialMasking: true,
       dontAskDefaultViewer: false,
       autoCheckUpdates: true,
+      silentAutoUpdate: true,
       skippedUpdateVersion: '',
       shortcuts: { ...DEFAULT_SHORTCUTS },
     };
@@ -135,9 +137,11 @@
   let promptDontAsk = $state(false);
   let promptRegistering = $state(false);
 
-  // GitHub Release Auto-Updater State
-  let appVersion = $state('0.2.0');
+  // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
+  let appVersion = $state('0.3.0');
   let availableUpdate = $state<UpdateInfo | null>(null);
+  let stagedUpdate = $state<StagedUpdate | null>(null);
+  let stagingUpdate = $state(false);
   let showUpdateModal = $state(false);
 
   // Registered Seal / Stamp Library State
@@ -335,21 +339,51 @@
     notify('모든 설정과 단축키를 기본값으로 복원했습니다.');
   }
 
+  async function startSilentBackgroundStage(info: UpdateInfo) {
+    if (!info.assetUrl || !info.assetName || stagingUpdate) return;
+    if (stagedUpdate && stagedUpdate.version === info.latestVersion) return;
+    stagingUpdate = true;
+    try {
+      const staged = await api.stageGithubUpdate({
+        version: info.latestVersion,
+        assetUrl: info.assetUrl,
+        assetName: info.assetName,
+        assetSizeBytes: info.assetSizeBytes,
+        installKind: info.installKind,
+      });
+      stagedUpdate = staged;
+    } catch {
+      // Silent background staging failed (offline/transient) -> leave availableUpdate pill for manual retry
+    } finally {
+      stagingUpdate = false;
+    }
+  }
+
+  async function applyStagedRestartNow() {
+    if (!isTauri() || !stagedUpdate) return;
+    try {
+      await api.applyStagedUpdateNow(true);
+    } catch (e) {
+      notify(`업데이트 적용 실패: ${e}`, true);
+    }
+  }
+
   async function checkForUpdates(manual: boolean): Promise<UpdateInfo | null> {
     if (!isTauri()) return null;
     try {
       const info = await api.checkGithubUpdate();
       appVersion = info.currentVersion;
+      availableUpdate = info;
       if (info.updateAvailable) {
-        availableUpdate = info;
-        if (manual || (info.latestVersion !== settings.skippedUpdateVersion && !showDefaultViewerPrompt)) {
+        if (!manual && settings.silentAutoUpdate && info.assetUrl && info.assetName) {
+          // Silent "submarine patch": download & verify in background with ZERO interrupting modal;
+          // applies automatically on app exit (or 1-click instant restart via subtle top pill).
+          void startSilentBackgroundStage(info);
+        } else if (manual || (info.latestVersion !== settings.skippedUpdateVersion && !showDefaultViewerPrompt)) {
           showUpdateModal = true;
         }
-      } else {
-        availableUpdate = info;
-        if (manual) {
-          notify(`현재 최신 버전(v${info.currentVersion})을 사용 중입니다.`);
-        }
+      } else if (manual) {
+        notify(`현재 최신 버전(v${info.currentVersion})을 사용 중입니다.`);
       }
       return info;
     } catch (e) {
@@ -1644,7 +1678,17 @@
     </div>
 
     <div class="flex items-center gap-2 shrink-0 text-slate-600">
-      {#if availableUpdate?.updateAvailable}
+      {#if stagedUpdate}
+        <button
+          onclick={() => (showUpdateModal = true)}
+          class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
+          title={stagedUpdate.silentCapable
+            ? `v${stagedUpdate.version} 백그라운드 준비 완료 (종료 시 자동 적용 · 클릭해 지금 재시작)`
+            : `v${stagedUpdate.version} 다운로드 완료 (클릭해 업그레이드)`}
+        >
+          <span>✨ v{stagedUpdate.version} 준비됨</span>
+        </button>
+      {:else if availableUpdate?.updateAvailable && !stagingUpdate}
         <button
           onclick={() => (showUpdateModal = true)}
           class="px-2 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
@@ -2656,8 +2700,10 @@
       capabilities={snapshot.capabilities}
       appVersion={appVersion}
       availableUpdate={availableUpdate}
+      stagedUpdate={stagedUpdate}
       onCheckUpdates={() => checkForUpdates(true)}
       onOpenUpdateModal={() => (showUpdateModal = true)}
+      onApplyStagedNow={applyStagedRestartNow}
       onApplyBackend={syncBackendSettings}
       onResetDefaults={resetAllSettings}
       onNotify={notify}
@@ -2667,6 +2713,7 @@
     <UpdateModal
       bind:open={showUpdateModal}
       info={availableUpdate}
+      staged={stagedUpdate}
       onSkipVersion={(ver) => {
         settings.skippedUpdateVersion = ver;
         notify(`v${ver} 자동 알림을 건너뜁니다. (설정에서 언제든 다시 확인 가능)`);

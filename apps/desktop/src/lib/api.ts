@@ -8,6 +8,7 @@ import type {
   PiiMatch,
   RegisteredStamp,
   SearchHit,
+  StagedUpdate,
   UpdateInfo,
   WorkspaceSnapshot,
 } from './types';
@@ -200,6 +201,15 @@ export const api = {
 
   getAppVersion: () => invoke<string>('get_app_version'),
   checkGithubUpdate: () => invoke<UpdateInfo>('check_github_update'),
+  stageGithubUpdate: (args: {
+    version: string;
+    assetUrl: string;
+    assetName: string;
+    assetSizeBytes: number;
+    installKind: string;
+  }) => invoke<StagedUpdate>('stage_github_update', args),
+  applyStagedUpdateNow: (relaunch: boolean) =>
+    invoke<boolean>('apply_staged_update_now', { relaunch }),
   downloadAndApplyUpdate: (assetUrl: string, assetName: string, installKind: string) =>
     invoke<string>('download_and_apply_update', { assetUrl, assetName, installKind }),
   openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
