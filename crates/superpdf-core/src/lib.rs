@@ -11,7 +11,8 @@ pub mod stamps;
 
 pub use error::{Result, SuperPdfError};
 pub use model::*;
-pub use session::WorkspaceSession;
+pub use render::{PdfRenderer, RenderedBmp};
+pub use session::{prepare_ingest_files, PreparedFile, WorkspaceSession};
 
 #[cfg(test)]
 mod tests {
@@ -412,5 +413,77 @@ mod tests {
         // Delete stamp cleanly
         let rem = session.delete_stamp(&reg.id).unwrap();
         assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn test_native_pdf_zero_copy_bmp_render_and_atomic_overwrite() {
+        let dir = tempdir().unwrap();
+        // Build a 1-page PDF with a vivid pure red square via image_conv, then ingest it as a native PDF
+        let mut red_img = RgbImage::new(80, 80);
+        for p in red_img.pixels_mut() {
+            *p = Rgb([230, 30, 40]); // R=230, G=30, B=40
+        }
+        let png_path = dir.path().join("red.png");
+        red_img.save_with_format(&png_path, ImageFormat::Png).unwrap();
+
+        let native_pdf = dir.path().join("native_direct.pdf");
+        convert::image_conv::convert_image_to_pdf(&png_path, &native_pdf).unwrap();
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        session.set_prefer_native_com(false);
+
+        let snap = session
+            .ingest_files(&[native_pdf.clone()], DropTargetMode::NewTab)
+            .unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let node = &snap.tabs[0].pages[0];
+
+        // 1. Native PDF must open directly with ZERO copy to cache dir
+        let backing = session.resolve_source_pdf(&node.source_id).unwrap();
+        assert_eq!(backing, native_pdf.as_path());
+
+        // 2. Verify 24-bit top-down BGR BMP rendering & exact RGB/BGR channel order
+        if session.capabilities().pdfium_available {
+            let bmp = session
+                .renderer()
+                .render_page_bmp(backing, 0, 0, 300)
+                .unwrap();
+            assert_eq!(&bmp.bytes[0..2], b"BM");
+            let bi_height = i32::from_le_bytes(bmp.bytes[22..26].try_into().unwrap());
+            assert!(bi_height < 0, "BMP must be top-down (negative biHeight)");
+            let bi_bpp = u16::from_le_bytes(bmp.bytes[28..30].try_into().unwrap());
+            assert_eq!(bi_bpp, 24);
+
+            // Center pixel should be vivid red -> in BGR24 order: R > 180 and B < 80!
+            let cx = (bmp.width / 2) as usize;
+            let cy = (bmp.height / 2) as usize;
+            let stride = ((bmp.width as usize) * 3 + 3) & !3;
+            let off = 54 + cy * stride + cx * 3;
+            let (b, g, r) = (bmp.bytes[off], bmp.bytes[off + 1], bmp.bytes[off + 2]);
+            assert!(
+                r > 180 && g < 80 && b < 80,
+                "Expected red center pixel (BGR order), got R={r} G={g} B={b}"
+            );
+        }
+
+        // 3. Atomic overwrite of the currently open PDF must succeed even with cached PDFium handle!
+        let report = session
+            .export_tab(
+                &tab_id,
+                &ExportOptions {
+                    output_path: native_pdf.clone(),
+                    strip_metadata: true,
+                    normalize_a4: false,
+                    compression: CompressionPreset::Original,
+                    redact_dpi: 200,
+                    include_brief: true,
+                    corporate_footer: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.page_count, 1);
+        assert!(native_pdf.exists());
     }
 }

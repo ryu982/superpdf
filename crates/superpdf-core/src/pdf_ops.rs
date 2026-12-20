@@ -238,9 +238,41 @@ pub fn export_tab_to_pdf(
     if let Some(parent) = options.output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Atomic safe save: write to a sibling temp file, release any cached PDFium handle
+    // on the target path (important when overwriting an open PDF directly), then swap into place.
+    let tmp_name = format!(
+        ".{}.superpdf_tmp_{}",
+        options
+            .output_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output.pdf"),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = options
+        .output_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+
     merged
-        .save(&options.output_path)
-        .map_err(|e| SuperPdfError::Pdf(format!("PDF 저장 실패: {e}")))?;
+        .save(&tmp_path)
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            SuperPdfError::Pdf(format!("PDF 저장 실패: {e}"))
+        })?;
+
+    renderer.evict_document(&options.output_path);
+    if std::fs::rename(&tmp_path, &options.output_path).is_err() {
+        // On Windows, rename fails if target already exists; remove then rename.
+        if options.output_path.exists() {
+            let _ = std::fs::remove_file(&options.output_path);
+        }
+        std::fs::rename(&tmp_path, &options.output_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            SuperPdfError::Pdf(format!("PDF 저장 파일 교체 실패: {e}"))
+        })?;
+    }
 
     let file_size_bytes = std::fs::metadata(&options.output_path)
         .map(|m| m.len())

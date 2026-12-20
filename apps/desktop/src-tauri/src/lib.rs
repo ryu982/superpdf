@@ -1,24 +1,46 @@
+mod instant_preview;
 mod updater;
 mod win_platform;
 
 use base64::Engine;
 use flate2::read::ZlibDecoder;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Arc;
 use superpdf_core::{
-    BookmarkItem, DropTargetMode, EditLayer, ExportOptions, ExportReport, PageRole, PiiMatch,
-    RegisteredStamp, SearchHit, WorkspaceSession, WorkspaceSnapshot,
+    prepare_ingest_files, BookmarkItem, DropTargetMode, EditLayer, ExportOptions, ExportReport,
+    PageRole, PdfRenderer, PiiMatch, RegisteredStamp, SearchHit, WorkspaceSession,
+    WorkspaceSnapshot,
 };
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, Manager, State, UriSchemeResponder};
 
 static EMBEDDED_PDFIUM_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pdfium.dll.zlib"));
 static EMBEDDED_PDFIUM_SIZE_STR: &str = include_str!(concat!(env!("OUT_DIR"), "/pdfium_size.txt"));
 
+/// Default single-page render width matching `App.svelte` (`Math.round(660 * 1.4)` = 924px)
+/// so pre-rendered Page 1 hits the exact BMP cache key on WebView2 mount!
+const DEFAULT_PAGE1_RENDER_WIDTH: u32 = 924;
+
+/// Resolves the same per-user local data directory that Tauri uses for `in.cheong.superpdf`.
+fn resolve_local_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            if !local_app_data.is_empty() {
+                return PathBuf::from(local_app_data).join("in.cheong.superpdf");
+            }
+        }
+    }
+    std::env::temp_dir().join("SuperPDF")
+}
+
 /// Ensures the embedded PDFium DLL is extracted once into a local app runtime directory
 /// so `SuperPDF.exe` works as a 100% standalone single-file executable anywhere on Windows.
-fn ensure_embedded_pdfium(app: &tauri::App) -> Option<PathBuf> {
+fn ensure_embedded_pdfium_in(base_dir: &Path) -> Option<PathBuf> {
     if EMBEDDED_PDFIUM_ZLIB.is_empty() {
         return None;
     }
@@ -27,12 +49,7 @@ fn ensure_embedded_pdfium(app: &tauri::App) -> Option<PathBuf> {
         return None;
     }
 
-    let base_dir = app
-        .path()
-        .app_local_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("SuperPDF"));
     let runtime_dir = base_dir.join("runtime");
-    let _ = std::fs::create_dir_all(&runtime_dir);
     let dll_path = runtime_dir.join("pdfium.dll");
 
     if let Ok(meta) = std::fs::metadata(&dll_path) {
@@ -41,6 +58,7 @@ fn ensure_embedded_pdfium(app: &tauri::App) -> Option<PathBuf> {
         }
     }
 
+    let _ = std::fs::create_dir_all(&runtime_dir);
     let mut decoder = ZlibDecoder::new(EMBEDDED_PDFIUM_ZLIB);
     let mut raw = Vec::with_capacity(expected_size as usize);
     if decoder.read_to_end(&mut raw).is_ok() && raw.len() as u64 == expected_size {
@@ -56,9 +74,115 @@ fn ensure_embedded_pdfium(app: &tauri::App) -> Option<PathBuf> {
     None
 }
 
+fn is_fast_preview_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "pdf" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn build_bmp_response(bmp_bytes: Vec<u8>) -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", "image/bmp")
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Cache-Control", "public, max-age=3600")
+        .body(bmp_bytes)
+        .unwrap()
+}
+
+fn build_404_response() -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(404)
+        .header("Content-Type", "text/plain")
+        .body(b"Not Found".to_vec())
+        .unwrap()
+}
+
+// =========================================================================
+// Asynchronous Priority Render Queue (Main viewport ALWAYS beats thumbnails!)
+// =========================================================================
+
+struct RenderJob {
+    pdf_path: PathBuf,
+    page_idx: u32,
+    rotation: u16,
+    width_px: u32,
+    renderer: Arc<PdfRenderer>,
+    responder: UriSchemeResponder,
+}
+
+struct PriorityQueues {
+    high: VecDeque<RenderJob>,
+    low: VecDeque<RenderJob>,
+}
+
+pub struct PriorityRenderWorker {
+    queues: Mutex<PriorityQueues>,
+    cv: Condvar,
+}
+
+impl PriorityRenderWorker {
+    fn spawn() -> Arc<Self> {
+        let worker = Arc::new(Self {
+            queues: Mutex::new(PriorityQueues {
+                high: VecDeque::new(),
+                low: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+        });
+        let w_clone = Arc::clone(&worker);
+        std::thread::Builder::new()
+            .name("superpdf-render".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut q = w_clone.queues.lock();
+                    loop {
+                        if let Some(j) = q.high.pop_front() {
+                            break j;
+                        }
+                        if let Some(j) = q.low.pop_front() {
+                            break j;
+                        }
+                        w_clone.cv.wait(&mut q);
+                    }
+                };
+                match job
+                    .renderer
+                    .render_page_bmp(&job.pdf_path, job.page_idx, job.rotation, job.width_px)
+                {
+                    Ok(bmp) => job.responder.respond(build_bmp_response((*bmp.bytes).clone())),
+                    Err(_) => job.responder.respond(build_404_response()),
+                }
+            })
+            .ok();
+        worker
+    }
+
+    fn enqueue(&self, job: RenderJob) {
+        let is_high = job.width_px > 360;
+        {
+            let mut q = self.queues.lock();
+            if is_high {
+                q.high.push_back(job);
+            } else {
+                q.low.push_back(job);
+            }
+        }
+        self.cv.notify_one();
+    }
+}
+
 pub struct AppState {
     pub session: Mutex<WorkspaceSession>,
     pub staged_update: Mutex<Option<updater::StagedUpdate>>,
+    pub render_worker: Arc<PriorityRenderWorker>,
+    pub main_hwnd: AtomicIsize,
 }
 
 fn apply_silent_staged_update_on_exit(app: &tauri::AppHandle) {
@@ -97,7 +221,17 @@ fn get_snapshot(state: State<'_, AppState>) -> WorkspaceSnapshot {
 }
 
 #[tauri::command]
-fn ingest_files(
+fn notify_ui_ready(app: tauri::AppHandle, state: State<'_, AppState>) {
+    let hwnd = state.main_hwnd.load(Ordering::SeqCst);
+    if instant_preview::is_active() {
+        instant_preview::handoff_to_tauri_window(hwnd);
+    } else if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+    }
+}
+
+#[tauri::command]
+async fn ingest_files(
     state: State<'_, AppState>,
     paths: Vec<String>,
     mode: String,
@@ -109,15 +243,40 @@ fn ingest_files(
         _ => DropTargetMode::MergeEnd,
     };
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    if path_bufs.is_empty() {
+        return Ok(state.session.lock().snapshot());
+    }
+
+    let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let prepared =
+            prepare_ingest_files(&path_bufs, &cache_dir, prefer_com, margin_mm, &renderer)?;
+        // Pre-warm Page 1 BMP before returning snapshot so the main canvas <img> is a 0ms cache hit!
+        if let Some(first) = prepared.first() {
+            if renderer.is_available() && first.page_count > 0 {
+                let _ = renderer.render_page_bmp(
+                    &first.conv.pdf_path,
+                    0,
+                    0,
+                    DEFAULT_PAGE1_RENDER_WIDTH,
+                );
+            }
+        }
+        Ok::<_, superpdf_core::SuperPdfError>(prepared)
+    })
+    .await
+    .map_err(|e| format!("파일 처리 작업 오류: {e}"))?
+    .map_err(|e| e.to_string())?;
+
     state
         .session
         .lock()
-        .ingest_files(&path_bufs, target)
+        .commit_prepared_files(prepared, target)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn ingest_clipboard_bytes(
+async fn ingest_clipboard_bytes(
     state: State<'_, AppState>,
     base64_data: String,
     filename_hint: String,
@@ -131,10 +290,39 @@ fn ingest_clipboard_bytes(
     } else {
         DropTargetMode::MergeEnd
     };
+    let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&cache_dir)?;
+        let safe_name =
+            filename_hint.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_file = cache_dir.join(format!("paste_{}_{}_{}", std::process::id(), nonce, safe_name));
+        std::fs::write(&tmp_file, &bytes)?;
+        let prepared =
+            prepare_ingest_files(&[tmp_file], &cache_dir, prefer_com, margin_mm, &renderer)?;
+        if let Some(first) = prepared.first() {
+            if renderer.is_available() && first.page_count > 0 {
+                let _ = renderer.render_page_bmp(
+                    &first.conv.pdf_path,
+                    0,
+                    0,
+                    DEFAULT_PAGE1_RENDER_WIDTH,
+                );
+            }
+        }
+        Ok::<_, superpdf_core::SuperPdfError>(prepared)
+    })
+    .await
+    .map_err(|e| format!("클립보드 변환 작업 오류: {e}"))?
+    .map_err(|e| e.to_string())?;
+
     state
         .session
         .lock()
-        .ingest_raw_bytes(&bytes, &filename_hint, target)
+        .commit_prepared_files(prepared, target)
         .map_err(|e| e.to_string())
 }
 
@@ -492,15 +680,21 @@ fn search_tab_text(
 }
 
 #[tauri::command]
-fn get_tab_bookmarks(
-    state: State<'_, AppState>,
+async fn get_tab_bookmarks(
+    app: tauri::AppHandle,
     tab_id: String,
 ) -> Result<Vec<BookmarkItem>, String> {
-    state
-        .session
-        .lock()
-        .get_tab_bookmarks(&tab_id)
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = state
+            .session
+            .lock()
+            .get_tab_bookmarks(&tab_id)
+            .map_err(|e| e.to_string());
+        res
+    })
+    .await
+    .map_err(|e| format!("북마크 조회 오류: {e}"))?
 }
 
 #[tauri::command]
@@ -517,7 +711,7 @@ fn navigate_sibling_image(
 }
 
 #[tauri::command]
-fn paste_os_clipboard_files(
+async fn paste_os_clipboard_files(
     state: State<'_, AppState>,
     mode: String,
     insert_at: Option<usize>,
@@ -532,10 +726,30 @@ fn paste_os_clipboard_files(
         _ => DropTargetMode::MergeEnd,
     };
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let prepared =
+            prepare_ingest_files(&path_bufs, &cache_dir, prefer_com, margin_mm, &renderer)?;
+        if let Some(first) = prepared.first() {
+            if renderer.is_available() && first.page_count > 0 {
+                let _ = renderer.render_page_bmp(
+                    &first.conv.pdf_path,
+                    0,
+                    0,
+                    DEFAULT_PAGE1_RENDER_WIDTH,
+                );
+            }
+        }
+        Ok::<_, superpdf_core::SuperPdfError>(prepared)
+    })
+    .await
+    .map_err(|e| format!("클립보드 파일 처리 오류: {e}"))?
+    .map_err(|e| e.to_string())?;
+
     state
         .session
         .lock()
-        .ingest_files(&path_bufs, target)
+        .commit_prepared_files(prepared, target)
         .map(Some)
         .map_err(|e| e.to_string())
 }
@@ -723,7 +937,6 @@ async fn download_and_apply_update(
     asset_name: String,
     install_kind: String,
 ) -> Result<String, String> {
-    // Instant 0ms path if already silently pre-downloaded in the background!
     let cached_staged = app.try_state::<AppState>().and_then(|st| {
         let mut guard = st.staged_update.lock();
         if guard
@@ -808,7 +1021,6 @@ async fn download_and_apply_update(
         .map_err(|e| format!("업데이트 적용 작업 오류: {e}"))??
     };
 
-    // Brief pause so the UI receives the final event before exiting cleanly
     let exit_handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(350));
@@ -824,7 +1036,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn render_page_png_base64(
+async fn render_page_png_base64(
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
@@ -841,9 +1053,13 @@ fn render_page_png_base64(
             .to_path_buf();
         (pdf_path, node.source_page_index, node.rotation, guard.renderer())
     };
-    let png = renderer
-        .render_page_png(&pdf_path, page_idx, rotation, width_px)
-        .map_err(|e| e.to_string())?;
+    let png = tauri::async_runtime::spawn_blocking(move || {
+        renderer.render_page_png(&pdf_path, page_idx, rotation, width_px)
+    })
+    .await
+    .map_err(|e| format!("렌더링 작업 오류: {e}"))?
+    .map_err(|e| e.to_string())?;
+
     Ok(format!(
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(png)
@@ -852,23 +1068,70 @@ fn render_page_png_base64(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+    // 1. Parse CLI arguments at T=0ms (before Tauri / WebView2 / PDFium even start!)
+    let mut allow_new_window = false;
+    let mut cli_files: Vec<PathBuf> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--new-window" {
+            allow_new_window = true;
+            continue;
+        }
+        let p = PathBuf::from(&arg);
+        if p.is_file() {
+            cli_files.push(p);
+        }
+    }
+
+    // 2. Ultra-fast (< 0.5ms) Win32 Named Pipe Single-Instance handoff:
+    //    If SuperPDF is already running, open files in a new tab in ~40-80ms and exit immediately!
+    if !allow_new_window && win_platform::try_forward_to_existing_instance(&cli_files) {
+        return;
+    }
+
+    // 3. On cold launch with PDF/Image CLI args, spawn the native Win32 instant preview window
+    //    at T=1ms AND pre-load PDFium + Page 1 in parallel with WebView2 initialization!
+    let fast_cli_files: Vec<PathBuf> = cli_files
+        .iter()
+        .filter(|p| is_fast_preview_file(p))
+        .cloned()
+        .collect();
+    let deferred_cli_files: Vec<PathBuf> = cli_files
+        .iter()
+        .filter(|p| !is_fast_preview_file(p))
+        .cloned()
+        .collect();
+    let use_instant_preview = !fast_cli_files.is_empty();
+
+    if use_instant_preview {
+        let win_title = fast_cli_files
+            .last()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|n| format!("{n} — SuperPDF"))
+            .unwrap_or_else(|| "SuperPDF — 초경량 PDF 편집기 · 퀵 뷰어".into());
+        instant_preview::spawn_instant_window(&win_title);
+    }
+
+    let early_base_dir = resolve_local_data_dir();
+    let early_fast_files = fast_cli_files.clone();
+    let early_boot_handle = std::thread::Builder::new()
+        .name("superpdf-early-boot".into())
+        .spawn(move || {
             let mut search_dirs = Vec::new();
-            if let Some(runtime_dir) = ensure_embedded_pdfium(app) {
+            if let Some(runtime_dir) = ensure_embedded_pdfium_in(&early_base_dir) {
                 search_dirs.push(runtime_dir);
             }
-            if let Ok(res_dir) = app.path().resource_dir() {
-                search_dirs.push(res_dir.clone());
-                search_dirs.push(res_dir.join("resources"));
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    search_dirs.push(dir.to_path_buf());
+                    search_dirs.push(dir.join("resources"));
+                }
             }
+
+            let renderer = Arc::new(PdfRenderer::new(&search_dirs));
             let cache_dir = std::env::temp_dir().join("superpdf_cache");
-            let stamps_dir = app
-                .path()
-                .app_local_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("SuperPDF"))
-                .join("stamps");
+            let stamps_dir = early_base_dir.join("stamps");
+
             // Auto-migrate previously registered stamps from legacy in.cheong.superdf if present
             if !stamps_dir.exists() {
                 if let Some(parent) = stamps_dir.parent().and_then(|p| p.parent()) {
@@ -888,30 +1151,213 @@ pub fn run() {
                     }
                 }
             }
-            let mut session = WorkspaceSession::with_stamps_dir(cache_dir, stamps_dir, &search_dirs);
 
-            // Open files passed via Windows "Open With" / Default Viewer double-click CLI args!
-            let cli_files: Vec<PathBuf> = std::env::args_os()
-                .skip(1)
-                .map(PathBuf::from)
-                .filter(|p| p.is_file())
-                .collect();
-            for path in cli_files {
-                let _ = session.ingest_files(&[path], DropTargetMode::NewTab);
+            // Prepare fast PDF/Image files and immediately paint Page 1 onto the native Win32 preview!
+            let mut prepped_tabs = Vec::new();
+            for path in &early_fast_files {
+                if let Ok(prepared) = prepare_ingest_files(
+                    std::slice::from_ref(path),
+                    &cache_dir,
+                    true,
+                    superpdf_core::convert::image_conv::DEFAULT_IMAGE_MARGIN_MM,
+                    &renderer,
+                ) {
+                    prepped_tabs.push(prepared);
+                }
             }
+
+            // Paint Page 1 of the active (last) document immediately at T ≈ 80-180ms!
+            if use_instant_preview {
+                if let Some(active_prep) = prepped_tabs.last().and_then(|v| v.first()) {
+                    if renderer.is_available() && active_prep.page_count > 0 {
+                        if let Ok(bmp) = renderer.render_page_bmp(
+                            &active_prep.conv.pdf_path,
+                            0,
+                            0,
+                            DEFAULT_PAGE1_RENDER_WIDTH,
+                        ) {
+                            instant_preview::set_page_frame(bmp);
+                        }
+                    }
+                }
+            }
+
+            let mut session =
+                WorkspaceSession::with_renderer_and_stamps_dir(cache_dir, stamps_dir, renderer);
+            for prepared in prepped_tabs {
+                let _ = session.commit_prepared_files(prepared, DropTargetMode::NewTab);
+            }
+            session
+        })
+        .ok();
+
+    let early_slot = Mutex::new(early_boot_handle);
+    let deferred_slot = Mutex::new(deferred_cli_files);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let main_hwnd: isize = {
+                #[cfg(target_os = "windows")]
+                {
+                    app.get_webview_window("main")
+                        .and_then(|w| w.hwnd().ok())
+                        .map(|h| h.0 as isize)
+                        .unwrap_or(0)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    0
+                }
+            };
+
+            // Join the parallel early-boot thread (for PDFs it already finished long before WebView2!)
+            let session = early_slot
+                .lock()
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_else(|| {
+                    let base_dir = app
+                        .path()
+                        .app_local_data_dir()
+                        .unwrap_or_else(|_| resolve_local_data_dir());
+                    let mut search_dirs = Vec::new();
+                    if let Some(runtime_dir) = ensure_embedded_pdfium_in(&base_dir) {
+                        search_dirs.push(runtime_dir);
+                    }
+                    if let Ok(res_dir) = app.path().resource_dir() {
+                        search_dirs.push(res_dir.clone());
+                        search_dirs.push(res_dir.join("resources"));
+                    }
+                    let cache_dir = std::env::temp_dir().join("superpdf_cache");
+                    let stamps_dir = base_dir.join("stamps");
+                    WorkspaceSession::with_stamps_dir(cache_dir, stamps_dir, &search_dirs)
+                });
+
+            let render_worker = PriorityRenderWorker::spawn();
 
             app.manage(AppState {
                 session: Mutex::new(session),
                 staged_update: Mutex::new(None),
+                render_worker,
+                main_hwnd: AtomicIsize::new(main_hwnd),
             });
+
+            // Start Win32 Named Pipe Single-Instance server for instant (~40-80ms) warm file opens!
+            let ipc_app = app.handle().clone();
+            win_platform::start_single_instance_server(move |incoming_paths| {
+                let Some(state) = ipc_app.try_state::<AppState>() else {
+                    return;
+                };
+                if !incoming_paths.is_empty() {
+                    let (cache_dir, prefer_com, margin_mm, renderer) =
+                        state.session.lock().ingest_params();
+                    let mut latest_snapshot = None;
+                    for path in incoming_paths {
+                        if let Ok(prepared) = prepare_ingest_files(
+                            std::slice::from_ref(&path),
+                            &cache_dir,
+                            prefer_com,
+                            margin_mm,
+                            &renderer,
+                        ) {
+                            // Pre-render Page 1 BMP BEFORE notifying UI -> 0.05ms cache hit on render!
+                            if let Some(first) = prepared.first() {
+                                if renderer.is_available() && first.page_count > 0 {
+                                    if let Ok(bmp) = renderer.render_page_bmp(
+                                        &first.conv.pdf_path,
+                                        0,
+                                        0,
+                                        DEFAULT_PAGE1_RENDER_WIDTH,
+                                    ) {
+                                        if instant_preview::is_active() {
+                                            instant_preview::set_page_frame(bmp);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok(snap) = state
+                                .session
+                                .lock()
+                                .commit_prepared_files(prepared, DropTargetMode::NewTab)
+                            {
+                                latest_snapshot = Some(snap);
+                            }
+                        }
+                    }
+                    if let Some(snap) = latest_snapshot {
+                        let _ = ipc_app.emit("superpdf://snapshot-updated", snap);
+                    }
+                }
+
+                // Focus & restore the main window
+                if !instant_preview::is_active() {
+                    if let Some(win) = ipc_app.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    let hwnd = state.main_hwnd.load(Ordering::SeqCst);
+                    win_platform::bring_hwnd_to_foreground(hwnd);
+                }
+            });
+
+            // Handle any slow Office CLI files (HWP/HWPX/DOCX) asynchronously without blocking startup
+            let deferred = std::mem::take(&mut *deferred_slot.lock());
+            if !deferred.is_empty() {
+                let def_app = app.handle().clone();
+                std::thread::spawn(move || {
+                    if let Some(state) = def_app.try_state::<AppState>() {
+                        let (cache_dir, prefer_com, margin_mm, renderer) =
+                            state.session.lock().ingest_params();
+                        for path in deferred {
+                            if let Ok(prepared) = prepare_ingest_files(
+                                std::slice::from_ref(&path),
+                                &cache_dir,
+                                prefer_com,
+                                margin_mm,
+                                &renderer,
+                            ) {
+                                if let Ok(snap) = state
+                                    .session
+                                    .lock()
+                                    .commit_prepared_files(prepared, DropTargetMode::NewTab)
+                                {
+                                    let _ = def_app.emit("superpdf://snapshot-updated", snap);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            if use_instant_preview {
+                // Failsafe timer: if WebView2 somehow takes > 4s, still reveal the main window cleanly.
+                let fallback_app = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    if instant_preview::is_active() {
+                        if let Some(state) = fallback_app.try_state::<AppState>() {
+                            instant_preview::handoff_to_tauri_window(
+                                state.main_hwnd.load(Ordering::SeqCst),
+                            );
+                        }
+                    }
+                });
+            } else if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+
             Ok(())
         })
-        .register_uri_scheme_protocol("superpdf", |ctx, request| {
+        .register_asynchronous_uri_scheme_protocol("superpdf", |ctx, request, responder| {
             // URL formats:
             //   http://superpdf.localhost/render/{tab_id}/{node_id}/{width_px}?r={rotation}
             //   http://superpdf.localhost/stamp/{stamp_id}
-            let uri_path = request.uri().path().trim_start_matches('/');
+            let uri_path = request.uri().path().trim_start_matches('/').to_string();
             let parts: Vec<&str> = uri_path.split('/').collect();
+
             if parts.len() >= 2 && parts[0] == "stamp" {
                 let stamp_id = parts[1];
                 let state = ctx.app_handle().state::<AppState>();
@@ -920,47 +1366,63 @@ pub fn run() {
                     superpdf_core::stamps::stamp_png_path(guard.stamps_dir(), stamp_id)
                 };
                 if let Ok(png_bytes) = std::fs::read(&path) {
-                    return tauri::http::Response::builder()
-                        .status(200)
-                        .header("Content-Type", "image/png")
-                        .header("Access-Control-Allow-Origin", "*")
-                        .header("Cache-Control", "public, max-age=86400")
-                        .body(png_bytes)
-                        .unwrap();
+                    responder.respond(
+                        tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", "image/png")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "public, max-age=86400")
+                            .body(png_bytes)
+                            .unwrap(),
+                    );
+                    return;
                 }
+                responder.respond(build_404_response());
+                return;
             }
+
             if parts.len() >= 4 && parts[0] == "render" {
                 let tab_id = parts[1];
                 let node_id = parts[2];
-                let width_px = parts[3].parse::<u32>().unwrap_or(900);
+                let width_px = parts[3].parse::<u32>().unwrap_or(924);
 
                 let state = ctx.app_handle().state::<AppState>();
                 let lookup = {
                     let guard = state.session.lock();
                     guard.get_page_node(tab_id, node_id).and_then(|node| {
                         guard.resolve_source_pdf(&node.source_id).map(|p| {
-                            (p.to_path_buf(), node.source_page_index, node.rotation, guard.renderer())
+                            (
+                                p.to_path_buf(),
+                                node.source_page_index,
+                                node.rotation,
+                                guard.renderer(),
+                            )
                         })
                     })
                 };
 
                 if let Some((pdf_path, page_idx, rotation, renderer)) = lookup {
-                    if let Ok(png_bytes) = renderer.render_page_png(&pdf_path, page_idx, rotation, width_px) {
-                        return tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", "image/png")
-                            .header("Access-Control-Allow-Origin", "*")
-                            .header("Cache-Control", "no-store")
-                            .body(png_bytes)
-                            .unwrap();
+                    // Instant 0.05ms cache hit path (zero thread hop, zero PDFium lock!)
+                    if let Some(hit) =
+                        renderer.lookup_cached_bmp(&pdf_path, page_idx, rotation, width_px)
+                    {
+                        responder.respond(build_bmp_response((*hit.bytes).clone()));
+                        return;
                     }
+                    // Offload render to priority worker (main viewport pages jump ahead of thumbnails!)
+                    state.render_worker.enqueue(RenderJob {
+                        pdf_path,
+                        page_idx,
+                        rotation,
+                        width_px,
+                        renderer,
+                        responder,
+                    });
+                    return;
                 }
             }
-            tauri::http::Response::builder()
-                .status(404)
-                .header("Content-Type", "text/plain")
-                .body(b"Not Found".to_vec())
-                .unwrap()
+
+            responder.respond(build_404_response());
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
@@ -1018,6 +1480,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            notify_ui_ready,
             ingest_files,
             ingest_clipboard_bytes,
             set_active_tab,

@@ -87,7 +87,8 @@ pub fn detect_file_format(path: &Path, header: &[u8]) -> Result<FileFormat> {
 }
 
 /// Converts any supported file (PDF, Image, HWP, HWPX, DOCX) into a ready-to-use PDF backing file.
-/// Uses BLAKE3 content hashing (seeded with image margin for images) so repeat drops & undo/redo are instant (0ms).
+/// Native PDFs open directly with zero copy and zero full-file read; non-PDF formats use BLAKE3
+/// content hashing so repeat drops & undo/redo are instant.
 pub fn ingest_and_convert(
     input_path: &Path,
     cache_dir: &Path,
@@ -95,12 +96,42 @@ pub fn ingest_and_convert(
     image_margin_mm: f32,
 ) -> Result<ConversionResult> {
     let start = Instant::now();
-    std::fs::create_dir_all(cache_dir)?;
 
     let mut file = std::fs::File::open(input_path)?;
     let mut header = [0u8; 32];
     let n = file.read(&mut header)?;
     let format = detect_file_format(input_path, &header[..n])?;
+
+    // Fast zero-copy path for native PDFs: avoid reading/hashing/copying multi-MB files to %TEMP%.
+    if format == FileFormat::Pdf {
+        let meta = file.metadata()?;
+        let len = meta.len();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"pdf_direct_v1:");
+        hasher.update(input_path.to_string_lossy().as_bytes());
+        hasher.update(&len.to_le_bytes());
+        hasher.update(&mtime_ns.to_le_bytes());
+        hasher.update(&header[..n]);
+        let hash = hasher.finalize().to_hex().to_string();
+
+        return Ok(ConversionResult {
+            format,
+            tier: ConversionTier::NativePdf,
+            pdf_path: input_path.to_path_buf(),
+            content_hash: hash,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            notice: None,
+        });
+    }
+
+    drop(file);
+    std::fs::create_dir_all(cache_dir)?;
 
     // Compute BLAKE3 content hash (include layout spec for images so changing margin invalidates cache)
     let full_bytes = std::fs::read(input_path)?;
@@ -112,21 +143,6 @@ pub fn ingest_and_convert(
     } else {
         blake3::hash(&full_bytes).to_hex().to_string()
     };
-
-    if format == FileFormat::Pdf {
-        let cached_pdf = cache_dir.join(format!("{hash}.pdf"));
-        if !cached_pdf.exists() {
-            std::fs::copy(input_path, &cached_pdf)?;
-        }
-        return Ok(ConversionResult {
-            format,
-            tier: ConversionTier::NativePdf,
-            pdf_path: cached_pdf,
-            content_hash: hash,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            notice: None,
-        });
-    }
 
     let cached_pdf = cache_dir.join(format!("{hash}.pdf"));
     let meta_path = cache_dir.join(format!("{hash}.tier"));

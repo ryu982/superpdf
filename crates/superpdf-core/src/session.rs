@@ -17,6 +17,67 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub struct PreparedFile {
+    pub orig_path: PathBuf,
+    pub conv: crate::convert::ConversionResult,
+    pub page_count: u32,
+    pub dims: Vec<(f32, f32)>,
+}
+
+/// Converts and inspects files without locking `WorkspaceSession`.
+/// Uses PDFium's zero-parse page size inspection (`FPDF_GetPageSizeByIndexF`) when available,
+/// falling back to `lopdf` only when PDFium is unavailable.
+pub fn prepare_ingest_files(
+    paths: &[PathBuf],
+    cache_dir: &Path,
+    prefer_native_com: bool,
+    image_margin_mm: f32,
+    renderer: &PdfRenderer,
+) -> Result<Vec<PreparedFile>> {
+    let inspect_fast = |pdf_path: &Path| -> Result<(u32, Vec<(f32, f32)>)> {
+        if renderer.is_available() {
+            if let Ok(res) = renderer.inspect_pdf(pdf_path) {
+                if res.0 > 0 {
+                    return Ok(res);
+                }
+            }
+        }
+        inspect_pdf(pdf_path)
+    };
+
+    if paths.len() == 1 {
+        let path = &paths[0];
+        let conv = ingest_and_convert(path, cache_dir, prefer_native_com, image_margin_mm)?;
+        let (page_count, dims) = inspect_fast(&conv.pdf_path)?;
+        return Ok(vec![PreparedFile {
+            orig_path: path.clone(),
+            conv,
+            page_count,
+            dims,
+        }]);
+    }
+
+    let converted: Vec<Result<PreparedFile>> = paths
+        .par_iter()
+        .map(|path| {
+            let conv = ingest_and_convert(path, cache_dir, prefer_native_com, image_margin_mm)?;
+            let (page_count, dims) = inspect_fast(&conv.pdf_path)?;
+            Ok(PreparedFile {
+                orig_path: path.clone(),
+                conv,
+                page_count,
+                dims,
+            })
+        })
+        .collect();
+
+    let mut prepared = Vec::with_capacity(paths.len());
+    for item in converted {
+        prepared.push(item?);
+    }
+    Ok(prepared)
+}
+
 pub struct WorkspaceSession {
     cache_dir: PathBuf,
     stamps_dir: PathBuf,
@@ -43,6 +104,14 @@ impl WorkspaceSession {
         extra_pdfium_dirs: &[PathBuf],
     ) -> Self {
         let renderer = Arc::new(PdfRenderer::new(extra_pdfium_dirs));
+        Self::with_renderer_and_stamps_dir(cache_dir, stamps_dir, renderer)
+    }
+
+    pub fn with_renderer_and_stamps_dir(
+        cache_dir: PathBuf,
+        stamps_dir: PathBuf,
+        renderer: Arc<PdfRenderer>,
+    ) -> Self {
         let capabilities = EngineCapabilities {
             pdfium_available: renderer.is_available(),
             hancom_com_available: win_com::detect_hancom_installed(),
@@ -65,6 +134,15 @@ impl WorkspaceSession {
             capabilities,
             last_status: None,
         }
+    }
+
+    pub fn ingest_params(&self) -> (PathBuf, bool, f32, Arc<PdfRenderer>) {
+        (
+            self.cache_dir.clone(),
+            self.prefer_native_com,
+            self.image_margin_mm,
+            Arc::clone(&self.renderer),
+        )
     }
 
     pub fn stamps_dir(&self) -> &Path {
@@ -163,24 +241,26 @@ impl WorkspaceSession {
             return Ok(self.snapshot());
         }
 
-        let cache_dir = self.cache_dir.clone();
-        let prefer_com = self.prefer_native_com;
-        let img_margin_mm = self.image_margin_mm;
+        let prepared = prepare_ingest_files(
+            paths,
+            &self.cache_dir,
+            self.prefer_native_com,
+            self.image_margin_mm,
+            &self.renderer,
+        )?;
+        self.commit_prepared_files(prepared, target_mode)
+    }
 
-        // Convert files in parallel using Rayon while preserving original drop order
-        let converted: Vec<Result<(PathBuf, crate::convert::ConversionResult, u32, Vec<(f32, f32)>)>> = paths
-            .par_iter()
-            .map(|path| {
-                let conv = ingest_and_convert(path, &cache_dir, prefer_com, img_margin_mm)?;
-                let (page_count, dims) = inspect_pdf(&conv.pdf_path)?;
-                Ok((path.clone(), conv, page_count, dims))
-            })
-            .collect();
-
-        let mut prepared = Vec::with_capacity(paths.len());
-        for item in converted {
-            prepared.push(item?);
+    /// Commits already-prepared files into the workspace session (fast in-memory step).
+    pub fn commit_prepared_files(
+        &mut self,
+        prepared: Vec<PreparedFile>,
+        target_mode: DropTargetMode,
+    ) -> Result<WorkspaceSnapshot> {
+        if prepared.is_empty() {
+            return Ok(self.snapshot());
         }
+        let file_count = prepared.len();
 
         self.push_undo("파일 추가");
 
@@ -188,7 +268,13 @@ impl WorkspaceSession {
         let mut first_title: Option<String> = None;
         let mut total_ms = 0u64;
 
-        for (orig_path, conv, page_count, dims) in prepared {
+        for PreparedFile {
+            orig_path,
+            conv,
+            page_count,
+            dims,
+        } in prepared
+        {
             let file_name = orig_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -298,7 +384,7 @@ impl WorkspaceSession {
 
         self.last_status = Some(format!(
             "{}개 파일 ({added_count}페이지) 변환·추가 완료 ({total_ms}ms)",
-            paths.len()
+            file_count
         ));
         Ok(self.snapshot())
     }
@@ -332,13 +418,25 @@ impl WorkspaceSession {
             return Err(SuperPdfError::NotFound(tab_id.into()));
         };
         self.push_undo("탭 닫기");
-        self.tabs.remove(pos);
+        let removed_tab = self.tabs.remove(pos);
         if self.active_tab_id.as_deref() == Some(tab_id) {
             self.active_tab_id = self
                 .tabs
                 .get(pos.saturating_sub(1))
                 .or_else(|| self.tabs.first())
                 .map(|t| t.id.clone());
+        }
+        // Release cached PDFium file handles for any source no longer referenced by open tabs
+        for p in &removed_tab.pages {
+            let still_used = self
+                .tabs
+                .iter()
+                .any(|t| t.pages.iter().any(|node| node.source_id == p.source_id));
+            if !still_used {
+                if let Some(src) = self.sources.get(&p.source_id) {
+                    self.renderer.evict_document(&src.pdf_backing_path);
+                }
+            }
         }
         self.last_status = Some("탭을 닫았습니다.".into());
         Ok(self.snapshot())
@@ -963,6 +1061,9 @@ impl WorkspaceSession {
     }
 
     pub fn clear_workspace(&mut self) -> WorkspaceSnapshot {
+        for src in self.sources.values() {
+            self.renderer.evict_document(&src.pdf_backing_path);
+        }
         self.tabs.clear();
         self.active_tab_id = None;
         self.history.clear();
@@ -1177,7 +1278,13 @@ impl WorkspaceSession {
             self.prefer_native_com,
             self.image_margin_mm,
         )?;
-        let (page_count, dims) = inspect_pdf(&conv.pdf_path)?;
+        let (page_count, dims) = if self.renderer.is_available() {
+            self.renderer
+                .inspect_pdf(&conv.pdf_path)
+                .or_else(|_| inspect_pdf(&conv.pdf_path))?
+        } else {
+            inspect_pdf(&conv.pdf_path)?
+        };
         let file_name = next_path
             .file_name()
             .and_then(|s| s.to_str())

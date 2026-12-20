@@ -178,9 +178,15 @@
 
   // Bookmarks / TOC & Search
   let bookmarks = $state<BookmarkItem[]>([]);
+  let bookmarksLoadedKey = $state('');
   let searchQuery = $state('');
   let searchHits = $state<SearchHit[]>([]);
   let searchHitCursor = $state(0);
+
+  // First-paint coordination for zero-flicker handoff from native Win32 preview
+  let uiReadySignaled = false;
+  let thumbnailsReady = $state(false);
+  let deferredBootStarted = false;
 
   // Range split & CDSS Brief/Evidence options
   let rangeExpr = $state('');
@@ -285,18 +291,80 @@
     pageInputText = String(activeTab && activeTab.pages.length > 0 ? selectedPageIdx + 1 : 0);
   });
 
-  // Auto-load PDF bookmarks / document TOC whenever active tab or page count changes
+  function startDeferredBootTasks() {
+    if (deferredBootStarted || !isTauri()) return;
+    deferredBootStarted = true;
+    api.getAppVersion().then((v) => (appVersion = v)).catch(() => {});
+    api
+      .listStamps()
+      .then((list) => {
+        registeredStamps = list;
+        if (list.length > 0 && !selectedStampId) {
+          selectedStampId = list[0].id;
+          stampSizeMm = list[0].defaultSizeMm;
+        }
+      })
+      .catch(() => {});
+    void syncBackendSettings();
+
+    if (!settings.dontAskDefaultViewer) {
+      api
+        .isDefaultViewerRegistered()
+        .then((registered) => {
+          if (!registered && !settings.dontAskDefaultViewer) {
+            promptDontAsk = false;
+            showDefaultViewerPrompt = true;
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  function signalUiReady() {
+    if (!thumbnailsReady) {
+      thumbnailsReady = true;
+    }
+    if (!uiReadySignaled && isTauri()) {
+      uiReadySignaled = true;
+      void api.notifyUiReady().catch(() => {});
+    }
+    if (!deferredBootStarted) {
+      setTimeout(startDeferredBootTasks, 120);
+    }
+  }
+
+  function handleMainPageImageReady(img: HTMLImageElement | null) {
+    if (uiReadySignaled && thumbnailsReady) return;
+    if (img && typeof img.decode === 'function') {
+      img
+        .decode()
+        .catch(() => {})
+        .finally(() => signalUiReady());
+    } else {
+      signalUiReady();
+    }
+  }
+
+  // Load PDF bookmarks lazily when the Bookmarks tab is opened (or well after first paint)
   $effect(() => {
     const tabId = activeTab?.id;
     const pageCount = activeTab?.pages.length ?? 0;
+    const key = tabId ? `${tabId}:${pageCount}` : '';
     if (!tabId || pageCount === 0 || !isTauri()) {
       bookmarks = [];
+      bookmarksLoadedKey = '';
+      return;
+    }
+    if (navPaneTab !== 'bookmarks' || bookmarksLoadedKey === key) {
       return;
     }
     api
       .getTabBookmarks(tabId)
       .then((bms) => {
-        if (activeTab?.id === tabId) bookmarks = bms;
+        if (activeTab?.id === tabId) {
+          bookmarks = bms;
+          bookmarksLoadedKey = key;
+        }
       })
       .catch(() => {
         bookmarks = [];
@@ -313,10 +381,15 @@
   }
 
   function applySnapshot(next: WorkspaceSnapshot, customToast?: string) {
+    const prevTabId = snapshot.activeTabId;
     snapshot = next;
     const tab = snapshot.tabs.find((t) => t.id === snapshot.activeTabId) ?? snapshot.tabs[0];
     if (tab && tab.pages.length > 0) {
-      selectedPageIdx = Math.min(selectedPageIdx, tab.pages.length - 1);
+      if (next.activeTabId !== prevTabId) {
+        selectedPageIdx = 0;
+      } else {
+        selectedPageIdx = Math.min(selectedPageIdx, tab.pages.length - 1);
+      }
     } else {
       selectedPageIdx = 0;
     }
@@ -1156,42 +1229,41 @@
 
   onMount(() => {
     let unlistenDrag: (() => void) | null = null;
+    let unlistenSnapshot: (() => void) | null = null;
     let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
+    let uiReadyFailsafeTimer: ReturnType<typeof setTimeout> | null = null;
 
     if (isTauri()) {
-      api.getSnapshot().then((s) => (snapshot = s)).catch(() => {});
-      api.getAppVersion().then((v) => (appVersion = v)).catch(() => {});
+      // Safety fallback: never wait more than 1200ms to reveal UI & thumbnails
+      uiReadyFailsafeTimer = setTimeout(() => signalUiReady(), 1200);
+
+      // Priority #1: fetch initial snapshot with ZERO competing startup IPCs!
       api
-        .listStamps()
-        .then((list) => {
-          registeredStamps = list;
-          if (list.length > 0 && !selectedStampId) {
-            selectedStampId = list[0].id;
-            stampSizeMm = list[0].defaultSizeMm;
+        .getSnapshot()
+        .then((s) => {
+          snapshot = s;
+          const tab = s.tabs.find((t) => t.id === s.activeTabId) ?? s.tabs[0];
+          if (!tab || tab.pages.length === 0 || !s.capabilities.pdfiumAvailable) {
+            signalUiReady();
           }
         })
-        .catch(() => {});
-      void syncBackendSettings();
+        .catch(() => {
+          signalUiReady();
+        });
 
-      // Silent background check against GitHub Releases on launch
+      // Listen for instant warm single-instance file opens from Explorer double-click!
+      listen<WorkspaceSnapshot>('superpdf://snapshot-updated', (event) => {
+        applySnapshot(event.payload);
+      }).then((fn) => {
+        unlistenSnapshot = fn;
+      });
+
+      // Silent background check against GitHub Releases well after first paint
       updateCheckTimer = setTimeout(() => {
         if (settings.autoCheckUpdates) {
           void checkForUpdates(false);
         }
-      }, 1200);
-
-      // Ask on startup if SuperPDF is not yet registered as a Windows default viewer
-      if (!settings.dontAskDefaultViewer) {
-        api
-          .isDefaultViewerRegistered()
-          .then((registered) => {
-            if (!registered && !settings.dontAskDefaultViewer) {
-              promptDontAsk = false;
-              showDefaultViewerPrompt = true;
-            }
-          })
-          .catch(() => {});
-      }
+      }, 2200);
 
       listen<DragDropEventPayload>('superpdf://drag-drop', async (event) => {
         const p = event.payload;
@@ -1413,7 +1485,9 @@
 
     return () => {
       unlistenDrag?.();
+      unlistenSnapshot?.();
       if (updateCheckTimer) clearTimeout(updateCheckTimer);
+      if (uiReadyFailsafeTimer) clearTimeout(uiReadyFailsafeTimer);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('paste', onPaste);
       window.removeEventListener('wheel', onWheel);
@@ -1422,7 +1496,9 @@
 </script>
 
 {#snippet pageSurface(page: PageNode, idx: number, widthPx: number)}
-  {@const scaleRatio = widthPx / Math.max(1, page.widthPt)}
+  {@const effW = page.rotation % 180 === 90 ? page.heightPt : page.widthPt}
+  {@const effH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt}
+  {@const scaleRatio = widthPx / Math.max(1, effW)}
   <div
     class={`relative bg-white a4-shadow overflow-hidden shrink-0 ${
       cursorTool === 'hand'
@@ -1431,7 +1507,7 @@
           ? 'cursor-pointer'
           : 'cursor-crosshair'
     } ${idx === selectedPageIdx && viewMode !== 'single' ? 'ring-2 ring-ez-red' : ''}`}
-    style={`width: ${widthPx}px;`}
+    style={`width: ${widthPx}px; aspect-ratio: ${effW} / ${effH};`}
     onmousedown={(e) => onPageMouseDown(e, page, idx)}
     onmousemove={(e) => onPageMouseMove(e, page)}
     onmouseup={() => onPageMouseUp(page)}
@@ -1444,7 +1520,16 @@
       <img
         src={pageRenderUrl(activeTab!.id, page.nodeId, Math.max(widthPx * 1.4, 800), page.rotation)}
         alt={`${idx + 1}페이지 - ${page.sourceName}`}
-        class="w-full h-auto block pointer-events-none select-none"
+        class="w-full h-full block pointer-events-none select-none"
+        loading={idx === selectedPageIdx ? 'eager' : 'lazy'}
+        decoding={idx === selectedPageIdx ? 'sync' : 'async'}
+        fetchpriority={idx === selectedPageIdx ? 'high' : 'auto'}
+        onload={(e) => {
+          if (idx === selectedPageIdx) handleMainPageImageReady(e.currentTarget as HTMLImageElement);
+        }}
+        onerror={() => {
+          if (idx === selectedPageIdx) signalUiReady();
+        }}
         draggable="false"
       />
     {:else}
@@ -2282,6 +2367,8 @@
               <div class="flex flex-col items-center gap-1.5">
                 {#each activeTab.pages as page, idx (page.nodeId)}
                   {@const evBadge = pageFirstEvidenceBadge(page)}
+                  {@const thW = page.rotation % 180 === 90 ? page.heightPt : page.widthPt}
+                  {@const thH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt}
                   <div
                     draggable="true"
                     ondragstart={(e) => onThumbDragStart(e, idx)}
@@ -2299,11 +2386,21 @@
                     }`}
                   >
                     <div class="relative">
-                      <div class={`w-[128px] bg-white overflow-hidden transition shadow-sm ${idx === selectedPageIdx ? 'border-2 border-ez-red shadow-md' : 'border border-slate-300 group-hover:border-slate-400'}`}>
-                        {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
-                          <img src={pageRenderUrl(activeTab.id, page.nodeId, 200, page.rotation)} alt={`${idx + 1}페이지`} class="w-full h-auto block bg-white" loading="lazy" />
+                      <div
+                        class={`w-[128px] bg-white overflow-hidden transition shadow-sm ${idx === selectedPageIdx ? 'border-2 border-ez-red shadow-md' : 'border border-slate-300 group-hover:border-slate-400'}`}
+                        style={`aspect-ratio: ${thW} / ${thH};`}
+                      >
+                        {#if snapshot.capabilities.pdfiumAvailable && isTauri() && thumbnailsReady}
+                          <img
+                            src={pageRenderUrl(activeTab.id, page.nodeId, 200, page.rotation)}
+                            alt={`${idx + 1}페이지`}
+                            class="w-full h-full block bg-white"
+                            loading="lazy"
+                            decoding="async"
+                            fetchpriority="low"
+                          />
                         {:else}
-                          <div class="aspect-[1/1.414] flex items-center justify-center text-slate-400">{idx + 1}</div>
+                          <div class="w-full h-full flex items-center justify-center text-slate-400">{idx + 1}</div>
                         {/if}
                       </div>
 

@@ -5,6 +5,10 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=resources/pdfium.dll");
+    println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/32x32.png");
+    println!("cargo:rerun-if-changed=icons/128x128.png");
+    println!("cargo:rerun-if-changed=icons/128x128@2x.png");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
     let out_zlib = out_dir.join("pdfium.dll.zlib");

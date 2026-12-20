@@ -35,5 +35,5 @@ base64 = "0.22"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-opt-level = "s"
+opt-level = 3
 strip = true
