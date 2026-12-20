@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 276" width="1080" height="276" role="img" aria-labelledby="title">
+  <title id="title">SuperPDF · Windows용 PDF 편집기와 퀵 뷰어</title>
+  <defs>
+    <linearGradient id="paper">
+      <stop stop-color="#fff8e6"/>
+      <stop offset="1" stop-color="#ffe2a0"/>
+    </linearGradient>
+    <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="3" r="1.4" fill="#bc8324" opacity=".32"/>
+    </pattern>
+  </defs>
+  <rect width="1080" height="276" rx="24" fill="url(#paper)"/>
+  <rect x="626" y="21" width="432" height="234" fill="url(#dots)"/>
+  <g fill="#1a2838" font-family="Segoe UI,Arial,sans-serif">
+    <rect x="58" y="60" width="84" height="84" rx="19"/>
+    <path fill="#e6ab39" d="M78 77h44v12H91v8h31v30H78v-12h31v-7H78z"/>
+    <text x="164" y="131" font-size="84" letter-spacing="-4" font-weight="700">SuperPDF</text>
+    <text x="60" y="201" font-size="24" font-weight="600" letter-spacing="3">PDF EDITOR  /  QUICK VIEWER</text>
+  </g>
+  <g stroke="#1a2838" stroke-width="3" stroke-linejoin="round">
+    <rect x="694" y="51" width="145" height="186" rx="12" fill="#94b9fa" transform="rotate(-15 766 144)"/>
+    <rect x="840" y="51" width="145" height="186" rx="12" fill="#f6b539" transform="rotate(15 912 144)"/>
+    <path fill="#fffefa" d="M769 247q-12 0-12-12V41q0-12 12-12h114l42 42v164q0 12-12 12z"/>
+    <path fill="#ffdf93" d="M883 29v42h42"/>
+    <path stroke-width="8" d="M781 72h69"/>
+    <path stroke="#bbc6d0" stroke-width="5" d="M781 101h119m-119 18h98m-98 18h119m-119 18h66m-66 49h42"/>
+    <g transform="rotate(-12 882 193)" stroke="#c53d2b" fill="none">
+      <circle cx="882" cy="193" r="35"/>
+      <circle cx="882" cy="193" r="29" stroke-width="1.5"/>
+      <path d="m866 192 11 11 21-21" stroke-width="6"/>
+    </g>
+  </g>
+</svg>
