@@ -90,7 +90,7 @@
     open = $bindable(false),
     settings = $bindable<AppSettings>(),
     capabilities,
-    appVersion = '0.3.5',
+    appVersion = '0.3.6',
     availableUpdate = null,
     stagedUpdate = null,
     onCheckUpdates,
@@ -150,20 +150,28 @@
     return parts.join('+');
   }
 
-  function handleRecordKeyDown(e: KeyboardEvent) {
-    if (!recordingKey) return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.key === 'Escape') {
+  function handleWindowKeyDown(e: KeyboardEvent) {
+    if (!open) return;
+    if (recordingKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        recordingKey = null;
+        return;
+      }
+      const combo = formatKeyEvent(e);
+      if (!combo) return;
+      settings.shortcuts[recordingKey] = combo;
+      const label = SHORTCUT_LABELS.find((x) => x.key === recordingKey)?.label ?? '';
       recordingKey = null;
+      onNotify(`단축키 변경: ${label} → ${combo}`);
       return;
     }
-    const combo = formatKeyEvent(e);
-    if (!combo) return;
-    settings.shortcuts[recordingKey] = combo;
-    const label = SHORTCUT_LABELS.find((x) => x.key === recordingKey)?.label ?? '';
-    recordingKey = null;
-    onNotify(`단축키 변경: ${label} → ${combo}`);
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      open = false;
+    }
   }
 
   async function handleRegisterDefaultViewer(openWinSettings: boolean) {
@@ -195,7 +203,7 @@
   }
 </script>
 
-<svelte:window onkeydown={handleRecordKeyDown} />
+<svelte:window onkeydown={handleWindowKeyDown} />
 
 {#if open}
   <div

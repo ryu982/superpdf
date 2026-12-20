@@ -78,7 +78,18 @@
       unlisten?.();
     }
   }
+
+  function handleWindowKeyDown(e: KeyboardEvent) {
+    if (!open || updating) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      open = false;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleWindowKeyDown} />
 
 {#if open && info}
   <div

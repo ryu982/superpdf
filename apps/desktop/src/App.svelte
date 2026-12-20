@@ -141,7 +141,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.5');
+  let appVersion = $state('0.3.6');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -1568,7 +1568,7 @@
     }
 
     const onKeyDown = async (e: KeyboardEvent) => {
-      if (showSettingsModal) return; // SettingsModal handles its own recording/ESC
+      if (showSettingsModal || showUpdateModal) return; // Modals handle their own recording/ESC
       if (showStampModal) {
         if (e.key === 'Escape') showStampModal = false;
         return;
@@ -2111,18 +2111,46 @@
           onclick={() => (showUpdateModal = true)}
           class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
           title={stagedUpdate.silentCapable
-            ? `v${stagedUpdate.version} 백그라운드 준비 완료 (배지를 누르지 않아도 종료·재시작 시 자동 적용 · 클릭해 즉시 적용 후 재실행)`
-            : `v${stagedUpdate.version} 다운로드 완료 (클릭해 업데이트 적용 후 자동 재실행)`}
+            ? `현재 v${appVersion} → v${stagedUpdate.version} 백그라운드 준비 완료 (배지를 누르지 않아도 종료·재시작 시 자동 적용 · 클릭해 즉시 적용 후 재실행)`
+            : `현재 v${appVersion} → v${stagedUpdate.version} 다운로드 완료 (클릭해 업데이트 적용 후 자동 재실행)`}
         >
-          <span>✨ v{stagedUpdate.version} 준비됨</span>
+          <span class="font-mono opacity-90">v{appVersion}</span>
+          <span class="opacity-80">→</span>
+          <span class="font-mono">✨ v{stagedUpdate.version} 준비됨</span>
         </button>
-      {:else if availableUpdate?.updateAvailable && !stagingUpdate}
+      {:else if availableUpdate?.updateAvailable && stagingUpdate}
+        <button
+          onclick={() => (showUpdateModal = true)}
+          class="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
+          title={`현재 v${appVersion} → v${availableUpdate.latestVersion} 백그라운드 다운로드 중 (클릭해 상세 보기)`}
+        >
+          <span class="font-mono opacity-90">v{appVersion}</span>
+          <span class="opacity-80">→</span>
+          <span class="font-mono">⏳ v{availableUpdate.latestVersion} 준비 중</span>
+        </button>
+      {:else if availableUpdate?.updateAvailable}
         <button
           onclick={() => (showUpdateModal = true)}
           class="px-2 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
-          title={`새 버전 v${availableUpdate.latestVersion} 업데이트 가능`}
+          title={`현재 v${appVersion} → 새 버전 v${availableUpdate.latestVersion} 업데이트 가능 (클릭해 적용 후 재실행)`}
         >
-          <span>⬆ v{availableUpdate.latestVersion} 업데이트</span>
+          <span class="font-mono opacity-90">v{appVersion}</span>
+          <span class="opacity-80">→</span>
+          <span class="font-mono">⬆ v{availableUpdate.latestVersion} 업데이트</span>
+        </button>
+      {:else}
+        <button
+          onclick={() => void checkForUpdates(true)}
+          class="px-2 py-0.5 rounded bg-white hover:bg-slate-200/70 text-slate-600 border border-slate-200 flex items-center gap-1 transition text-[11px] font-mono"
+          title={availableUpdate?.latestVersion
+            ? `현재 버전 v${appVersion} · 최신 버전 v${availableUpdate.latestVersion} (클릭해 업데이트 다시 확인)`
+            : `현재 버전 v${appVersion} (클릭해 최신 업데이트 확인)`}
+        >
+          <span class="font-semibold text-slate-700">v{appVersion}</span>
+          {#if availableUpdate?.latestVersion}
+            <span class="text-slate-400">/</span>
+            <span class="text-emerald-700 font-semibold">최신 v{availableUpdate.latestVersion}</span>
+          {/if}
         </button>
       {/if}
       <span class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px]">
