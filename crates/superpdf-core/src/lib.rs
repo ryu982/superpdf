@@ -683,4 +683,71 @@ mod tests {
         session.set_active_tab(&tab_a_id).unwrap();
         assert_eq!(session.open_original_file_paths(), vec![b, a]);
     }
+
+    #[test]
+    fn test_certified_copy_stamp_export_horizontal_and_vertical() {
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("contract.png");
+        make_sample_png(&img);
+
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        session.set_prefer_native_com(false);
+        let snap = session
+            .ingest_files(&[img], DropTargetMode::NewTab)
+            .unwrap();
+        let tab_id = snap.active_tab_id.unwrap();
+        let node_id = snap.tabs[0].pages[0].node_id.clone();
+
+        session
+            .add_layer(
+                &tab_id,
+                &node_id,
+                EditLayer::Stamp {
+                    id: "cert-h".into(),
+                    x_pct: 0.72,
+                    y_pct: 0.88,
+                    w_pct: 0.18,
+                    h_pct: 0.05,
+                    label: "원본대조필".into(),
+                    color_hex: "#C81E1E".into(),
+                    vertical: false,
+                },
+            )
+            .unwrap();
+        session
+            .add_layer(
+                &tab_id,
+                &node_id,
+                EditLayer::Stamp {
+                    id: "cert-v".into(),
+                    x_pct: 0.06,
+                    y_pct: 0.4,
+                    w_pct: 0.06,
+                    h_pct: 0.16,
+                    label: "원본대조필".into(),
+                    color_hex: "#C81E1E".into(),
+                    vertical: true,
+                },
+            )
+            .unwrap();
+
+        let out_pdf = dir.path().join("certified_out.pdf");
+        let report = session
+            .export_tab(
+                &tab_id,
+                &ExportOptions {
+                    output_path: out_pdf.clone(),
+                    strip_metadata: true,
+                    normalize_a4: false,
+                    compression: CompressionPreset::Balanced,
+                    redact_dpi: 200,
+                    include_brief: true,
+                    corporate_footer: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.page_count, 1);
+        assert!(out_pdf.exists());
+        assert!(std::fs::metadata(&out_pdf).unwrap().len() > 500);
+    }
 }

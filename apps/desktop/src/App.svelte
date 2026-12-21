@@ -141,7 +141,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.8');
+  let appVersion = $state('0.3.9');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -225,7 +225,10 @@
   // Annotation Options
   let highlightColor = $state('#FEF08A');
   let outlineColor = $state('#D9432B');
-  let freeStampText = $state('원본 대조필');
+  let freeStampText = $state('원본대조필');
+  let textStampSizeMm = $state(34);
+  let textStampVertical = $state(false);
+  let textStampColor = $state('#C81E1E');
   let insertTextVal = $state('검토 완료');
   let mosaicBlockPx = $state(12);
 
@@ -727,7 +730,7 @@
 
   function selectCursorTool(tool: CursorTool) {
     cursorTool = tool;
-    if (tool !== 'image_stamp') {
+    if (tool !== 'image_stamp' && tool !== 'stamp') {
       stampHover = null;
     }
     if (tool !== 'hand' && viewMode === 'grid') {
@@ -800,6 +803,88 @@
       return null;
     });
     if (next) applySnapshot(next, `"${selectedStamp.name}" 도장을 날인했습니다.`);
+  }
+
+  function computeTextStampNormSize(
+    page: PageNode,
+    sizeMm: number,
+    vertical: boolean,
+  ): { wPct: number; hPct: number } {
+    const effW = page.rotation % 180 === 90 ? page.heightPt : page.widthPt;
+    const effH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt;
+    const longPt = (Math.max(16, sizeMm) * 72) / 25.4;
+    const shortPt = longPt * 0.34;
+    const wPt = vertical ? shortPt : longPt;
+    const hPt = vertical ? longPt : shortPt;
+    return {
+      wPct: Math.min(0.85, Math.max(0.04, wPt / Math.max(1, effW))),
+      hPct: Math.min(0.85, Math.max(0.03, hPt / Math.max(1, effH))),
+    };
+  }
+
+  async function placeTextStampAt(page: PageNode, cx: number, cy: number) {
+    if (!activeTab) return;
+    const label = freeStampText.trim() || '원본대조필';
+    const { wPct, hPct } = computeTextStampNormSize(page, textStampSizeMm, textStampVertical);
+    const xPct = Math.max(0, Math.min(1 - wPct, cx - wPct / 2));
+    const yPct = Math.max(0, Math.min(1 - hPct, cy - hPct / 2));
+    const layer: EditLayer = {
+      kind: 'stamp',
+      id: crypto.randomUUID(),
+      x_pct: xPct,
+      y_pct: yPct,
+      w_pct: wPct,
+      h_pct: hPct,
+      label,
+      color_hex: textStampColor,
+      vertical: textStampVertical,
+    };
+    const next = await api.addLayer(activeTab.id, page.nodeId, layer).catch((err) => {
+      notify(String(err), true);
+      return null;
+    });
+    if (next) applySnapshot(next, `"${label}" 마킹을 찍었습니다.`);
+  }
+
+  async function stampCertifiedCopyBottomRight(allPages: boolean) {
+    if (!activeTab) return;
+    const targets = allPages ? activeTab.pages : activePage ? [activePage] : [];
+    if (targets.length === 0) return;
+    const label = freeStampText.trim() || '원본대조필';
+    const marginRightPt = (12 * 72) / 25.4;
+    const marginBottomPt = (14 * 72) / 25.4;
+    let latest: WorkspaceSnapshot | null = null;
+    for (const p of targets) {
+      const effW = p.rotation % 180 === 90 ? p.heightPt : p.widthPt;
+      const effH = p.rotation % 180 === 90 ? p.widthPt : p.heightPt;
+      const { wPct, hPct } = computeTextStampNormSize(p, textStampSizeMm, textStampVertical);
+      const xPct = Math.max(0.02, 1 - wPct - marginRightPt / Math.max(1, effW));
+      const yPct = Math.max(0.02, 1 - hPct - marginBottomPt / Math.max(1, effH));
+      const layer: EditLayer = {
+        kind: 'stamp',
+        id: crypto.randomUUID(),
+        x_pct: xPct,
+        y_pct: yPct,
+        w_pct: wPct,
+        h_pct: hPct,
+        label,
+        color_hex: textStampColor,
+        vertical: textStampVertical,
+      };
+      const res = await api.addLayer(activeTab.id, p.nodeId, layer).catch((err) => {
+        notify(String(err), true);
+        return null;
+      });
+      if (res) latest = res;
+    }
+    if (latest) {
+      applySnapshot(
+        latest,
+        allPages
+          ? `전체 ${targets.length}페이지 우하단에 "${label}" 마킹을 일괄 적용했습니다.`
+          : `현재 페이지 우하단에 "${label}" 마킹을 적용했습니다.`,
+      );
+    }
   }
 
   function matchesShortcut(e: KeyboardEvent, combo: string): boolean {
@@ -1346,7 +1431,12 @@
       return;
     }
 
-    if (cursorTool === 'stamp' || cursorTool === 'text_insert' || cursorTool === 'sticky_note') {
+    if (cursorTool === 'stamp') {
+      void placeTextStampAt(page, pt.x, pt.y);
+      return;
+    }
+
+    if (cursorTool === 'text_insert' || cursorTool === 'sticky_note') {
       void placeClickLayer(page.nodeId, pt.x, pt.y);
       return;
     }
@@ -1356,7 +1446,7 @@
   }
 
   function onPageMouseMove(e: MouseEvent, page: PageNode) {
-    if (cursorTool === 'image_stamp') {
+    if (cursorTool === 'image_stamp' || cursorTool === 'stamp') {
       const target = e.currentTarget as HTMLElement;
       const pt = toNormalizedCoords(e, target);
       stampHover = { nodeId: page.nodeId, x: pt.x, y: pt.y };
@@ -1891,7 +1981,7 @@
     class={`relative bg-white a4-shadow overflow-hidden shrink-0 ${
       cursorTool === 'hand'
         ? 'cursor-default'
-        : cursorTool === 'evidence_stamp' || cursorTool === 'image_stamp'
+        : cursorTool === 'evidence_stamp' || cursorTool === 'image_stamp' || cursorTool === 'stamp'
           ? 'cursor-pointer'
           : 'cursor-crosshair'
     } ${idx === selectedPageIdx && (viewMode !== 'single' || settings.continuousScroll) ? 'ring-2 ring-ez-red' : ''}`}
@@ -1987,11 +2077,40 @@
           {layer.replacement_label ?? ''}
         </div>
       {:else if layer.kind === 'stamp'}
+        {@const stampBoxH = layer.h_pct * (effH * scaleRatio)}
+        {@const stampBoxW = layer.w_pct * (effW * scaleRatio)}
+        {@const stampFontPx = layer.vertical
+          ? Math.max(8, Math.min(stampBoxW * 0.52, (stampBoxH - 8) / Math.max(1, layer.label.length) * 0.84))
+          : Math.max(8, Math.min(stampBoxH * 0.48, (stampBoxW - 10) / Math.max(1, layer.label.length * 0.92)))}
         <div
-          class="absolute bg-white/95 font-extrabold flex items-center justify-center text-center shadow-sm pointer-events-none px-1.5"
-          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%; border:2px solid ${layer.color_hex}; color:${layer.color_hex}; font-size:${Math.max(10, 12 * scaleRatio)}px;`}
+          class="group/stamp absolute bg-white/95 font-extrabold flex items-center justify-center text-center shadow-sm select-none pointer-events-auto"
+          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%; border:${Math.max(1.4, 1.6 * scaleRatio)}px solid ${layer.color_hex}; color:${layer.color_hex}; padding:${Math.max(1.5, 2 * scaleRatio)}px;`}
+          title={`마킹: ${layer.label}`}
         >
-          {layer.label}
+          <div
+            class={`w-full h-full flex items-center justify-center leading-none ${layer.vertical ? 'flex-col gap-0.5' : 'flex-row'}`}
+            style={`border:${Math.max(0.7, 0.7 * scaleRatio)}px solid ${layer.color_hex}; font-size:${stampFontPx}px; letter-spacing:${layer.vertical ? '0' : '0.04em'};`}
+          >
+            {#if layer.vertical}
+              {#each Array.from(layer.label) as ch}
+                <span>{ch}</span>
+              {/each}
+            {:else}
+              <span class="truncate px-0.5">{layer.label}</span>
+            {/if}
+          </div>
+          {#if cursorTool === 'hand'}
+            <button
+              onclick={(e) => {
+                e.stopPropagation();
+                void removeLayer(page.nodeId, layer.id);
+              }}
+              class="absolute -top-2 -right-2 w-4 h-4 rounded-full bg-rose-600 text-white text-[10px] leading-none flex items-center justify-center opacity-0 group-hover/stamp:opacity-100 shadow transition"
+              title="마킹 삭제"
+            >
+              ×
+            </button>
+          {/if}
         </div>
       {:else if layer.kind === 'image_stamp'}
         <div
@@ -2072,6 +2191,32 @@
           style={`opacity:${Math.min(0.75, stampOpacity)};`}
           draggable="false"
         />
+      </div>
+    {/if}
+
+    {#if cursorTool === 'stamp' && stampHover?.nodeId === page.nodeId}
+      {@const sz = computeTextStampNormSize(page, textStampSizeMm, textStampVertical)}
+      {@const gx = Math.max(0, Math.min(1 - sz.wPct, stampHover.x - sz.wPct / 2))}
+      {@const gy = Math.max(0, Math.min(1 - sz.hPct, stampHover.y - sz.hPct / 2))}
+      {@const gLabel = freeStampText.trim() || '원본대조필'}
+      {@const gBoxH = sz.hPct * (effH * scaleRatio)}
+      {@const gBoxW = sz.wPct * (effW * scaleRatio)}
+      {@const gFontPx = textStampVertical
+        ? Math.max(8, Math.min(gBoxW * 0.52, (gBoxH - 8) / Math.max(1, gLabel.length) * 0.84))
+        : Math.max(8, Math.min(gBoxH * 0.48, (gBoxW - 10) / Math.max(1, gLabel.length * 0.92)))}
+      <div
+        class="absolute pointer-events-none bg-white/80 font-extrabold flex items-center justify-center text-center opacity-80"
+        style={`left:${gx * 100}%; top:${gy * 100}%; width:${sz.wPct * 100}%; height:${sz.hPct * 100}%; border:1.5px dashed ${textStampColor}; color:${textStampColor}; font-size:${gFontPx}px;`}
+      >
+        {#if textStampVertical}
+          <div class="flex flex-col items-center justify-center leading-none gap-0.5">
+            {#each Array.from(gLabel) as ch}
+              <span>{ch}</span>
+            {/each}
+          </div>
+        {:else}
+          <span class="truncate px-1">{gLabel}</span>
+        {/if}
       </div>
     {/if}
 
@@ -2368,6 +2513,10 @@
                 <svg class="ribbon-icon text-rose-600" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 19h14M7 15h10l-1-4H8l-1 4zm3-4V7a2 2 0 114 0v4"/></svg>
                 <span>증거번호</span>
               </button>
+              <button onclick={() => selectCursorTool('stamp')} class={`ribbon-btn ${cursorTool === 'stamp' ? 'ribbon-btn-active' : ''}`} title="원본대조필 마킹을 페이지 원하는 위치 또는 우하단에 찍기">
+                <svg class="ribbon-icon text-rose-700" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="1.5"/><rect x="5.5" y="8.5" width="13" height="7" rx="0.5" stroke-width="1.1"/><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4"/></svg>
+                <span>원본대조필</span>
+              </button>
               <button onclick={activateStampTool} class={`ribbon-btn ${cursorTool === 'image_stamp' ? 'ribbon-btn-active' : ''}`} title="등록된 도장을 PDF 원하는 위치에 날인">
                 <svg class="ribbon-icon text-ez-red" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="5" stroke-dasharray="2 1.5"/><path stroke-linecap="round" d="M9.5 10.5h5M12 8.5v7"/></svg>
                 <span>도장 날인</span>
@@ -2481,6 +2630,7 @@
 
           <div class="ribbon-group">
             <div class="flex items-center gap-0.5">
+              <button onclick={() => selectCursorTool('stamp')} class={`ribbon-btn ${cursorTool === 'stamp' ? 'ribbon-btn-active' : ''}`} title="원본대조필 마킹을 페이지 원하는 위치 또는 우하단에 찍기"><span class="ribbon-icon text-rose-700">☑</span><span>원본대조필</span></button>
               <button onclick={activateStampTool} class={`ribbon-btn ${cursorTool === 'image_stamp' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon text-ez-red">🔴</span><span>도장 날인</span></button>
               <button onclick={() => (showStampModal = true)} class="ribbon-btn"><span class="ribbon-icon text-rose-700">＋</span><span>도장 등록</span></button>
               <button onclick={() => selectCursorTool('text_insert')} class={`ribbon-btn ${cursorTool === 'text_insert' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon font-serif font-extrabold">T</span><span>텍스트</span></button>
@@ -2614,6 +2764,7 @@
               <button onclick={() => selectCursorTool('text_insert')} class={`ribbon-btn ${cursorTool === 'text_insert' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon font-serif font-extrabold">T</span><span>텍스트 상자</span></button>
               <button onclick={() => selectCursorTool('sticky_note')} class={`ribbon-btn ${cursorTool === 'sticky_note' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon">📝</span><span>스티커 메모</span></button>
               <button onclick={() => selectCursorTool('evidence_stamp')} class={`ribbon-btn ${cursorTool === 'evidence_stamp' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon">🔖</span><span>증거번호</span></button>
+              <button onclick={() => selectCursorTool('stamp')} class={`ribbon-btn ${cursorTool === 'stamp' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon text-rose-700">☑</span><span>원본대조필</span></button>
               <button onclick={activateStampTool} class={`ribbon-btn ${cursorTool === 'image_stamp' ? 'ribbon-btn-active' : ''}`}><span class="ribbon-icon text-ez-red">🔴</span><span>도장 날인</span></button>
               <button onclick={() => (showStampModal = true)} class="ribbon-btn"><span class="ribbon-icon text-rose-700">＋</span><span>도장 등록</span></button>
             </div>
@@ -3058,6 +3209,60 @@
                 도장 등록·관리
               </button>
             </div>
+          {:else if cursorTool === 'stamp'}
+            <div class="flex items-center gap-2.5 flex-wrap">
+              <span class="font-bold text-amber-300">☑ 원본대조필:</span>
+              <input
+                type="text"
+                bind:value={freeStampText}
+                placeholder="원본대조필"
+                class="w-28 h-6 px-2 rounded bg-[#2F3237] border border-white/20 text-white text-[11px] font-bold focus:outline-none focus:border-ez-red"
+              />
+              <div class="flex items-center gap-0.5 bg-[#2F3237] rounded p-0.5 border border-white/15">
+                <button
+                  onclick={() => (textStampVertical = false)}
+                  class={`px-2 py-0.5 rounded text-[10.5px] font-bold transition ${!textStampVertical ? 'bg-ez-red text-white' : 'text-slate-300 hover:text-white'}`}
+                >
+                  가로
+                </button>
+                <button
+                  onclick={() => (textStampVertical = true)}
+                  class={`px-2 py-0.5 rounded text-[10.5px] font-bold transition ${textStampVertical ? 'bg-ez-red text-white' : 'text-slate-300 hover:text-white'}`}
+                >
+                  세로
+                </button>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <span class="text-slate-300">크기</span>
+                <input type="range" min="22" max="56" step="1" bind:value={textStampSizeMm} class="w-20 accent-ez-red" />
+                <span class="font-mono font-bold text-amber-300 w-9">{Math.round(textStampSizeMm)}mm</span>
+              </div>
+              <div class="flex items-center gap-1">
+                {#each ['#C81E1E', '#1D4ED8', '#111827'] as c}
+                  <button
+                    onclick={() => (textStampColor = c)}
+                    class={`w-4 h-4 rounded-full border ${textStampColor === c ? 'ring-2 ring-amber-300 border-white' : 'border-white/30'}`}
+                    style={`background:${c};`}
+                    title={c}
+                  ></button>
+                {/each}
+              </div>
+              <button
+                onclick={() => void stampCertifiedCopyBottomRight(false)}
+                class="px-2 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold"
+                title="현재 페이지 우측 하단에 원본대조필 마킹 적용"
+              >
+                우하단 찍기
+              </button>
+              <button
+                onclick={() => void stampCertifiedCopyBottomRight(true)}
+                class="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-700 text-white font-bold"
+                title="현재 문서의 모든 페이지 우측 하단에 원본대조필 일괄 적용"
+              >
+                전체 페이지 일괄
+              </button>
+              <span class="text-slate-400 hidden xl:inline">또는 페이지 원하는 위치를 클릭하세요</span>
+            </div>
           {:else}
             <span>
               활성 도구:
@@ -3072,11 +3277,9 @@
                         ? '영구 가림 (드래그 영역을 저장 시 복원 불가하게 삭제)'
                         : cursorTool === 'visual_mosaic'
                           ? '모자이크 (페이지 위를 드래그하세요)'
-                          : cursorTool === 'stamp'
-                            ? `자유 도장 "${freeStampText}" (원하는 위치를 클릭하세요)`
-                            : cursorTool === 'sticky_note'
-                              ? '스티커 메모 (원하는 위치를 클릭하세요)'
-                              : '텍스트 추가 (원하는 위치를 클릭하세요)'}
+                          : cursorTool === 'sticky_note'
+                            ? '스티커 메모 (원하는 위치를 클릭하세요)'
+                            : '텍스트 추가 (원하는 위치를 클릭하세요)'}
               </strong>
             </span>
           {/if}

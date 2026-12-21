@@ -194,37 +194,50 @@ pub fn build_overlay_pdf_bytes(
                 vertical,
                 ..
             } => {
-                let (r, g, b) = rgb_f32(color_hex, (217, 67, 43));
+                let (r, g, b) = rgb_f32(color_hex, (200, 30, 30));
                 let x = x_pct * page_w;
                 let w = w_pct * page_w;
                 let h = h_pct * page_h;
                 let y = page_h - (y_pct * page_h) - h;
 
+                // Authentic double-frame stamp border (outer bold + crisp inner hairline)
                 content.save_state();
                 content.set_fill_rgb(1.0, 1.0, 1.0);
                 content.set_stroke_rgb(r, g, b);
-                content.set_line_width(1.5);
+                content.set_line_width(1.6);
                 content.rect(x, y, w, h);
                 content.fill_nonzero_and_stroke();
+                let inset = 2.4_f32.min(w * 0.12).min(h * 0.14);
+                if w > inset * 2.0 + 4.0 && h > inset * 2.0 + 4.0 {
+                    content.set_line_width(0.65);
+                    content.rect(x + inset, y + inset, w - inset * 2.0, h - inset * 2.0);
+                    content.stroke();
+                }
                 content.restore_state();
 
                 if let Some(font) = korean_font.as_mut() {
                     used_text = true;
                     if *vertical {
                         let tokens = split_upright_tokens(label);
-                        let size = (w * 0.55).clamp(9.0, 18.0);
-                        let line_h = (h - 8.0) / tokens.len().max(1) as f32;
+                        let inner_h = (h - inset * 2.0 - 4.0).max(8.0);
+                        let line_h = inner_h / tokens.len().max(1) as f32;
+                        let size = (w * 0.52).min(line_h * 0.86).clamp(7.5, 22.0);
                         for (i, tok) in tokens.iter().enumerate() {
                             let tw = font.text_width_pt(tok, size);
                             let tx = x + (w - tw) * 0.5;
-                            let ty = y + h - 4.0 - (i as f32 + 0.78) * line_h;
+                            let ty = y + h - inset - 2.0 - (i as f32 + 0.78) * line_h;
                             draw_cid_text(&mut content, font, tok, tx, ty, size, (r, g, b));
                         }
                     } else {
-                        let size = (h * 0.48).clamp(9.0, 16.0);
+                        let max_w = (w - inset * 2.0 - 6.0).max(8.0);
+                        let mut size = (h * 0.46).clamp(8.0, 22.0);
+                        let tw_init = font.text_width_pt(label, size);
+                        if tw_init > max_w && tw_init > 0.1 {
+                            size = (size * (max_w / tw_init)).clamp(6.5, 22.0);
+                        }
                         let tw = font.text_width_pt(label, size);
                         let tx = x + (w - tw) * 0.5;
-                        let ty = y + (h - size) * 0.5 + size * 0.18;
+                        let ty = y + (h - size) * 0.5 + size * 0.16;
                         draw_cid_text(&mut content, font, label, tx, ty, size, (r, g, b));
                     }
                 }
