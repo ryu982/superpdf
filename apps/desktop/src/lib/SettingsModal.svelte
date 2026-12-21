@@ -90,7 +90,7 @@
     open = $bindable(false),
     settings = $bindable<AppSettings>(),
     capabilities,
-    appVersion = '0.3.10',
+    appVersion = '0.3.11',
     availableUpdate = null,
     stagedUpdate = null,
     onCheckUpdates,
@@ -268,13 +268,14 @@
                   <span class="font-bold text-slate-800">툴바 아이콘 크기</span>
                   <span class="font-mono font-bold text-ez-red">{settings.toolbarIconPx}px</span>
                 </div>
-                <input type="range" min="16" max="28" step="2" bind:value={settings.toolbarIconPx} class="w-full accent-ez-red" />
+                <input type="range" min="14" max="36" step="2" bind:value={settings.toolbarIconPx} class="w-full accent-ez-red" />
                 <div class="flex flex-wrap gap-1.5 mt-2">
                   {#each [
                     { v: 16, label: '작게 (16px)' },
                     { v: 20, label: '보통 (20px)' },
                     { v: 24, label: '크게 (24px)' },
-                    { v: 28, label: '특대 (28px)' },
+                    { v: 30, label: '특대 (30px)' },
+                    { v: 36, label: '최대 (36px)' },
                   ] as p}
                     <button
                       onclick={() => (settings.toolbarIconPx = p.v)}
@@ -291,13 +292,14 @@
                   <span class="font-bold text-slate-800">UI 글자 크기 (리본·메뉴·패널)</span>
                   <span class="font-mono font-bold text-ez-red">{settings.uiFontPx}px</span>
                 </div>
-                <input type="range" min="11" max="16" step="1" bind:value={settings.uiFontPx} class="w-full accent-ez-red" />
+                <input type="range" min="10" max="20" step="1" bind:value={settings.uiFontPx} class="w-full accent-ez-red" />
                 <div class="flex flex-wrap gap-1.5 mt-2">
                   {#each [
                     { v: 11, label: '작게 (11px)' },
                     { v: 12, label: '보통 (12px)' },
                     { v: 14, label: '크게 (14px)' },
                     { v: 16, label: '아주 크게 (16px)' },
+                    { v: 18, label: '특대 (18px)' },
                   ] as p}
                     <button
                       onclick={() => (settings.uiFontPx = p.v)}
@@ -307,6 +309,9 @@
                     >{p.label}</button>
                   {/each}
                 </div>
+                <p class="text-[11px] text-slate-500 mt-2">
+                  팁: 메인 화면에서 <kbd class="px-1 bg-white border rounded font-mono text-slate-700">Ctrl++</kbd> / <kbd class="px-1 bg-white border rounded font-mono text-slate-700">Ctrl+-</kbd> 단축키로 메뉴·리본·아이콘·글자 크기를 한 번에 키우거나 줄일 수 있습니다.
+                </p>
               </div>
 
               <div class="pt-3 border-t border-slate-200">
@@ -379,6 +384,7 @@
               <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 space-y-1">
                 <div class="font-bold text-slate-700">고정 탐색 단축키</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">←</kbd> / <kbd class="px-1 bg-white border rounded font-mono">→</kbd> : 그림파일일 때 <strong>같은 폴더 이전·다음 그림</strong> / PDF일 때 이전·다음 페이지</div>
+                <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl++</kbd> / <kbd class="px-1 bg-white border rounded font-mono">Ctrl+-</kbd> : <strong>메뉴·리본·아이콘·글자(UI) 크기</strong> 즉시 키우기/줄이기 · <kbd class="px-1 bg-white border rounded font-mono">Ctrl+휠</kbd> : 문서 배율 확대/축소</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl+1</kbd> ~ <kbd class="px-1 bg-white border rounded font-mono">Ctrl+9</kbd>, <kbd class="px-1 bg-white border rounded font-mono">Ctrl+0</kbd> : <strong>1~10번째 열린 탭</strong>으로 바로 이동</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl+Tab</kbd> : 열린 탭 순서대로 전환 · <kbd class="px-1 bg-white border rounded font-mono">Ctrl+C</kbd> / <kbd class="px-1 bg-white border rounded font-mono">Ctrl+V</kbd> : 파일·이미지·페이지 복사/추가</div>
               </div>

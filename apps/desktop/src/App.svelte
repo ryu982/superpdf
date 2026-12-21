@@ -141,7 +141,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.10');
+  let appVersion = $state('0.3.11');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -163,6 +163,10 @@
   let pageInputText = $state('0');
   const MIN_ZOOM_PCT = 50;
   const MAX_ZOOM_PCT = 400;
+  const MIN_UI_FONT_PX = 10;
+  const MAX_UI_FONT_PX = 20;
+  const MIN_TOOLBAR_ICON_PX = 14;
+  const MAX_TOOLBAR_ICON_PX = 36;
   let zoomPct = $state(100);
   let viewportWidthPx = $state(1040);
   let viewportEl = $state<HTMLDivElement | null>(null);
@@ -1055,6 +1059,21 @@
     if (next) applySnapshot(next);
   }
 
+  function adjustUiScale(dir: -1 | 1) {
+    const nextFont = Math.max(MIN_UI_FONT_PX, Math.min(MAX_UI_FONT_PX, settings.uiFontPx + dir));
+    const nextIcon = Math.max(
+      MIN_TOOLBAR_ICON_PX,
+      Math.min(MAX_TOOLBAR_ICON_PX, settings.toolbarIconPx + dir * 2),
+    );
+    if (nextFont === settings.uiFontPx && nextIcon === settings.toolbarIconPx) {
+      notify(dir > 0 ? '인터페이스 크기가 최대입니다.' : '인터페이스 크기가 최소입니다.');
+      return;
+    }
+    settings.uiFontPx = nextFont;
+    settings.toolbarIconPx = nextIcon;
+    notify(`인터페이스 크기: 글자 ${nextFont}px · 아이콘 ${nextIcon}px (Ctrl++ / Ctrl+-)`);
+  }
+
   async function cycleTab(delta: number) {
     if (snapshot.tabs.length < 2) return;
     const cur = snapshot.tabs.findIndex((t) => t.id === activeTab?.id);
@@ -1732,6 +1751,25 @@
         return;
       }
 
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        (e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd')
+      ) {
+        e.preventDefault();
+        adjustUiScale(1);
+        return;
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        (e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract')
+      ) {
+        e.preventDefault();
+        adjustUiScale(-1);
+        return;
+      }
+
       if (e.key === 'Escape') {
         showFileMenu = false;
         showPageOptionsMenu = false;
@@ -1754,19 +1792,6 @@
           return;
         }
         // Otherwise let browser `paste` event fire for screenshots or copied internal page
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
-        e.preventDefault();
-        const step = zoomPct >= 200 ? 25 : 15;
-        zoomPct = Math.min(MAX_ZOOM_PCT, zoomPct + step);
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === '-') {
-        e.preventDefault();
-        const step = zoomPct > 200 ? 25 : 15;
-        zoomPct = Math.max(MIN_ZOOM_PCT, zoomPct - step);
         return;
       }
 
@@ -2251,23 +2276,23 @@
         <span class="w-4 h-4 rounded-sm bg-ez-red text-white font-black text-[10px] flex items-center justify-center">S</span>
         <span class="font-bold text-slate-800 tracking-tight">SuperPDF</span>
       </div>
-      <button onclick={() => pickAndIngestFiles('new_tab')} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700" title={`파일 열기 (${settings.shortcuts.openFile})`}>
-        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
+      <button onclick={() => pickAndIngestFiles('new_tab')} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700" title={`파일 열기 (${settings.shortcuts.openFile})`}>
+        <svg class="qa-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
       </button>
-      <button onclick={handleExportPdf} disabled={!activeTab || exportablePageCount === 0} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-35" title={`PDF 저장 (${settings.shortcuts.savePdf})`}>
-        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"/></svg>
+      <button onclick={handleExportPdf} disabled={!activeTab || exportablePageCount === 0} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-35" title={`PDF 저장 (${settings.shortcuts.savePdf})`}>
+        <svg class="qa-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"/></svg>
       </button>
-      <button onclick={() => pickAndIngestFiles('merge_end')} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-ez-red font-bold" title="현재 문서에 파일 병합 추가">＋</button>
+      <button onclick={() => pickAndIngestFiles('merge_end')} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-ez-red font-bold" title="현재 문서에 파일 병합 추가">＋</button>
       <span class="w-px h-4 bg-ez-line mx-1"></span>
-      <button onclick={handleUndo} disabled={!snapshot.canUndo} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`실행 취소 (${settings.shortcuts.undo})`}>↶</button>
-      <button onclick={handleRedo} disabled={!snapshot.canRedo} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`다시 실행 (${settings.shortcuts.redo})`}>↷</button>
+      <button onclick={handleUndo} disabled={!snapshot.canUndo} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`실행 취소 (${settings.shortcuts.undo})`}>↶</button>
+      <button onclick={handleRedo} disabled={!snapshot.canRedo} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`다시 실행 (${settings.shortcuts.redo})`}>↷</button>
     </div>
 
     <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+Tab cycle) -->
     <div class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
       {#each snapshot.tabs as tab, tabIdx (tab.id)}
         <div
-          class={`group flex items-center gap-1.5 px-2.5 h-6 rounded-t border cursor-pointer transition shrink-0 ${
+          class={`group flex items-center gap-1.5 px-2.5 py-0.5 min-h-[24px] rounded-t border cursor-pointer transition shrink-0 ${
             activeTab?.id === tab.id
               ? 'bg-white border-ez-line border-b-white text-slate-900 font-semibold shadow-sm'
               : 'bg-slate-200/60 border-transparent text-slate-600 hover:bg-slate-200'
@@ -2301,7 +2326,7 @@
       {/each}
       <button
         onclick={() => pickAndIngestFiles('new_tab')}
-        class="w-6 h-6 rounded hover:bg-slate-200/80 text-slate-500 hover:text-slate-900 flex items-center justify-center shrink-0"
+        class="qa-btn rounded hover:bg-slate-200/80 text-slate-500 hover:text-slate-900 flex items-center justify-center shrink-0"
         title="새 탭으로 파일 열기"
       >＋</button>
     </div>
@@ -2310,7 +2335,7 @@
       {#if stagedUpdate}
         <button
           onclick={() => (showUpdateModal = true)}
-          class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
+          class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 shadow-sm transition ui-text-sm"
           title={stagedUpdate.silentCapable
             ? `현재 v${appVersion} → v${stagedUpdate.version} 백그라운드 준비 완료 (배지를 누르지 않아도 종료·재시작 시 자동 적용 · 클릭해 즉시 적용 후 재실행)`
             : `현재 v${appVersion} → v${stagedUpdate.version} 다운로드 완료 (클릭해 업데이트 적용 후 자동 재실행)`}
@@ -2322,7 +2347,7 @@
       {:else if availableUpdate?.updateAvailable && stagingUpdate}
         <button
           onclick={() => (showUpdateModal = true)}
-          class="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
+          class="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-bold flex items-center gap-1 shadow-sm transition ui-text-sm"
           title={`현재 v${appVersion} → v${availableUpdate.latestVersion} 백그라운드 다운로드 중 (클릭해 상세 보기)`}
         >
           <span class="font-mono opacity-90">v{appVersion}</span>
@@ -2332,7 +2357,7 @@
       {:else if availableUpdate?.updateAvailable}
         <button
           onclick={() => (showUpdateModal = true)}
-          class="px-2 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold flex items-center gap-1 shadow-sm transition text-[11px]"
+          class="px-2 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold flex items-center gap-1 shadow-sm transition ui-text-sm"
           title={`현재 v${appVersion} → 새 버전 v${availableUpdate.latestVersion} 업데이트 가능 (클릭해 적용 후 재실행)`}
         >
           <span class="font-mono opacity-90">v{appVersion}</span>
@@ -2342,7 +2367,7 @@
       {:else}
         <button
           onclick={() => void checkForUpdates(true)}
-          class="px-2 py-0.5 rounded bg-white hover:bg-slate-200/70 text-slate-600 border border-slate-200 flex items-center gap-1 transition text-[11px] font-mono"
+          class="px-2 py-0.5 rounded bg-white hover:bg-slate-200/70 text-slate-600 border border-slate-200 flex items-center gap-1 transition ui-text-sm font-mono"
           title={availableUpdate?.latestVersion
             ? `현재 버전 v${appVersion} · 최신 버전 v${availableUpdate.latestVersion} (클릭해 업데이트 다시 확인)`
             : `현재 버전 v${appVersion} (클릭해 최신 업데이트 확인)`}
@@ -2354,7 +2379,7 @@
           {/if}
         </button>
       {/if}
-      <span class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px]">
+      <span class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 ui-text-sm">
         🔒 로컬 전용
         {#if snapshot.capabilities.hancomComAvailable}· 한글{/if}
         {#if snapshot.capabilities.wordComAvailable}· Word{/if}
@@ -2435,20 +2460,20 @@
 
     <!-- [파일] Dropdown Menu -->
     {#if showFileMenu}
-      <div class="absolute top-full left-1.5 z-50 w-64 bg-white border border-ez-line shadow-xl rounded-b-md py-1.5">
-        <button onclick={() => pickAndIngestFiles('new_tab')} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between">
-          <span>📂 파일 열기 (새 탭)</span><span class="text-slate-400 text-[11px]">{settings.shortcuts.openFile}</span>
+      <div class="absolute top-full left-1.5 z-50 min-w-[16rem] w-max max-w-[26rem] bg-white border border-ez-line shadow-xl rounded-b-md py-1.5 ui-text">
+        <button onclick={() => pickAndIngestFiles('new_tab')} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4">
+          <span>📂 파일 열기 (새 탭)</span><span class="text-slate-400 ui-text-sm">{settings.shortcuts.openFile}</span>
         </button>
-        <button onclick={() => pickAndIngestFiles('merge_end')} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between">
-          <span>➕ 현재 문서에 페이지 추가</span><span class="text-slate-400 text-[11px]">Ctrl+V</span>
+        <button onclick={() => pickAndIngestFiles('merge_end')} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4">
+          <span>➕ 현재 문서에 페이지 추가</span><span class="text-slate-400 ui-text-sm">Ctrl+V</span>
         </button>
         <div class="my-1 border-t border-ez-line"></div>
         <button
           onclick={handleExportPdf}
           disabled={!activeTab || exportablePageCount === 0}
-          class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between font-bold text-ez-red disabled:opacity-40"
+          class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4 font-bold text-ez-red disabled:opacity-40"
         >
-          <span>💾 PDF로 저장</span><span class="text-slate-400 font-normal text-[11px]">{settings.shortcuts.savePdf}</span>
+          <span>💾 PDF로 저장</span><span class="text-slate-400 font-normal ui-text-sm">{settings.shortcuts.savePdf}</span>
         </button>
         <button onclick={handleExportPngs} disabled={!activeTab || activeTab.pages.length === 0} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft disabled:opacity-40">
           🖼 전체 페이지 PNG 추출
@@ -2460,22 +2485,22 @@
         <button
           onclick={() => { showFileMenu = false; void handleCloseActiveTab(); }}
           disabled={!activeTab}
-          class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between disabled:opacity-40"
+          class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4 disabled:opacity-40"
         >
-          <span>✕ 현재 탭 닫기</span><span class="text-slate-400 text-[11px]">{settings.shortcuts.closeTab}</span>
+          <span>✕ 현재 탭 닫기</span><span class="text-slate-400 ui-text-sm">{settings.shortcuts.closeTab}</span>
         </button>
         <button onclick={() => { showFileMenu = false; showResetConfirm = true; }} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft text-slate-700">
           🗑 새 문서 시작 (초기화)
         </button>
-        <button onclick={() => { showFileMenu = false; showSettingsModal = true; }} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between text-slate-700">
-          <span>⚙ 설정 · 단축키 · 기본 뷰어</span><span class="text-slate-400 text-[11px]">{settings.shortcuts.openSettings}</span>
+        <button onclick={() => { showFileMenu = false; showSettingsModal = true; }} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4 text-slate-700">
+          <span>⚙ 설정 · 단축키 · 기본 뷰어</span><span class="text-slate-400 ui-text-sm">{settings.shortcuts.openSettings}</span>
         </button>
-        <button onclick={() => { showFileMenu = false; void checkForUpdates(true); }} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between text-slate-700">
-          <span>⬆ GitHub 업데이트 확인</span><span class="text-slate-400 text-[11px]">v{appVersion}</span>
+        <button onclick={() => { showFileMenu = false; void checkForUpdates(true); }} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4 text-slate-700">
+          <span>⬆ GitHub 업데이트 확인</span><span class="text-slate-400 ui-text-sm">v{appVersion}</span>
         </button>
         <div class="my-1 border-t border-ez-line"></div>
-        <button onclick={() => isTauri() && api.quitApp()} class="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-700 flex items-center justify-between">
-          <span>⏻ 프로그램 종료</span><span class="text-slate-400 text-[11px]">{settings.shortcuts.quitApp}</span>
+        <button onclick={() => isTauri() && api.quitApp()} class="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-700 flex items-center justify-between gap-4">
+          <span>⏻ 프로그램 종료</span><span class="text-slate-400 ui-text-sm">{settings.shortcuts.quitApp}</span>
         </button>
       </div>
     {/if}
@@ -2702,18 +2727,18 @@
             <div class="flex flex-col justify-center gap-1 py-0.5 px-1">
               <div class="flex items-center gap-1.5">
                 <span class="w-12 text-slate-600">아이콘</span>
-                <button onclick={() => (settings.toolbarIconPx = Math.max(16, settings.toolbarIconPx - 2))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold">−</button>
+                <button onclick={() => (settings.toolbarIconPx = Math.max(MIN_TOOLBAR_ICON_PX, settings.toolbarIconPx - 2))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold" title="아이콘 작게 (Ctrl+-)">−</button>
                 <span class="w-9 text-center font-mono font-bold text-ez-red">{settings.toolbarIconPx}px</span>
-                <button onclick={() => (settings.toolbarIconPx = Math.min(28, settings.toolbarIconPx + 2))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold">＋</button>
+                <button onclick={() => (settings.toolbarIconPx = Math.min(MAX_TOOLBAR_ICON_PX, settings.toolbarIconPx + 2))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold" title="아이콘 크게 (Ctrl++)">＋</button>
               </div>
               <div class="flex items-center gap-1.5">
                 <span class="w-12 text-slate-600">글자</span>
-                <button onclick={() => (settings.uiFontPx = Math.max(11, settings.uiFontPx - 1))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold">A-</button>
+                <button onclick={() => (settings.uiFontPx = Math.max(MIN_UI_FONT_PX, settings.uiFontPx - 1))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold" title="글자 작게 (Ctrl+-)">A-</button>
                 <span class="w-9 text-center font-mono font-bold text-ez-red">{settings.uiFontPx}px</span>
-                <button onclick={() => (settings.uiFontPx = Math.min(16, settings.uiFontPx + 1))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold">A+</button>
+                <button onclick={() => (settings.uiFontPx = Math.min(MAX_UI_FONT_PX, settings.uiFontPx + 1))} class="w-6 h-5 rounded border border-slate-300 bg-white hover:bg-ez-soft font-bold" title="글자 크게 (Ctrl++)">A+</button>
               </div>
             </div>
-            <div class="ribbon-group-label">툴바 아이콘 · 글자 크기</div>
+            <div class="ribbon-group-label">UI 크기 (Ctrl++ / Ctrl+-)</div>
           </div>
 
           <div class="ribbon-group border-r-0">
@@ -3161,7 +3186,7 @@
         </div>
 
         <!-- Bottom Left Navigation Sub-Tabs: 페이지 | 북마크 | 주석 | 개인정보 | 검색 -->
-        <div class="h-7 bg-[#F0F1F4] border-t border-ez-line flex items-stretch text-[11px] shrink-0">
+        <div class="min-h-[28px] bg-[#F0F1F4] border-t border-ez-line flex items-stretch ui-text-sm shrink-0">
           {#each [
             { id: 'pages', label: '페이지' },
             { id: 'bookmarks', label: '북마크' },
@@ -3622,7 +3647,7 @@
   </div>
 
   <!-- ==================== 4. ICONIC ezPDF 3.0 CRIMSON-RED BOTTOM STATUS BAR ==================== -->
-  <footer class="h-7 px-3 bg-ez-red text-white flex items-center justify-between gap-3 text-[11px] shrink-0">
+  <footer class="min-h-[28px] px-3 py-0.5 bg-ez-red text-white flex items-center justify-between gap-3 ui-text-sm shrink-0">
     <div class="flex items-center gap-2 min-w-0 truncate">
       {#if activeTab?.siblingImageNav && activeTab.pages.length === 1}
         <span class="px-1.5 py-0.2 rounded bg-white/20 font-bold shrink-0">
@@ -3701,9 +3726,9 @@
       <!-- Zoom Slider (50% ~ 400%) -->
       <div class="flex items-center gap-1.5">
         <button onclick={() => (zoomPct = 100)} class="w-10 text-right tabular-nums hover:underline font-semibold" title="클릭해 화면 너비 맞춤(100%)으로 초기화">{zoomPct}%</button>
-        <button onclick={() => (zoomPct = Math.max(MIN_ZOOM_PCT, zoomPct - (zoomPct > 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="축소 (Ctrl+-)">−</button>
-        <input type="range" min={MIN_ZOOM_PCT} max={MAX_ZOOM_PCT} step="5" bind:value={zoomPct} class="ez-slider w-24 cursor-pointer" title={`배율 조절 (${MIN_ZOOM_PCT}% ~ ${MAX_ZOOM_PCT}%)`} />
-        <button onclick={() => (zoomPct = Math.min(MAX_ZOOM_PCT, zoomPct + (zoomPct >= 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="확대 (Ctrl++)">+</button>
+        <button onclick={() => (zoomPct = Math.max(MIN_ZOOM_PCT, zoomPct - (zoomPct > 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="문서 축소 (Ctrl+휠)">−</button>
+        <input type="range" min={MIN_ZOOM_PCT} max={MAX_ZOOM_PCT} step="5" bind:value={zoomPct} class="ez-slider w-24 cursor-pointer" title={`문서 배율 조절 (${MIN_ZOOM_PCT}% ~ ${MAX_ZOOM_PCT}%)`} />
+        <button onclick={() => (zoomPct = Math.min(MAX_ZOOM_PCT, zoomPct + (zoomPct >= 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="문서 확대 (Ctrl+휠)">+</button>
       </div>
     </div>
   </footer>

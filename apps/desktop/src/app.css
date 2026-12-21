@@ -22,7 +22,7 @@ body,
   align-items: center;
   justify-content: center;
   gap: 3px;
-  padding: 5px 7px;
+  padding: calc(var(--ui-font-px, 12px) * 0.36) calc(var(--ui-font-px, 12px) * 0.56);
   border-radius: 4px;
   border: 1px solid transparent;
   font-size: var(--ui-font-px, 12px);
@@ -66,7 +66,7 @@ body,
 }
 
 .ribbon-group-label {
-  font-size: calc(var(--ui-font-px, 12px) - 2px);
+  font-size: max(9px, calc(var(--ui-font-px, 12px) - 2px));
   color: #64748b;
   text-align: center;
   padding-top: 2px;
@@ -76,6 +76,21 @@ body,
 
 .ui-text {
   font-size: var(--ui-font-px, 12px);
+}
+
+.ui-text-sm {
+  font-size: max(10px, calc(var(--ui-font-px, 12px) * 0.92));
+}
+
+.qa-btn {
+  width: calc(var(--ui-icon-px, 20px) * 1.2);
+  height: calc(var(--ui-icon-px, 20px) * 1.2);
+  font-size: calc(var(--ui-font-px, 12px) * 1.05);
+}
+
+.qa-icon {
+  width: calc(var(--ui-icon-px, 20px) * 0.72);
+  height: calc(var(--ui-icon-px, 20px) * 0.72);
 }
 
 .mosaic-fill {
