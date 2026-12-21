@@ -90,7 +90,7 @@
     open = $bindable(false),
     settings = $bindable<AppSettings>(),
     capabilities,
-    appVersion = '0.3.9',
+    appVersion = '0.3.10',
     availableUpdate = null,
     stagedUpdate = null,
     onCheckUpdates,

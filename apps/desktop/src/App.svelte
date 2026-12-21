@@ -141,7 +141,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.9');
+  let appVersion = $state('0.3.10');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -282,14 +282,24 @@
     registeredStamps.find((s) => s.id === selectedStampId) ?? registeredStamps[0] ?? null,
   );
 
-  // Responsive multi-page sizing (1-up, 2-up, 3-up on a single screen!)
-  const singlePageWidthPx = $derived(Math.round(660 * (zoomPct / 100)));
+  // Responsive fit-to-width sizing for 1-page, 2-page, and 3-page layouts
+  // Accounts for viewport horizontal padding (48px), scrollbar (7px), and ring safety margin (5px).
+  const innerViewportWidthPx = $derived(Math.max(200, viewportWidthPx - 60));
+  const singlePageWidthPx = $derived(
+    Math.max(180, Math.floor(innerViewportWidthPx * (zoomPct / 100))),
+  );
   const twoPageWidthPx = $derived(
-    Math.max(220, Math.round(((viewportWidthPx - 80) / 2) * (zoomPct / 100))),
+    Math.max(140, Math.floor(((innerViewportWidthPx - 16) / 2) * (zoomPct / 100))),
   );
   const threePageWidthPx = $derived(
-    Math.max(170, Math.round(((viewportWidthPx - 96) / 3) * (zoomPct / 100))),
+    Math.max(100, Math.floor(((innerViewportWidthPx - 24) / 3) * (zoomPct / 100))),
   );
+
+  function computeRenderWidthPx(displayWidthPx: number): number {
+    const raw = Math.max(displayWidthPx * 1.35, 800);
+    // Quantize to 128px steps so live window resize doesn't trigger redundant PDFium re-renders
+    return Math.min(4096, Math.ceil(raw / 128) * 128);
+  }
 
   const spreadPairs = $derived.by(() => {
     if (!activeTab) return [] as Array<Array<{ page: PageNode; idx: number }>>;
@@ -639,6 +649,7 @@
   function setPageViewMode(mode: 'single' | 'two_page' | 'three_page') {
     lastPageViewMode = mode;
     viewMode = mode;
+    zoomPct = 100;
     if (settings.continuousScroll) {
       void scrollToPageInContinuous(selectedPageIdx);
     } else {
@@ -1996,7 +2007,7 @@
   >
     {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
       <img
-        src={pageRenderUrl(activeTab!.id, page.nodeId, Math.min(4096, Math.max(widthPx * 1.4, 800)), page.rotation)}
+        src={pageRenderUrl(activeTab!.id, page.nodeId, computeRenderWidthPx(widthPx), page.rotation)}
         alt={`${idx + 1}페이지 - ${page.sourceName}`}
         class="w-full h-full block pointer-events-none select-none"
         loading={idx === selectedPageIdx ? 'eager' : 'lazy'}
@@ -3689,7 +3700,7 @@
 
       <!-- Zoom Slider (50% ~ 400%) -->
       <div class="flex items-center gap-1.5">
-        <button onclick={() => (zoomPct = 100)} class="w-10 text-right tabular-nums hover:underline font-semibold" title="클릭해 100%로 초기화">{zoomPct}%</button>
+        <button onclick={() => (zoomPct = 100)} class="w-10 text-right tabular-nums hover:underline font-semibold" title="클릭해 화면 너비 맞춤(100%)으로 초기화">{zoomPct}%</button>
         <button onclick={() => (zoomPct = Math.max(MIN_ZOOM_PCT, zoomPct - (zoomPct > 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="축소 (Ctrl+-)">−</button>
         <input type="range" min={MIN_ZOOM_PCT} max={MAX_ZOOM_PCT} step="5" bind:value={zoomPct} class="ez-slider w-24 cursor-pointer" title={`배율 조절 (${MIN_ZOOM_PCT}% ~ ${MAX_ZOOM_PCT}%)`} />
         <button onclick={() => (zoomPct = Math.min(MAX_ZOOM_PCT, zoomPct + (zoomPct >= 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="확대 (Ctrl++)">+</button>
