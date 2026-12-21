@@ -13,8 +13,9 @@ use std::sync::{Arc, OnceLock};
 
 const MAX_OPEN_DOCS: usize = 16;
 const MAX_BMP_CACHE_ENTRIES: usize = 240;
-const MAX_BMP_CACHE_BYTES: usize = 128 * 1024 * 1024; // 128 MB byte budget
+const MAX_BMP_CACHE_BYTES: usize = 192 * 1024 * 1024; // 192 MB byte budget (supports crisp 400% zoom)
 const MAX_PNG_CACHE_ENTRIES: usize = 64;
+const MAX_RENDER_WIDTH_PX: u32 = 4096;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct RenderCacheKey {
@@ -230,7 +231,7 @@ impl PdfRenderer {
         rotation: u16,
         target_width: u32,
     ) -> Option<RenderedBmp> {
-        let clamped_width = target_width.clamp(120, 2800);
+        let clamped_width = target_width.clamp(120, MAX_RENDER_WIDTH_PX);
         let key = RenderCacheKey {
             pdf_path: pdf_path.to_path_buf(),
             page_index,
@@ -249,7 +250,7 @@ impl PdfRenderer {
         rotation: u16,
         target_width: u32,
     ) -> Result<RenderedBmp> {
-        let clamped_width = target_width.clamp(120, 2800);
+        let clamped_width = target_width.clamp(120, MAX_RENDER_WIDTH_PX);
         let key = RenderCacheKey {
             pdf_path: pdf_path.to_path_buf(),
             page_index,
@@ -309,7 +310,7 @@ impl PdfRenderer {
         rotation: u16,
         target_width: u32,
     ) -> Result<Vec<u8>> {
-        let clamped_width = target_width.clamp(120, 2800);
+        let clamped_width = target_width.clamp(120, MAX_RENDER_WIDTH_PX);
         let key = RenderCacheKey {
             pdf_path: pdf_path.to_path_buf(),
             page_index,

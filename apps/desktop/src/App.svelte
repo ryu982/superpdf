@@ -141,7 +141,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.6');
+  let appVersion = $state('0.3.7');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -161,6 +161,8 @@
   let cursorTool = $state<CursorTool>('hand');
   let selectedPageIdx = $state(0);
   let pageInputText = $state('0');
+  const MIN_ZOOM_PCT = 50;
+  const MAX_ZOOM_PCT = 400;
   let zoomPct = $state(100);
   let viewportWidthPx = $state(1040);
   let viewportEl = $state<HTMLDivElement | null>(null);
@@ -1626,6 +1628,24 @@
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        const step = zoomPct >= 200 ? 25 : 15;
+        zoomPct = Math.min(MAX_ZOOM_PCT, zoomPct + step);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === '-') {
+        e.preventDefault();
+        const step = zoomPct > 200 ? 25 : 15;
+        zoomPct = Math.max(MIN_ZOOM_PCT, zoomPct - step);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === '0') {
+        e.preventDefault();
+        zoomPct = 100;
+        return;
+      }
+
       if (matchesShortcut(e, sc.openFile)) {
         e.preventDefault();
         void pickAndIngestFiles('new_tab');
@@ -1741,7 +1761,9 @@
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
-        zoomPct = Math.max(50, Math.min(220, zoomPct + (e.deltaY < 0 ? 10 : -10)));
+        const zoomIn = e.deltaY < 0;
+        const step = zoomIn ? (zoomPct >= 200 ? 20 : 10) : zoomPct > 200 ? 20 : 10;
+        zoomPct = Math.max(MIN_ZOOM_PCT, Math.min(MAX_ZOOM_PCT, zoomPct + (zoomIn ? step : -step)));
         return;
       }
 
@@ -1861,7 +1883,7 @@
   >
     {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
       <img
-        src={pageRenderUrl(activeTab!.id, page.nodeId, Math.max(widthPx * 1.4, 800), page.rotation)}
+        src={pageRenderUrl(activeTab!.id, page.nodeId, Math.min(4096, Math.max(widthPx * 1.4, 800)), page.rotation)}
         alt={`${idx + 1}페이지 - ${page.sourceName}`}
         class="w-full h-full block pointer-events-none select-none"
         loading={idx === selectedPageIdx ? 'eager' : 'lazy'}
@@ -2289,7 +2311,15 @@
                 <svg class="ribbon-icon text-ez-red" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7 11.5V14m0-2.5v-6a1.5 1.5 0 113 0m-3 6a1.5 1.5 0 00-3 0v2a7.5 7.5 0 0015 0v-5a1.5 1.5 0 00-3 0m-6-3V11m0-5.5v-1a1.5 1.5 0 013 0v1m0 0V11m0-5.5a1.5 1.5 0 013 0v3m0 0V11"/></svg>
                 <span>손 도구</span>
               </button>
-              <button onclick={() => (zoomPct = zoomPct === 100 ? 125 : 100)} class="ribbon-btn">
+              <button
+                onclick={() => {
+                  const presets = [100, 150, 200, 300, 400];
+                  const next = presets.find((p) => p > zoomPct) ?? 100;
+                  zoomPct = next;
+                }}
+                class="ribbon-btn"
+                title="클릭해 배율 순환 (100% → 150% → 200% → 300% → 400%)"
+              >
                 <svg class="ribbon-icon text-sky-600" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607zM10.5 7.5v6m3-3h-6"/></svg>
                 <span>배율 {zoomPct}%</span>
               </button>
@@ -2478,8 +2508,8 @@
           <div class="ribbon-group">
             <div class="flex items-center gap-0.5">
               <button onclick={() => (zoomPct = 100)} class="ribbon-btn"><span class="ribbon-icon font-bold">1:1</span><span>100%</span></button>
-              <button onclick={() => (zoomPct = Math.max(50, zoomPct - 15))} class="ribbon-btn"><span class="ribbon-icon">−</span><span>축소</span></button>
-              <button onclick={() => (zoomPct = Math.min(220, zoomPct + 15))} class="ribbon-btn"><span class="ribbon-icon">＋</span><span>확대</span></button>
+              <button onclick={() => (zoomPct = Math.max(MIN_ZOOM_PCT, zoomPct - (zoomPct > 200 ? 25 : 15)))} class="ribbon-btn"><span class="ribbon-icon">−</span><span>축소</span></button>
+              <button onclick={() => (zoomPct = Math.min(MAX_ZOOM_PCT, zoomPct + (zoomPct >= 200 ? 25 : 15)))} class="ribbon-btn"><span class="ribbon-icon">＋</span><span>확대</span></button>
             </div>
             <div class="ribbon-group-label">확대 · 축소</div>
           </div>
@@ -3053,13 +3083,13 @@
       <div
         bind:this={viewportEl}
         onscroll={onViewportScroll}
-        class="flex-1 overflow-auto thin-scroll p-6 flex flex-col items-center gap-5 relative"
+        class="flex-1 overflow-auto thin-scroll p-6 flex flex-col gap-5 relative"
       >
 
         {#if !activeTab || activeTab.pages.length === 0}
           <button
             onclick={() => pickAndIngestFiles('merge_end')}
-            class="my-auto w-full max-w-xl rounded-xl border-2 border-dashed border-slate-500 hover:border-ez-red bg-white/[0.04] hover:bg-white/[0.08] p-12 text-center text-slate-200 transition flex flex-col items-center gap-3"
+            class="m-auto w-full max-w-xl rounded-xl border-2 border-dashed border-slate-500 hover:border-ez-red bg-white/[0.04] hover:bg-white/[0.08] p-12 text-center text-slate-200 transition flex flex-col items-center gap-3"
           >
             <div class="w-14 h-14 rounded-xl bg-ez-red/20 text-ez-red flex items-center justify-center text-2xl font-bold">＋</div>
             <div class="text-lg font-bold text-white">파일을 끌어놓거나 클릭해 바로 열어보세요</div>
@@ -3073,7 +3103,7 @@
           </button>
 
         {:else if viewMode === 'grid'}
-          <div class="w-full max-w-5xl grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-5">
+          <div class="mx-auto w-full max-w-5xl grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-5">
             {#each activeTab.pages as p, idx (p.nodeId)}
               <div
                 draggable="true"
@@ -3104,7 +3134,7 @@
         {:else if settings.continuousScroll}
           {#if viewMode === 'two_page'}
             {#each spreadPairs as row (row[0].page.nodeId)}
-              <div class="flex items-start justify-center gap-4 shrink-0">
+              <div class="mx-auto flex items-start justify-center gap-4 shrink-0">
                 {#each row as item (item.page.nodeId)}
                   {@render pageSurface(item.page, item.idx, twoPageWidthPx)}
                 {/each}
@@ -3112,7 +3142,7 @@
             {/each}
           {:else if viewMode === 'three_page'}
             {#each tripleRows as row (row[0].page.nodeId)}
-              <div class="flex items-start justify-center gap-3 shrink-0">
+              <div class="mx-auto flex items-start justify-center gap-3 shrink-0">
                 {#each row as item (item.page.nodeId)}
                   {@render pageSurface(item.page, item.idx, threePageWidthPx)}
                 {/each}
@@ -3120,26 +3150,28 @@
             {/each}
           {:else}
             {#each activeTab.pages as p, idx (p.nodeId)}
-              {@render pageSurface(p, idx, singlePageWidthPx)}
+              <div class="mx-auto shrink-0">
+                {@render pageSurface(p, idx, singlePageWidthPx)}
+              </div>
             {/each}
           {/if}
 
         {:else if viewMode === 'two_page'}
-          <div class="my-auto flex items-start justify-center gap-4 shrink-0">
+          <div class="m-auto flex items-start justify-center gap-4 shrink-0">
             {#each currentSpreadPages as item (item.page.nodeId)}
               {@render pageSurface(item.page, item.idx, twoPageWidthPx)}
             {/each}
           </div>
 
         {:else if viewMode === 'three_page'}
-          <div class="my-auto flex items-start justify-center gap-3 shrink-0">
+          <div class="m-auto flex items-start justify-center gap-3 shrink-0">
             {#each currentSpreadPages as item (item.page.nodeId)}
               {@render pageSurface(item.page, item.idx, threePageWidthPx)}
             {/each}
           </div>
 
         {:else if activePage}
-          <div class="my-auto shrink-0">
+          <div class="m-auto shrink-0">
             {@render pageSurface(activePage, selectedPageIdx, singlePageWidthPx)}
           </div>
         {/if}
@@ -3429,12 +3461,12 @@
 
       <span class="w-px h-3.5 bg-white/30"></span>
 
-      <!-- Zoom Slider -->
+      <!-- Zoom Slider (50% ~ 400%) -->
       <div class="flex items-center gap-1.5">
-        <button onclick={() => (zoomPct = 100)} class="w-10 text-right tabular-nums hover:underline font-semibold" title="클릭해 100%로 초기화">{zoomPct}%</button>
-        <button onclick={() => (zoomPct = Math.max(50, zoomPct - 10))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="축소">−</button>
-        <input type="range" min="50" max="220" bind:value={zoomPct} class="ez-slider w-20 cursor-pointer" />
-        <button onclick={() => (zoomPct = Math.min(220, zoomPct + 10))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="확대">+</button>
+        <button onclick={() => (zoomPct = 100)} class="w-10 text-right tabular-nums hover:underline font-semibold" title="클릭해 100%로 초기화 (Ctrl+0)">{zoomPct}%</button>
+        <button onclick={() => (zoomPct = Math.max(MIN_ZOOM_PCT, zoomPct - (zoomPct > 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="축소 (Ctrl+-)">−</button>
+        <input type="range" min={MIN_ZOOM_PCT} max={MAX_ZOOM_PCT} step="5" bind:value={zoomPct} class="ez-slider w-24 cursor-pointer" title={`배율 조절 (${MIN_ZOOM_PCT}% ~ ${MAX_ZOOM_PCT}%)`} />
+        <button onclick={() => (zoomPct = Math.min(MAX_ZOOM_PCT, zoomPct + (zoomPct >= 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="확대 (Ctrl++)">+</button>
       </div>
     </div>
   </footer>

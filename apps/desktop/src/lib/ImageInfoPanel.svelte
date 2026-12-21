@@ -105,22 +105,22 @@
 </script>
 
 <aside
-  class="w-[308px] bg-[#1F2227] border-l border-white/10 text-slate-200 flex flex-col shrink-0 min-h-0 select-text"
+  class="w-[320px] bg-[#1F2227] border-l border-white/10 text-slate-200 flex flex-col shrink-0 min-h-0 select-text"
 >
   <!-- Header -->
   <div class="px-3 py-2 border-b border-white/10 bg-[#181B1F] flex items-center justify-between gap-2 shrink-0">
     <div class="flex items-center gap-2 min-w-0">
-      <span class="w-5 h-5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center justify-center text-[11px] font-extrabold shrink-0">i</span>
-      <span class="font-bold text-white text-[12px] truncate">이미지 세부 정보</span>
+      <span class="w-5 h-5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center justify-center text-[11.7px] font-extrabold shrink-0">i</span>
+      <span class="font-bold text-white text-[12.7px] truncate">이미지 세부 정보</span>
       {#if info}
-        <span class="px-1.5 py-0.5 rounded bg-ez-red/85 text-white text-[10px] font-bold tracking-wide shrink-0">
+        <span class="px-1.5 py-0.5 rounded bg-ez-red/85 text-white text-[10.7px] font-bold tracking-wide shrink-0">
           {info.formatLabel}
         </span>
       {/if}
     </div>
     <div class="flex items-center gap-1.5 shrink-0">
       {#if siblingNav}
-        <span class="text-[10px] font-mono text-slate-400 tabular-nums">
+        <span class="text-[10.7px] font-mono text-slate-400 tabular-nums">
           {siblingNav.currentIndex + 1}/{siblingNav.totalCount}
         </span>
       {/if}
@@ -135,21 +135,21 @@
   </div>
 
   <!-- Scrollable Inspector Body -->
-  <div class="flex-1 overflow-y-auto thin-scroll p-3 space-y-3 text-[11.5px]">
+  <div class="flex-1 overflow-y-auto thin-scroll p-3 space-y-3 text-[12.2px]">
     {#if loading && !info}
       <div class="py-10 flex flex-col items-center justify-center gap-2 text-slate-400">
         <div class="w-5 h-5 rounded-full border-2 border-emerald-400 border-t-transparent animate-spin"></div>
         <span>이미지 메타데이터 분석 중...</span>
       </div>
     {:else if error && !info}
-      <div class="p-3 rounded-lg bg-rose-950/50 border border-rose-500/30 text-rose-200 text-[11px]">
+      <div class="p-3 rounded-lg bg-rose-950/50 border border-rose-500/30 text-rose-200 text-[11.7px]">
         {error}
       </div>
     {:else if info}
       <!-- Filename & Quick Resolution Summary -->
       <div class="p-2.5 rounded-lg bg-white/[0.04] border border-white/10">
-        <div class="font-bold text-white text-[12.5px] break-all leading-snug">{info.fileName}</div>
-        <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono">
+        <div class="font-bold text-white text-[13.2px] break-all leading-snug">{info.fileName}</div>
+        <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11.2px] font-mono">
           <span class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200 border border-sky-400/25 font-bold">
             {info.widthPx.toLocaleString()} × {info.heightPx.toLocaleString()}
           </span>
@@ -170,8 +170,8 @@
       <!-- Histogram + Dominant Palette -->
       <div class="p-2.5 rounded-lg bg-[#16191D] border border-white/10">
         <div class="flex items-center justify-between mb-1.5">
-          <span class="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">히스토그램 · 색 분포</span>
-          <div class="flex items-center gap-1 text-[10px]">
+          <span class="text-[11.2px] font-bold uppercase tracking-wider text-slate-400">히스토그램 · 색 분포</span>
+          <div class="flex items-center gap-1 text-[10.7px]">
             <button
               onclick={() => (histMode = 'rgb')}
               class={`px-1.5 py-0.5 rounded transition ${histMode === 'rgb' ? 'bg-white/20 text-white font-bold' : 'text-slate-400 hover:text-white'}`}
@@ -207,7 +207,7 @@
           </svg>
         </div>
 
-        <div class="mt-2 flex items-center justify-between gap-2 text-[10.5px]">
+        <div class="mt-2 flex items-center justify-between gap-2 text-[11.2px]">
           <span class="text-slate-400">평균 밝기 <strong class="text-slate-200 font-mono">{info.avgBrightnessPct}%</strong></span>
           {#if info.dominantColors.length > 0}
             <div class="flex items-center gap-1">
@@ -228,26 +228,26 @@
       {#if hasExposureStrip && info.exif}
         <div class="grid grid-cols-4 gap-1 text-center">
           <div class="p-1.5 rounded bg-white/[0.05] border border-white/10">
-            <div class="text-[9.5px] text-slate-400">초점</div>
-            <div class="font-mono font-bold text-amber-300 text-[11px] truncate">
+            <div class="text-[10.2px] text-slate-400">초점</div>
+            <div class="font-mono font-bold text-amber-300 text-[11.7px] truncate">
               {info.exif.focalLength35mm ?? info.exif.focalLength ?? '-'}
             </div>
           </div>
           <div class="p-1.5 rounded bg-white/[0.05] border border-white/10">
-            <div class="text-[9.5px] text-slate-400">조리개</div>
-            <div class="font-mono font-bold text-emerald-300 text-[11px] truncate">
+            <div class="text-[10.2px] text-slate-400">조리개</div>
+            <div class="font-mono font-bold text-emerald-300 text-[11.7px] truncate">
               {info.exif.fNumber ?? '-'}
             </div>
           </div>
           <div class="p-1.5 rounded bg-white/[0.05] border border-white/10">
-            <div class="text-[9.5px] text-slate-400">셔터</div>
-            <div class="font-mono font-bold text-sky-300 text-[11px] truncate">
+            <div class="text-[10.2px] text-slate-400">셔터</div>
+            <div class="font-mono font-bold text-sky-300 text-[11.7px] truncate">
               {info.exif.exposureTime ?? '-'}
             </div>
           </div>
           <div class="p-1.5 rounded bg-white/[0.05] border border-white/10">
-            <div class="text-[9.5px] text-slate-400">ISO</div>
-            <div class="font-mono font-bold text-rose-300 text-[11px] truncate">
+            <div class="text-[10.2px] text-slate-400">ISO</div>
+            <div class="font-mono font-bold text-rose-300 text-[11.7px] truncate">
               {info.exif.iso ?? '-'}
             </div>
           </div>
@@ -256,24 +256,24 @@
 
       <!-- Section 1: Image Specs -->
       <div class="rounded-lg bg-white/[0.03] border border-white/10 overflow-hidden">
-        <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[10.5px] font-bold text-slate-300">
+        <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[11.2px] font-bold text-slate-300">
           이미지 사양
         </div>
-        <dl class="divide-y divide-white/[0.06] text-[11px]">
+        <dl class="divide-y divide-white/[0.06] text-[11.7px]">
           <div class="px-2.5 py-1.5 flex justify-between gap-2">
-            <dt class="text-slate-400 shrink-0">해상도</dt>
+            <dt class="text-slate-300/90 shrink-0">해상도</dt>
             <dd class="text-right font-mono text-slate-100">{info.widthPx.toLocaleString()} × {info.heightPx.toLocaleString()} px</dd>
           </div>
           <div class="px-2.5 py-1.5 flex justify-between gap-2">
-            <dt class="text-slate-400 shrink-0">화면비 · 방향</dt>
+            <dt class="text-slate-300/90 shrink-0">화면비 · 방향</dt>
             <dd class="text-right text-slate-100">{info.aspectRatioLabel} · {info.orientationLabel.split(' ')[0]}</dd>
           </div>
           <div class="px-2.5 py-1.5 flex justify-between gap-2">
-            <dt class="text-slate-400 shrink-0">색상 · 비트심도</dt>
+            <dt class="text-slate-300/90 shrink-0">색상 · 비트심도</dt>
             <dd class="text-right text-slate-100">
               {info.colorType}
               {#if info.hasAlpha}
-                <span class="text-[10px] text-emerald-300">
+                <span class="text-[10.7px] text-emerald-300">
                   ({info.hasTransparentPixels ? '투명 영역 포함' : '불투명 알파'})
                 </span>
               {/if}
@@ -281,7 +281,7 @@
           </div>
           {#if info.dpiX && info.dpiY}
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">해상도 (DPI)</dt>
+              <dt class="text-slate-300/90 shrink-0">해상도 (DPI)</dt>
               <dd class="text-right font-mono text-slate-100">
                 {Math.round(info.dpiX)} × {Math.round(info.dpiY)} DPI
               </dd>
@@ -289,7 +289,7 @@
           {/if}
           {#if info.printSizeMm}
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">인쇄 크기</dt>
+              <dt class="text-slate-300/90 shrink-0">인쇄 크기</dt>
               <dd class="text-right font-mono text-slate-100">
                 {(info.printSizeMm[0] / 10).toFixed(1)} × {(info.printSizeMm[1] / 10).toFixed(1)} cm
               </dd>
@@ -297,31 +297,31 @@
           {/if}
           {#if info.colorSpace}
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">색 공간</dt>
+              <dt class="text-slate-300/90 shrink-0">색 공간</dt>
               <dd class="text-right text-slate-100">{info.colorSpace}</dd>
             </div>
           {/if}
           {#if info.iccProfile}
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">ICC 프로파일</dt>
+              <dt class="text-slate-300/90 shrink-0">ICC 프로파일</dt>
               <dd class="text-right text-slate-100 break-all">{info.iccProfile}</dd>
             </div>
           {/if}
           {#if info.formatDetail}
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">인코딩 상세</dt>
+              <dt class="text-slate-300/90 shrink-0">인코딩 상세</dt>
               <dd class="text-right text-slate-100">{info.formatDetail}</dd>
             </div>
           {/if}
           {#if info.compressionRatio}
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">압축률</dt>
+              <dt class="text-slate-300/90 shrink-0">압축률</dt>
               <dd class="text-right font-mono text-slate-100">{info.compressionRatio}</dd>
             </div>
           {/if}
           {#if info.exifOrientation}
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">EXIF 방향</dt>
+              <dt class="text-slate-300/90 shrink-0">EXIF 방향</dt>
               <dd class="text-right text-slate-100">{info.exifOrientation}</dd>
             </div>
           {/if}
@@ -331,31 +331,31 @@
       <!-- Section 2: Camera & EXIF -->
       {#if info.exif}
         <div class="rounded-lg bg-white/[0.03] border border-white/10 overflow-hidden">
-          <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[10.5px] font-bold text-slate-300">
+          <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[11.2px] font-bold text-slate-300">
             카메라 · 촬영 정보 (EXIF)
           </div>
-          <dl class="divide-y divide-white/[0.06] text-[11px]">
+          <dl class="divide-y divide-white/[0.06] text-[11.7px]">
             {#if cameraDisplay}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">카메라</dt>
+                <dt class="text-slate-300/90 shrink-0">카메라</dt>
                 <dd class="text-right text-white font-semibold break-words">{cameraDisplay}</dd>
               </div>
             {/if}
             {#if lensDisplay}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">렌즈</dt>
+                <dt class="text-slate-300/90 shrink-0">렌즈</dt>
                 <dd class="text-right text-slate-100 break-words">{lensDisplay}</dd>
               </div>
             {/if}
             {#if info.exif.dateTaken}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">촬영 일시</dt>
+                <dt class="text-slate-300/90 shrink-0">촬영 일시</dt>
                 <dd class="text-right font-mono text-slate-100">{info.exif.dateTaken}</dd>
               </div>
             {/if}
             {#if info.exif.focalLength}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">초점 거리</dt>
+                <dt class="text-slate-300/90 shrink-0">초점 거리</dt>
                 <dd class="text-right font-mono text-slate-100">
                   {info.exif.focalLength}{info.exif.focalLength35mm ? ` (35mm 환산 ${info.exif.focalLength35mm})` : ''}
                 </dd>
@@ -363,49 +363,49 @@
             {/if}
             {#if info.exif.exposureProgram}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">노출 모드</dt>
+                <dt class="text-slate-300/90 shrink-0">노출 모드</dt>
                 <dd class="text-right text-slate-100">{info.exif.exposureProgram}</dd>
               </div>
             {/if}
             {#if info.exif.exposureBias}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">노출 보정</dt>
+                <dt class="text-slate-300/90 shrink-0">노출 보정</dt>
                 <dd class="text-right font-mono text-slate-100">{info.exif.exposureBias}</dd>
               </div>
             {/if}
             {#if info.exif.meteringMode}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">측광 방식</dt>
+                <dt class="text-slate-300/90 shrink-0">측광 방식</dt>
                 <dd class="text-right text-slate-100">{info.exif.meteringMode}</dd>
               </div>
             {/if}
             {#if info.exif.whiteBalance}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">화이트 밸런스</dt>
+                <dt class="text-slate-300/90 shrink-0">화이트 밸런스</dt>
                 <dd class="text-right text-slate-100">{info.exif.whiteBalance}</dd>
               </div>
             {/if}
             {#if info.exif.flash}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">플래시</dt>
+                <dt class="text-slate-300/90 shrink-0">플래시</dt>
                 <dd class="text-right text-slate-100">{info.exif.flash}</dd>
               </div>
             {/if}
             {#if info.exif.software}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">소프트웨어</dt>
+                <dt class="text-slate-300/90 shrink-0">소프트웨어</dt>
                 <dd class="text-right text-slate-100 break-words">{info.exif.software}</dd>
               </div>
             {/if}
             {#if info.exif.artist}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">작성자</dt>
+                <dt class="text-slate-300/90 shrink-0">작성자</dt>
                 <dd class="text-right text-slate-100 break-words">{info.exif.artist}</dd>
               </div>
             {/if}
             {#if info.exif.copyright}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">저작권</dt>
+                <dt class="text-slate-300/90 shrink-0">저작권</dt>
                 <dd class="text-right text-slate-100 break-words">{info.exif.copyright}</dd>
               </div>
             {/if}
@@ -417,31 +417,31 @@
       {#if info.exif?.gps}
         {@const gps = info.exif.gps}
         <div class="rounded-lg bg-white/[0.03] border border-white/10 overflow-hidden">
-          <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[10.5px] font-bold text-slate-300 flex items-center justify-between">
+          <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[11.2px] font-bold text-slate-300 flex items-center justify-between">
             <span>위치 정보 (GPS)</span>
             <button
               onclick={() => onCopyText(`${gps.latitude}, ${gps.longitude}`, 'GPS 좌표')}
-              class="text-[10px] text-sky-300 hover:underline font-normal"
+              class="text-[10.7px] text-sky-300 hover:underline font-normal"
             >
               좌표 복사
             </button>
           </div>
-          <dl class="divide-y divide-white/[0.06] text-[11px]">
+          <dl class="divide-y divide-white/[0.06] text-[11.7px]">
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">위도</dt>
+              <dt class="text-slate-300/90 shrink-0">위도</dt>
               <dd class="text-right font-mono text-slate-100">{gps.latDms}</dd>
             </div>
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">경도</dt>
+              <dt class="text-slate-300/90 shrink-0">경도</dt>
               <dd class="text-right font-mono text-slate-100">{gps.lngDms}</dd>
             </div>
             <div class="px-2.5 py-1.5 flex justify-between gap-2">
-              <dt class="text-slate-400 shrink-0">좌표</dt>
+              <dt class="text-slate-300/90 shrink-0">좌표</dt>
               <dd class="text-right font-mono text-slate-200">{gps.latitude.toFixed(6)}, {gps.longitude.toFixed(6)}</dd>
             </div>
             {#if gps.altitudeM !== null}
               <div class="px-2.5 py-1.5 flex justify-between gap-2">
-                <dt class="text-slate-400 shrink-0">고도</dt>
+                <dt class="text-slate-300/90 shrink-0">고도</dt>
                 <dd class="text-right font-mono text-slate-100">{gps.altitudeM.toFixed(1)} m</dd>
               </div>
             {/if}
@@ -451,28 +451,28 @@
 
       <!-- Section 4: File Details -->
       <div class="rounded-lg bg-white/[0.03] border border-white/10 overflow-hidden">
-        <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[10.5px] font-bold text-slate-300">
+        <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[11.2px] font-bold text-slate-300">
           파일 정보
         </div>
-        <dl class="divide-y divide-white/[0.06] text-[11px]">
+        <dl class="divide-y divide-white/[0.06] text-[11.7px]">
           <div class="px-2.5 py-1.5 flex justify-between gap-2">
-            <dt class="text-slate-400 shrink-0">크기</dt>
+            <dt class="text-slate-300/90 shrink-0">크기</dt>
             <dd class="text-right font-mono text-slate-100">
               {formatBytes(info.fileSizeBytes)}
-              <span class="block text-[9.5px] text-slate-400">({info.fileSizeBytes.toLocaleString()} bytes)</span>
+              <span class="block text-[10.2px] text-slate-400">({info.fileSizeBytes.toLocaleString()} bytes)</span>
             </dd>
           </div>
           <div class="px-2.5 py-1.5 flex justify-between gap-2">
-            <dt class="text-slate-400 shrink-0">수정 일시</dt>
+            <dt class="text-slate-300/90 shrink-0">수정 일시</dt>
             <dd class="text-right font-mono text-slate-100">{formatTimestamp(info.modifiedMs)}</dd>
           </div>
           <div class="px-2.5 py-1.5 flex justify-between gap-2">
-            <dt class="text-slate-400 shrink-0">생성 일시</dt>
+            <dt class="text-slate-300/90 shrink-0">생성 일시</dt>
             <dd class="text-right font-mono text-slate-100">{formatTimestamp(info.createdMs)}</dd>
           </div>
           <div class="px-2.5 py-1.5">
-            <dt class="text-slate-400 mb-0.5">저장 경로</dt>
-            <dd class="font-mono text-[10px] text-slate-300 break-all leading-relaxed">{info.folderPath}</dd>
+            <dt class="text-slate-300/90 mb-0.5">저장 경로</dt>
+            <dd class="font-mono text-[10.7px] text-slate-300 break-all leading-relaxed">{info.folderPath}</dd>
           </div>
         </dl>
       </div>
@@ -480,13 +480,13 @@
       <!-- Section 5: Extra Container Text Tags (PNG tEXt etc.) -->
       {#if info.extraTags.length > 0}
         <div class="rounded-lg bg-white/[0.03] border border-white/10 overflow-hidden">
-          <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[10.5px] font-bold text-slate-300">
+          <div class="px-2.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[11.2px] font-bold text-slate-300">
             추가 메타데이터 ({info.extraTags.length})
           </div>
-          <dl class="divide-y divide-white/[0.06] text-[10.5px]">
+          <dl class="divide-y divide-white/[0.06] text-[11.2px]">
             {#each info.extraTags as [k, v]}
               <div class="px-2.5 py-1.5">
-                <dt class="text-slate-400 font-semibold">{k}</dt>
+                <dt class="text-slate-300/90 font-semibold">{k}</dt>
                 <dd class="text-slate-200 break-all mt-0.5">{v}</dd>
               </div>
             {/each}
@@ -502,14 +502,14 @@
       <div class="grid grid-cols-2 gap-1.5">
         <button
           onclick={onRevealInExplorer}
-          class="px-2 py-1.5 rounded bg-white/10 hover:bg-white/15 text-slate-100 text-[11px] font-semibold transition flex items-center justify-center gap-1"
+          class="px-2 py-1.5 rounded bg-white/10 hover:bg-white/15 text-slate-100 text-[11.7px] font-semibold transition flex items-center justify-center gap-1"
           title="Windows 탐색기에서 이 이미지 파일 위치 열기"
         >
           <span>📂</span><span>폴더 열기</span>
         </button>
         <button
           onclick={() => onCopyText(info.filePath, '파일 경로')}
-          class="px-2 py-1.5 rounded bg-white/10 hover:bg-white/15 text-slate-100 text-[11px] font-semibold transition flex items-center justify-center gap-1"
+          class="px-2 py-1.5 rounded bg-white/10 hover:bg-white/15 text-slate-100 text-[11.7px] font-semibold transition flex items-center justify-center gap-1"
           title="전체 파일 경로 복사"
         >
           <span>📋</span><span>경로 복사</span>
@@ -519,7 +519,7 @@
         <button
           onclick={onDeleteFile}
           disabled={deletingFile}
-          class="w-full px-2.5 py-1.5 rounded bg-rose-600/85 hover:bg-rose-600 disabled:opacity-50 text-white text-[11px] font-bold transition flex items-center justify-center gap-1.5"
+          class="w-full px-2.5 py-1.5 rounded bg-rose-600/85 hover:bg-rose-600 disabled:opacity-50 text-white text-[11.7px] font-bold transition flex items-center justify-center gap-1.5"
           title="이 이미지 파일을 Windows 휴지통으로 삭제하고 다음 이미지로 이동 (Delete)"
         >
           <span>🗑</span><span>{deletingFile ? '삭제 중...' : '이미지 파일 삭제 (Del)'}</span>
