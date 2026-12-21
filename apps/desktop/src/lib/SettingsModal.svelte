@@ -90,7 +90,7 @@
     open = $bindable(false),
     settings = $bindable<AppSettings>(),
     capabilities,
-    appVersion = '0.3.7',
+    appVersion = '0.3.8',
     availableUpdate = null,
     stagedUpdate = null,
     onCheckUpdates,
@@ -379,6 +379,7 @@
               <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 space-y-1">
                 <div class="font-bold text-slate-700">고정 탐색 단축키</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">←</kbd> / <kbd class="px-1 bg-white border rounded font-mono">→</kbd> : 그림파일일 때 <strong>같은 폴더 이전·다음 그림</strong> / PDF일 때 이전·다음 페이지</div>
+                <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl+1</kbd> ~ <kbd class="px-1 bg-white border rounded font-mono">Ctrl+9</kbd>, <kbd class="px-1 bg-white border rounded font-mono">Ctrl+0</kbd> : <strong>1~10번째 열린 탭</strong>으로 바로 이동</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl+Tab</kbd> : 열린 탭 순서대로 전환 · <kbd class="px-1 bg-white border rounded font-mono">Ctrl+C</kbd> / <kbd class="px-1 bg-white border rounded font-mono">Ctrl+V</kbd> : 파일·이미지·페이지 복사/추가</div>
               </div>
             </div>

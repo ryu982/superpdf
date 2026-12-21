@@ -141,7 +141,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.7');
+  let appVersion = $state('0.3.8');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -967,6 +967,27 @@
     if (next) applySnapshot(next);
   }
 
+  function resolveCtrlTabIndex(e: KeyboardEvent): number | null {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return null;
+    if (e.code.startsWith('Digit') || e.code.startsWith('Numpad')) {
+      const d = e.code.replace('Digit', '').replace('Numpad', '');
+      if (d.length === 1 && d >= '0' && d <= '9') {
+        return d === '0' ? 9 : Number(d) - 1;
+      }
+    }
+    if (e.key.length === 1 && e.key >= '0' && e.key <= '9') {
+      return e.key === '0' ? 9 : Number(e.key) - 1;
+    }
+    return null;
+  }
+
+  async function switchToTabIndex(tabIdx: number) {
+    const target = snapshot.tabs[tabIdx];
+    if (!target || target.id === activeTab?.id) return;
+    const next = await api.setActiveTab(target.id).catch(() => null);
+    if (next) applySnapshot(next);
+  }
+
   async function setActivePageRole(role: PageRole) {
     if (!activeTab || !activePage) return;
     const next = await api.setPagesRole(activeTab.id, [activePage.nodeId], role).catch((e) => {
@@ -1603,6 +1624,13 @@
         return;
       }
 
+      const tabShortcutIdx = resolveCtrlTabIndex(e);
+      if (tabShortcutIdx !== null) {
+        e.preventDefault();
+        void switchToTabIndex(tabShortcutIdx);
+        return;
+      }
+
       if (e.key === 'Escape') {
         showFileMenu = false;
         showPageOptionsMenu = false;
@@ -1638,11 +1666,6 @@
         e.preventDefault();
         const step = zoomPct > 200 ? 25 : 15;
         zoomPct = Math.max(MIN_ZOOM_PCT, zoomPct - step);
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === '0') {
-        e.preventDefault();
-        zoomPct = 100;
         return;
       }
 
@@ -2084,9 +2107,9 @@
       <button onclick={handleRedo} disabled={!snapshot.canRedo} class="w-6 h-6 rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`다시 실행 (${settings.shortcuts.redo})`}>↷</button>
     </div>
 
-    <!-- Open Document Tabs (Ctrl+W close, Middle-click close, Ctrl+Tab cycle) -->
+    <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+Tab cycle) -->
     <div class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
-      {#each snapshot.tabs as tab (tab.id)}
+      {#each snapshot.tabs as tab, tabIdx (tab.id)}
         <div
           class={`group flex items-center gap-1.5 px-2.5 h-6 rounded-t border cursor-pointer transition shrink-0 ${
             activeTab?.id === tab.id
@@ -2103,7 +2126,7 @@
           role="tab"
           tabindex="0"
           onkeydown={(e) => e.key === 'Enter' && api.setActiveTab(tab.id).then((s) => applySnapshot(s))}
-          title={`${tab.title} (중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
+          title={`${tab.title} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
         >
           <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.siblingImageNav ? 'bg-emerald-500' : 'bg-ez-red'}`}></span>
           <span class="max-w-[175px] truncate">{tab.title}</span>
@@ -3463,7 +3486,7 @@
 
       <!-- Zoom Slider (50% ~ 400%) -->
       <div class="flex items-center gap-1.5">
-        <button onclick={() => (zoomPct = 100)} class="w-10 text-right tabular-nums hover:underline font-semibold" title="클릭해 100%로 초기화 (Ctrl+0)">{zoomPct}%</button>
+        <button onclick={() => (zoomPct = 100)} class="w-10 text-right tabular-nums hover:underline font-semibold" title="클릭해 100%로 초기화">{zoomPct}%</button>
         <button onclick={() => (zoomPct = Math.max(MIN_ZOOM_PCT, zoomPct - (zoomPct > 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="축소 (Ctrl+-)">−</button>
         <input type="range" min={MIN_ZOOM_PCT} max={MAX_ZOOM_PCT} step="5" bind:value={zoomPct} class="ez-slider w-24 cursor-pointer" title={`배율 조절 (${MIN_ZOOM_PCT}% ~ ${MAX_ZOOM_PCT}%)`} />
         <button onclick={() => (zoomPct = Math.min(MAX_ZOOM_PCT, zoomPct + (zoomPct >= 200 ? 20 : 10)))} class="w-4 h-4 rounded hover:bg-white/20 flex items-center justify-center font-bold" title="확대 (Ctrl++)">+</button>
