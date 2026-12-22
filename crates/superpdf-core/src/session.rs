@@ -874,6 +874,82 @@ impl WorkspaceSession {
         Ok(self.snapshot())
     }
 
+    /// Updates an existing `EvidenceStamp` layer's prefix, number, and optional sub_number in-place,
+    /// preserving its layer ID, `slot_index`, style, and `locked` flag with single-step undo support.
+    pub fn update_evidence_stamp(
+        &mut self,
+        tab_id: &str,
+        node_id: &str,
+        layer_id: &str,
+        prefix: String,
+        number: u32,
+        sub_number: Option<String>,
+    ) -> Result<WorkspaceSnapshot> {
+        let clean_prefix = prefix.trim().to_string();
+        let clean_num = number.max(1);
+        let clean_sub = sub_number
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let exists = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.pages.iter().find(|p| p.node_id == node_id))
+            .and_then(|p| {
+                p.layers.iter().find(|l| {
+                    matches!(l, EditLayer::EvidenceStamp { id, .. } if id == layer_id)
+                })
+            })
+            .is_some();
+        if !exists {
+            return Err(SuperPdfError::NotFound(format!(
+                "증거번호 레이어를 찾을 수 없습니다 ({layer_id})"
+            )));
+        }
+
+        self.push_undo("증거번호 수정");
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let page = tab
+            .pages
+            .iter_mut()
+            .find(|p| p.node_id == node_id)
+            .ok_or_else(|| SuperPdfError::NotFound(node_id.into()))?;
+
+        let mut old_label = String::new();
+        let mut new_label = String::new();
+        for layer in &mut page.layers {
+            if let EditLayer::EvidenceStamp {
+                id,
+                prefix: cur_prefix,
+                number: cur_number,
+                sub_number: cur_sub,
+                ..
+            } = layer
+            {
+                if id == layer_id {
+                    old_label = format_evidence_label(cur_prefix, *cur_number, cur_sub.as_deref());
+                    if !clean_prefix.is_empty() {
+                        *cur_prefix = clean_prefix.clone();
+                    }
+                    *cur_number = clean_num;
+                    *cur_sub = clean_sub.clone();
+                    new_label = format_evidence_label(cur_prefix, *cur_number, cur_sub.as_deref());
+                    break;
+                }
+            }
+        }
+        tab.dirty = true;
+        self.last_status = Some(format!(
+            "증거번호를 '{old_label}' → '{new_label}'(으)로 수정했습니다."
+        ));
+        Ok(self.snapshot())
+    }
+
     /// CDSS-style batch auto-numbering across documents/pages (skips Brief pages and respects `locked` stamps!).
     /// Numbers per source document (on each source's first page) or per page when `every_page` is true.
     #[allow(clippy::too_many_arguments)]

@@ -589,6 +589,23 @@ fn place_evidence_stamp(
 }
 
 #[tauri::command]
+fn update_evidence_stamp(
+    state: State<'_, AppState>,
+    tab_id: String,
+    node_id: String,
+    layer_id: String,
+    prefix: String,
+    number: u32,
+    sub_number: Option<String>,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .session
+        .lock()
+        .update_evidence_stamp(&tab_id, &node_id, &layer_id, prefix, number, sub_number)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn auto_number_evidence(
     state: State<'_, AppState>,
@@ -1634,6 +1651,7 @@ pub fn run() {
             set_image_margin_mm,
             set_pages_role,
             place_evidence_stamp,
+            update_evidence_stamp,
             auto_number_evidence,
             paste_copied_page,
             export_tab,

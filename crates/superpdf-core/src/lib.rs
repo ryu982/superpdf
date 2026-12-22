@@ -750,4 +750,76 @@ mod tests {
         assert!(out_pdf.exists());
         assert!(std::fs::metadata(&out_pdf).unwrap().len() > 500);
     }
+
+    #[test]
+    fn test_update_evidence_stamp_in_place_and_undo() {
+        let dir = tempdir().unwrap();
+        let png_path = dir.path().join("evidence_edit.png");
+        make_sample_png(&png_path);
+
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        session.set_prefer_native_com(false);
+
+        let snap = session
+            .ingest_files(&[png_path], DropTargetMode::NewTab)
+            .unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let node_id = snap.tabs[0].pages[0].node_id.clone();
+
+        let snap = session
+            .place_evidence_stamp(
+                &tab_id,
+                &node_id,
+                "노".into(),
+                1,
+                None,
+                "#C81E1E".into(),
+                15.0,
+                5.0,
+                true,
+                false,
+            )
+            .unwrap();
+        let layer_id = snap.tabs[0].pages[0].layers[0].id().to_string();
+
+        // Update prefix ("노" -> "사"), number (1 -> 7), and sub_number (None -> Some("2"))
+        let snap = session
+            .update_evidence_stamp(&tab_id, &node_id, &layer_id, "사".into(), 7, Some("2".into()))
+            .unwrap();
+        match &snap.tabs[0].pages[0].layers[0] {
+            EditLayer::EvidenceStamp {
+                id,
+                prefix,
+                number,
+                sub_number,
+                slot_index,
+                locked,
+                ..
+            } => {
+                assert_eq!(id, &layer_id);
+                assert_eq!(prefix, "사");
+                assert_eq!(*number, 7);
+                assert_eq!(sub_number.as_deref(), Some("2"));
+                assert_eq!(*slot_index, 0);
+                assert!(*locked, "locked flag should be preserved");
+            }
+            other => panic!("Expected EvidenceStamp, got {other:?}"),
+        }
+
+        // Undo restores original "노 제1호증"
+        let undone = session.undo();
+        match &undone.tabs[0].pages[0].layers[0] {
+            EditLayer::EvidenceStamp {
+                prefix,
+                number,
+                sub_number,
+                ..
+            } => {
+                assert_eq!(prefix, "노");
+                assert_eq!(*number, 1);
+                assert!(sub_number.is_none());
+            }
+            other => panic!("Expected EvidenceStamp after undo, got {other:?}"),
+        }
+    }
 }

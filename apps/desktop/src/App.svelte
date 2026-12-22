@@ -220,11 +220,34 @@
   let includeBrief = $state(true);
 
   // CDSS Fixed Evidence Stamp Controls
+  type EvidenceStampLayer = Extract<EditLayer, { kind: 'evidence_stamp' }>;
+  interface EvidenceMiniEditor {
+    nodeId: string;
+    pageIdx: number;
+    layerId: string;
+    prefix: string;
+    numberVal: number | null;
+    subNumber: string;
+    x: number;
+    y: number;
+  }
+  interface DuplicateEvidenceWarning {
+    label: string;
+    conflictPages: number[];
+    source: 'edit' | 'place';
+    onForceApply: () => Promise<void>;
+  }
+
   let evNumber = $state(1);
   let evSubNumber = $state('');
   let evLocked = $state(false);
   let evAppendMultiple = $state(false);
   let evAutoEveryPage = $state(false);
+  let evidenceMiniEditor = $state<EvidenceMiniEditor | null>(null);
+  let evidenceMiniNumInputEl = $state<HTMLInputElement | null>(null);
+  let duplicateEvidenceWarning = $state<DuplicateEvidenceWarning | null>(null);
+  let duplicateWarnModifyBtnEl = $state<HTMLButtonElement | null>(null);
+  let prevActiveTabIdForEvEditor: string | null = null;
 
   // Annotation Options
   let highlightColor = $state('#FEF08A');
@@ -372,6 +395,28 @@
       map.set(m.kind, cur);
     }
     return Array.from(map.entries()).map(([kind, info]) => ({ kind, ...info }));
+  });
+
+  const miniEditorLiveConflicts = $derived.by(() => {
+    if (!evidenceMiniEditor || !activeTab) return [] as number[];
+    const parsed = Math.floor(Number(evidenceMiniEditor.numberVal));
+    if (!Number.isFinite(parsed) || parsed < 1) return [] as number[];
+    return findDuplicateEvidencePages(
+      activeTab,
+      evidenceMiniEditor.prefix,
+      parsed,
+      evidenceMiniEditor.subNumber.trim() || null,
+      { layerId: evidenceMiniEditor.layerId },
+    );
+  });
+
+  $effect(() => {
+    const curTabId = activeTab?.id ?? null;
+    if (curTabId !== prevActiveTabIdForEvEditor) {
+      prevActiveTabIdForEvEditor = curTabId;
+      evidenceMiniEditor = null;
+      duplicateEvidenceWarning = null;
+    }
   });
 
   $effect(() => {
@@ -745,6 +790,9 @@
 
   function selectCursorTool(tool: CursorTool) {
     cursorTool = tool;
+    if (tool !== 'hand') {
+      evidenceMiniEditor = null;
+    }
     if (tool !== 'image_stamp' && tool !== 'stamp') {
       stampHover = null;
     }
@@ -950,12 +998,163 @@
     return s ? `${p} 제${num}호증의 ${s}` : `${p} 제${num}호증`;
   }
 
-  function pageFirstEvidenceBadge(page: PageNode): string | null {
-    const ev = page.layers.find((l) => l.kind === 'evidence_stamp');
-    if (ev && ev.kind === 'evidence_stamp') {
-      return evidenceShortText(ev.prefix, ev.number, ev.sub_number);
+  function pageEvidenceLayers(page: PageNode): EvidenceStampLayer[] {
+    return page.layers.filter((l): l is EvidenceStampLayer => l.kind === 'evidence_stamp');
+  }
+
+  function evidenceMatchKey(prefix: string, num: number, sub: string | null): string {
+    return `${prefix.trim()}|${num}|${(sub ?? '').trim()}`;
+  }
+
+  function findDuplicateEvidencePages(
+    tab: DocumentTab | null,
+    prefix: string,
+    num: number,
+    sub: string | null,
+    exclude?: { layerId?: string; replaceUnlockedSlot0NodeId?: string },
+  ): number[] {
+    if (!tab) return [];
+    const targetKey = evidenceMatchKey(prefix, num, sub);
+    const pages: number[] = [];
+    tab.pages.forEach((p, idx) => {
+      const hit = p.layers.some((l) => {
+        if (l.kind !== 'evidence_stamp') return false;
+        if (exclude?.layerId && l.id === exclude.layerId) return false;
+        if (
+          exclude?.replaceUnlockedSlot0NodeId &&
+          p.nodeId === exclude.replaceUnlockedSlot0NodeId &&
+          l.slot_index === 0 &&
+          !l.locked
+        ) {
+          return false;
+        }
+        return evidenceMatchKey(l.prefix, l.number, l.sub_number) === targetKey;
+      });
+      if (hit) pages.push(idx + 1);
+    });
+    return pages;
+  }
+
+  function openEvidenceMiniPopup(
+    nodeId: string,
+    pageIdx: number,
+    layer: EvidenceStampLayer,
+    anchorEl: HTMLElement,
+    preferRightSide = false,
+  ) {
+    const rect = anchorEl.getBoundingClientRect();
+    const popupW = 264;
+    const popupH = 244;
+    const pad = 10;
+    let x = preferRightSide ? rect.right + 8 : rect.left - popupW - 10;
+    if (!preferRightSide && x < pad) {
+      x = rect.right + 10;
     }
-    return null;
+    if (x + popupW > window.innerWidth - pad) {
+      x = Math.max(pad, window.innerWidth - popupW - pad);
+    }
+    let y = preferRightSide ? rect.top - 24 : rect.top + rect.height / 2 - popupH / 2;
+    y = Math.max(pad, Math.min(window.innerHeight - popupH - pad, y));
+
+    evidenceMiniEditor = {
+      nodeId,
+      pageIdx,
+      layerId: layer.id,
+      prefix: layer.prefix,
+      numberVal: layer.number,
+      subNumber: layer.sub_number ?? '',
+      x: Math.round(x),
+      y: Math.round(y),
+    };
+    duplicateEvidenceWarning = null;
+    void tick().then(() => {
+      evidenceMiniNumInputEl?.focus();
+      evidenceMiniNumInputEl?.select();
+    });
+  }
+
+  function dismissDuplicateEvidenceWarning() {
+    duplicateEvidenceWarning = null;
+    if (evidenceMiniEditor) {
+      void tick().then(() => {
+        evidenceMiniNumInputEl?.focus();
+        evidenceMiniNumInputEl?.select();
+      });
+    }
+  }
+
+  function showDuplicateEvidenceWarning(warning: DuplicateEvidenceWarning) {
+    duplicateEvidenceWarning = warning;
+    void tick().then(() => {
+      duplicateWarnModifyBtnEl?.focus();
+    });
+  }
+
+  async function commitEvidenceMiniUpdate(
+    tabId: string,
+    nodeId: string,
+    layerId: string,
+    prefix: string,
+    num: number,
+    sub: string | null,
+  ) {
+    const next = await api
+      .updateEvidenceStamp({
+        tabId,
+        nodeId,
+        layerId,
+        prefix,
+        number: num,
+        subNumber: sub,
+      })
+      .catch((e) => {
+        notify(String(e), true);
+        return null;
+      });
+    if (next) {
+      applySnapshot(next);
+      evidenceMiniEditor = null;
+      duplicateEvidenceWarning = null;
+    }
+  }
+
+  async function submitEvidenceMiniEditor() {
+    if (!evidenceMiniEditor || !activeTab) return;
+    const parsed = Math.floor(Number(evidenceMiniEditor.numberVal));
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      notify('증거번호는 1 이상의 숫자로 입력해 주세요.', true);
+      evidenceMiniNumInputEl?.focus();
+      evidenceMiniNumInputEl?.select();
+      return;
+    }
+    const cleanPrefix = evidenceMiniEditor.prefix.trim() || '노';
+    const cleanSub = evidenceMiniEditor.subNumber.trim() || null;
+    const tabId = activeTab.id;
+    const { nodeId, layerId } = evidenceMiniEditor;
+
+    const conflicts = findDuplicateEvidencePages(activeTab, cleanPrefix, parsed, cleanSub, {
+      layerId,
+    });
+    if (conflicts.length > 0) {
+      showDuplicateEvidenceWarning({
+        label: evidenceShortText(cleanPrefix, parsed, cleanSub),
+        conflictPages: conflicts,
+        source: 'edit',
+        onForceApply: () =>
+          commitEvidenceMiniUpdate(tabId, nodeId, layerId, cleanPrefix, parsed, cleanSub),
+      });
+      return;
+    }
+
+    await commitEvidenceMiniUpdate(tabId, nodeId, layerId, cleanPrefix, parsed, cleanSub);
+  }
+
+  async function deleteEvidenceFromMiniEditor() {
+    if (!evidenceMiniEditor) return;
+    const { nodeId, layerId } = evidenceMiniEditor;
+    evidenceMiniEditor = null;
+    duplicateEvidenceWarning = null;
+    await removeLayer(nodeId, layerId);
   }
 
   function shouldShowFooterOnPage(page: PageNode): boolean {
@@ -965,15 +1164,20 @@
     return !f.applyToBriefOnly || page.role === 'brief';
   }
 
-  async function stampEvidenceFixedOnPage(nodeId: string) {
-    if (!activeTab) return;
+  async function executePlaceEvidenceStamp(
+    tabId: string,
+    nodeId: string,
+    prefix: string,
+    num: number,
+    sub: string | null,
+  ) {
     const next = await api
       .placeEvidenceStamp({
-        tabId: activeTab.id,
+        tabId,
         nodeId,
-        prefix: settings.evidencePrefix,
-        number: Math.max(1, Number(evNumber) || 1),
-        subNumber: evSubNumber.trim() || null,
+        prefix,
+        number: num,
+        subNumber: sub,
         colorHex: settings.evidenceColor,
         fontSizePt: settings.evidenceFontPt,
         rightMarginMm: settings.evidenceRightMarginMm,
@@ -986,10 +1190,41 @@
       });
     if (next) {
       applySnapshot(next);
-      if (!evAppendMultiple && !evSubNumber.trim()) {
-        evNumber = Math.max(1, Number(evNumber) || 1) + 1;
+      if (!evAppendMultiple && !sub) {
+        evNumber = num + 1;
       }
+      selectCursorTool('hand');
     }
+  }
+
+  async function stampEvidenceFixedOnPage(nodeId: string) {
+    if (!activeTab) return;
+    const prefix = settings.evidencePrefix;
+    const num = Math.max(1, Math.floor(Number(evNumber) || 1));
+    const sub = evSubNumber.trim() || null;
+    const tabId = activeTab.id;
+
+    const conflicts = findDuplicateEvidencePages(
+      activeTab,
+      prefix,
+      num,
+      sub,
+      evAppendMultiple ? undefined : { replaceUnlockedSlot0NodeId: nodeId },
+    );
+    if (conflicts.length > 0) {
+      showDuplicateEvidenceWarning({
+        label: evidenceShortText(prefix, num, sub),
+        conflictPages: conflicts,
+        source: 'place',
+        onForceApply: async () => {
+          duplicateEvidenceWarning = null;
+          await executePlaceEvidenceStamp(tabId, nodeId, prefix, num, sub);
+        },
+      });
+      return;
+    }
+
+    await executePlaceEvidenceStamp(tabId, nodeId, prefix, num, sub);
   }
 
   async function handleAutoNumberEvidence() {
@@ -1771,6 +2006,14 @@
       }
 
       if (e.key === 'Escape') {
+        if (duplicateEvidenceWarning) {
+          dismissDuplicateEvidenceWarning();
+          return;
+        }
+        if (evidenceMiniEditor) {
+          evidenceMiniEditor = null;
+          return;
+        }
         showFileMenu = false;
         showPageOptionsMenu = false;
         showResetConfirm = false;
@@ -1930,6 +2173,8 @@
         showUpdateModal ||
         showResetConfirm ||
         showDefaultViewerPrompt ||
+        Boolean(evidenceMiniEditor) ||
+        Boolean(duplicateEvidenceWarning) ||
         Boolean(extractedTextPreview)
       ) {
         return;
@@ -2064,22 +2309,36 @@
         {@const boxWPx = boxWPt * scaleRatio}
         {@const fontPx = Math.max(8, layer.font_size_pt * scaleRatio)}
         <div
-          class="absolute top-1/2 -translate-y-1/2 bg-white flex flex-col items-center justify-center shadow-sm select-none pointer-events-auto cursor-pointer hover:ring-2 hover:ring-ez-red/50"
+          class={`absolute top-1/2 -translate-y-1/2 bg-white flex flex-col items-center justify-center shadow-sm select-none transition ${
+            cursorTool === 'hand'
+              ? 'pointer-events-auto cursor-pointer hover:ring-2 hover:ring-ez-red/70'
+              : 'pointer-events-none'
+          } ${evidenceMiniEditor?.layerId === layer.id ? 'ring-2 ring-ez-red' : ''}`}
           style={`right:${rightPx}px; width:${boxWPx}px; border:${Math.max(1.2, 1.4 * scaleRatio)}px solid ${layer.color_hex}; color:${layer.color_hex}; padding:${Math.max(3, layer.font_size_pt * 0.45 * scaleRatio)}px 2px; gap:${Math.max(1, layer.font_size_pt * 0.16 * scaleRatio)}px;`}
-          title={`${evidenceShortText(layer.prefix, layer.number, layer.sub_number)} (우측 여백 ${(layer.right_margin_mm / 10).toFixed(1)}cm 고정 · 클릭해 번호 수정)`}
+          title={
+            cursorTool === 'hand'
+              ? `${evidenceShortText(layer.prefix, layer.number, layer.sub_number)} — 클릭하여 구분(노/사/증)·번호 수정`
+              : `${evidenceShortText(layer.prefix, layer.number, layer.sub_number)} (우측 여백 ${(layer.right_margin_mm / 10).toFixed(1)}cm 고정)`
+          }
+          onmousedown={(e) => {
+            if (cursorTool === 'hand') e.stopPropagation();
+          }}
           onclick={(e) => {
+            if (cursorTool !== 'hand') return;
             e.stopPropagation();
-            ribbonTab = 'edit';
-            ribbonCollapsed = false;
-            settings.evidencePrefix = layer.prefix;
-            evNumber = layer.number;
-            evSubNumber = layer.sub_number ?? '';
-            evLocked = layer.locked;
-            cursorTool = 'evidence_stamp';
+            selectedPageIdx = idx;
+            openEvidenceMiniPopup(page.nodeId, idx, layer, e.currentTarget as HTMLElement, false);
           }}
           role="button"
-          tabindex="0"
-          onkeydown={(e) => e.key === 'Enter' && (ribbonTab = 'edit')}
+          tabindex={cursorTool === 'hand' ? 0 : -1}
+          onkeydown={(e) => {
+            if (cursorTool === 'hand' && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              e.stopPropagation();
+              selectedPageIdx = idx;
+              openEvidenceMiniPopup(page.nodeId, idx, layer, e.currentTarget as HTMLElement, false);
+            }
+          }}
         >
           {#each tokens as tok}
             <span
@@ -2982,7 +3241,7 @@
             {#if activeTab && activeTab.pages.length > 0}
               <div class="flex flex-col items-center gap-1.5">
                 {#each activeTab.pages as page, idx (page.nodeId)}
-                  {@const evBadge = pageFirstEvidenceBadge(page)}
+                  {@const evLayers = pageEvidenceLayers(page)}
                   {@const thW = page.rotation % 180 === 90 ? page.heightPt : page.widthPt}
                   {@const thH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt}
                   <div
@@ -3021,10 +3280,32 @@
                       </div>
 
                       <span class="absolute top-1 left-1 px-1 rounded bg-black/65 text-white text-[9px] font-bold">{formatShortName(page.sourceFormat)}</span>
-                      {#if page.role === 'brief'}
+                      {#if page.role === 'brief' && evLayers.length === 0}
                         <span class="absolute bottom-1 left-1 px-1.5 rounded bg-sky-700/90 text-white text-[9px] font-bold">서면</span>
-                      {:else if evBadge}
-                        <span class="absolute bottom-1 left-1 px-1.5 rounded bg-rose-700/90 text-white text-[9px] font-bold">{evBadge}</span>
+                      {:else if evLayers.length > 0}
+                        <div class="absolute bottom-1 left-1 flex flex-wrap gap-0.5 max-w-[120px]">
+                          {#if page.role === 'brief'}
+                            <span class="px-1 rounded bg-sky-700/90 text-white text-[9px] font-bold">서면</span>
+                          {/if}
+                          {#each evLayers as evLayer (evLayer.id)}
+                            <button
+                              type="button"
+                              draggable="false"
+                              onmousedown={(e) => e.stopPropagation()}
+                              onclick={(e) => {
+                                e.stopPropagation();
+                                jumpToPage(idx + 1);
+                                openEvidenceMiniPopup(page.nodeId, idx, evLayer, e.currentTarget as HTMLElement, true);
+                              }}
+                              class={`px-1.5 py-0.5 rounded bg-rose-700/95 hover:bg-ez-red text-white text-[9px] font-bold leading-tight shadow-sm cursor-pointer hover:ring-2 hover:ring-amber-300/90 transition ${
+                                evidenceMiniEditor?.layerId === evLayer.id ? 'ring-2 ring-amber-300' : ''
+                              }`}
+                              title={`${evidenceShortText(evLayer.prefix, evLayer.number, evLayer.sub_number)} — 클릭하여 구분(노/사/증)·번호 수정`}
+                            >
+                              {evidenceShortText(evLayer.prefix, evLayer.number, evLayer.sub_number)}
+                            </button>
+                          {/each}
+                        </div>
                       {/if}
 
                       <div class="absolute top-1 right-1 hidden group-hover:flex gap-0.5">
@@ -3304,7 +3585,7 @@
               활성 도구:
               <strong class="text-amber-300">
                 {cursorTool === 'evidence_stamp'
-                  ? `증거번호 "${evidenceShortText(settings.evidencePrefix, evNumber, evSubNumber)}" — 페이지 어디를 클릭해도 우측 중앙(여백 ${(settings.evidenceRightMarginMm / 10).toFixed(1)}cm) 고정 위치에 찍힙니다`
+                  ? `증거번호 "${evidenceShortText(settings.evidencePrefix, evNumber, evSubNumber)}" — 페이지 클릭 시 우측 중앙(${(settings.evidenceRightMarginMm / 10).toFixed(1)}cm)에 찍힌 뒤 손 도구로 전환됩니다`
                   : cursorTool === 'highlight'
                     ? '형광펜 (페이지 위를 드래그하세요)'
                     : cursorTool === 'rect_outline'
@@ -3640,6 +3921,236 @@
           <div class="flex justify-end gap-2">
             <button onclick={() => { navigator.clipboard.writeText(extractedTextPreview ?? ''); notify('텍스트를 클립보드에 복사했습니다.'); }} class="px-3.5 py-1.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold">클립보드 복사</button>
             <button onclick={() => (extractedTextPreview = null)} class="px-3.5 py-1.5 rounded border border-slate-300 text-slate-700 font-semibold">닫기</button>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Evidence Stamp Mini-Popup Editor (Triggered on Hand-Tool Canvas Click or Left Page Badge Click) -->
+    {#if evidenceMiniEditor}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="fixed inset-0 z-40"
+        onmousedown={() => {
+          if (!duplicateEvidenceWarning) evidenceMiniEditor = null;
+        }}
+      ></div>
+      <div
+        class="fixed z-50 w-[264px] bg-white rounded-lg shadow-2xl border border-slate-300 overflow-hidden text-xs text-slate-800"
+        style={`left: ${evidenceMiniEditor.x}px; top: ${evidenceMiniEditor.y}px;`}
+        onmousedown={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-label="증거번호 수정"
+        tabindex="-1"
+      >
+        <div class="px-3 py-2 bg-[#F4F5F7] border-b border-ez-line flex items-center justify-between">
+          <div class="flex items-center gap-1.5 font-bold text-slate-900">
+            <span class="text-ez-red">🔖</span>
+            <span>증거번호 수정</span>
+            <span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-500 tabular-nums">
+              {evidenceMiniEditor.pageIdx + 1}p
+            </span>
+          </div>
+          <button
+            type="button"
+            onclick={() => (evidenceMiniEditor = null)}
+            class="w-5 h-5 rounded hover:bg-slate-200 text-slate-500 hover:text-slate-800 flex items-center justify-center text-sm leading-none"
+            title="닫기 (ESC)"
+          >
+            ×
+          </button>
+        </div>
+
+        <form
+          class="p-3 space-y-2.5"
+          onsubmit={(e) => {
+            e.preventDefault();
+            void submitEvidenceMiniEditor();
+          }}
+        >
+          <!-- Primary Prefix Selector: 노 / 사 / 증 -->
+          <div>
+            <div class="text-[11px] font-semibold text-slate-500 mb-1">구분 선택</div>
+            <div class="grid grid-cols-3 gap-1.5">
+              {#each ['노', '사', '증'] as p}
+                <button
+                  type="button"
+                  onclick={() => {
+                    if (evidenceMiniEditor) evidenceMiniEditor.prefix = p;
+                  }}
+                  class={`py-1.5 rounded border text-xs font-bold transition ${
+                    evidenceMiniEditor.prefix === p
+                      ? 'bg-ez-red border-ez-red text-white shadow-sm'
+                      : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-ez-soft hover:border-ez-softBorder'
+                  }`}
+                >
+                  {p}
+                </button>
+              {/each}
+            </div>
+            <div class="mt-1.5 flex items-center gap-1 text-[10px] text-slate-500">
+              <span class="shrink-0">기타:</span>
+              {#each ['갑', '을', '첨부'] as p}
+                <button
+                  type="button"
+                  onclick={() => {
+                    if (evidenceMiniEditor) evidenceMiniEditor.prefix = p;
+                  }}
+                  class={`px-1.5 py-0.5 rounded border transition ${
+                    evidenceMiniEditor.prefix === p
+                      ? 'bg-ez-red border-ez-red text-white font-bold'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {p}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <!-- Number & Optional Sub-Number Editor -->
+          <div>
+            <div class="text-[11px] font-semibold text-slate-500 mb-1">번호 수정</div>
+            <div class="flex items-center gap-1">
+              <button
+                type="button"
+                onclick={() => {
+                  if (!evidenceMiniEditor) return;
+                  const cur = Math.max(1, Math.floor(Number(evidenceMiniEditor.numberVal) || 1));
+                  evidenceMiniEditor.numberVal = Math.max(1, cur - 1);
+                }}
+                class="w-7 h-7 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 font-bold text-slate-700 flex items-center justify-center shrink-0"
+                title="번호 감소"
+              >
+                −
+              </button>
+              <input
+                bind:this={evidenceMiniNumInputEl}
+                type="number"
+                min="1"
+                max="9999"
+                bind:value={evidenceMiniEditor.numberVal}
+                class="w-16 h-7 px-1.5 rounded border border-slate-300 text-center font-bold text-slate-900 tabular-nums focus:outline-none focus:border-ez-red focus:ring-1 focus:ring-ez-red"
+              />
+              <button
+                type="button"
+                onclick={() => {
+                  if (!evidenceMiniEditor) return;
+                  const cur = Math.max(0, Math.floor(Number(evidenceMiniEditor.numberVal) || 0));
+                  evidenceMiniEditor.numberVal = Math.min(9999, cur + 1);
+                }}
+                class="w-7 h-7 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 font-bold text-slate-700 flex items-center justify-center shrink-0"
+                title="번호 증가"
+              >
+                ＋
+              </button>
+              <span class="text-[11px] text-slate-500 ml-1 shrink-0">의</span>
+              <input
+                type="text"
+                bind:value={evidenceMiniEditor.subNumber}
+                placeholder="가지"
+                class="w-12 h-7 px-1.5 rounded border border-slate-300 text-center text-slate-800 focus:outline-none focus:border-ez-red"
+              />
+            </div>
+          </div>
+
+          <!-- Live Preview + Inline Duplicate Hint -->
+          <div class="px-2 py-1.5 rounded bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+            <span class="font-bold text-ez-red truncate">
+              {evidenceShortText(
+                evidenceMiniEditor.prefix,
+                Math.max(1, Math.floor(Number(evidenceMiniEditor.numberVal) || 1)),
+                evidenceMiniEditor.subNumber.trim() || null,
+              )}
+            </span>
+            {#if miniEditorLiveConflicts.length > 0}
+              <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-bold shrink-0">
+                ⚠ {miniEditorLiveConflicts.join(',')}p 중복
+              </span>
+            {/if}
+          </div>
+
+          <!-- Action Footer -->
+          <div class="pt-1 flex items-center justify-between gap-2 border-t border-slate-200">
+            <button
+              type="button"
+              onclick={() => void deleteEvidenceFromMiniEditor()}
+              class="px-2 py-1 rounded text-rose-600 hover:bg-rose-50 font-semibold transition"
+              title="이 증거번호 표식 삭제"
+            >
+              삭제
+            </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                onclick={() => (evidenceMiniEditor = null)}
+                class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                class="px-3 py-1 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold shadow-sm"
+              >
+                적용
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    {/if}
+
+    <!-- Duplicate Evidence Number Warning Popup -->
+    {#if duplicateEvidenceWarning}
+      <div class="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[1px] flex items-center justify-center p-4">
+        <div
+          class="bg-white rounded-lg max-w-sm w-full shadow-2xl border border-amber-300 overflow-hidden text-xs"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="중복 증거번호 경고"
+        >
+          <div class="px-4 py-2.5 bg-amber-50 border-b border-amber-200 flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="w-5 h-5 rounded-full bg-amber-500 text-white font-black flex items-center justify-center text-[11px]">!</span>
+              <h2 class="text-sm font-bold text-amber-950">중복된 증거번호 경고</h2>
+            </div>
+            <button
+              type="button"
+              onclick={dismissDuplicateEvidenceWarning}
+              class="text-amber-700/70 hover:text-amber-950 text-base leading-none"
+              title="닫기 (ESC)"
+            >
+              ×
+            </button>
+          </div>
+          <div class="p-4 space-y-2.5 text-slate-700 leading-relaxed">
+            <p>
+              같은 문서의
+              <strong class="text-slate-900">
+                {duplicateEvidenceWarning.conflictPages.map((p) => `${p}페이지`).join(', ')}
+              </strong>에 이미
+              <strong class="text-ez-red">"{duplicateEvidenceWarning.label}"</strong>이(가) 지정되어 있습니다.
+            </p>
+            <p class="text-[11px] text-slate-500">
+              중복 번호가 맞는지 확인해 주세요. 번호를 다시 수정하거나 그대로 적용할 수 있습니다.
+            </p>
+          </div>
+          <div class="px-4 py-2.5 bg-[#F4F5F7] border-t border-ez-line flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onclick={() => void duplicateEvidenceWarning?.onForceApply()}
+              class="px-3 py-1.5 rounded border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold"
+            >
+              그래도 적용
+            </button>
+            <button
+              bind:this={duplicateWarnModifyBtnEl}
+              type="button"
+              onclick={dismissDuplicateEvidenceWarning}
+              class="px-3.5 py-1.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold"
+            >
+              번호 다시 수정
+            </button>
           </div>
         </div>
       </div>

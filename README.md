@@ -6,13 +6,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.12/SuperPDF_0.3.12_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.13/SuperPDF_0.3.13_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.12/SuperPDF.exe">무설치 버전 ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.13/SuperPDF.exe">무설치 버전 ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.12/SuperPDF_0.3.12_x64_ko-KR.msi">MSI ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.13/SuperPDF_0.3.13_x64_ko-KR.msi">MSI ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.12">v0.3.12 변경 내역</a>
+  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.13">v0.3.13 변경 내역</a>
 </p>
 
 ## Windows에서 설치나 실행이 차단될 때
@@ -41,7 +41,7 @@
 | --- | --- |
 | **문서 비교** | 여러 탭을 열거나 한 화면에 최대 3쪽을 나란히 봅니다. 왼쪽 창에서 목차, 주석, 본문 검색 결과를 오갈 수 있습니다. |
 | **페이지 편집** | 회전, 복제, 삭제, 역순 정렬을 지원합니다. `1-3, 5`처럼 필요한 쪽을 지정해 분할할 수 있습니다. |
-| **증거번호** | 페이지 오른쪽 중앙에 세로로 표시합니다. 여러 쪽에 연속 번호를 매기거나 가지번호를 붙일 수 있습니다. |
+| **증거번호** | 페이지 오른쪽 중앙에 세로로 표시하며 찍은 뒤 자동으로 손 도구로 전환됩니다. 본문 증거번호나 왼쪽 썸네일 하단 배지를 클릭해 미니팝업에서 `노/사/증`·번호를 바로 수정하고 중복 번호를 경고받을 수 있습니다. |
 | **도장 날인** | 도장 사진의 흰 배경을 투명하게 처리합니다. 원형·사각 직인, 타원형 막도장, 가로 고무인도 직접 만들 수 있습니다. |
 | **개인정보 가림** | 이름, 주민등록번호, 연락처, 이메일, 계좌번호, 사업자번호를 탐색합니다. 영구 가림은 해당 영역의 픽셀을 교체하며 PDF 메타데이터도 삭제할 수 있습니다. |
 | **이미지 탐색** | Windows 기본 뷰어로 지정할 수 있습니다. 이미지 탭에서 `←`·`→`로 같은 폴더의 사진을 넘기고, 오른쪽 전문 정보 패널(EXIF·GPS·DPI·히스토그램) 확인 및 `Delete`로 휴지통 삭제를 지원합니다. |

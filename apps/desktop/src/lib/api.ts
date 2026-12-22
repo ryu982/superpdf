@@ -114,6 +114,15 @@ export const api = {
     appendMultiple: boolean;
   }) => invoke<WorkspaceSnapshot>('place_evidence_stamp', args),
 
+  updateEvidenceStamp: (args: {
+    tabId: string;
+    nodeId: string;
+    layerId: string;
+    prefix: string;
+    number: number;
+    subNumber: string | null;
+  }) => invoke<WorkspaceSnapshot>('update_evidence_stamp', args),
+
   autoNumberEvidence: (args: {
     tabId: string;
     prefix: string;
