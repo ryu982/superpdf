@@ -822,4 +822,103 @@ mod tests {
             other => panic!("Expected EvidenceStamp after undo, got {other:?}"),
         }
     }
+
+    #[test]
+    fn test_direct_pdf_save_clears_dirty_and_prevents_double_stamp_on_resave() {
+        let dir = tempdir().unwrap();
+        let png_path = dir.path().join("contract_src.png");
+        make_sample_png(&png_path);
+        let pdf_path = dir.path().join("contract.pdf");
+        convert::image_conv::convert_image_to_pdf(&png_path, &pdf_path).unwrap();
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        session.set_prefer_native_com(false);
+
+        // 1. Freshly opened native PDF starts clean with `save_path` remembered
+        let snap = session
+            .ingest_files(&[pdf_path.clone()], DropTargetMode::NewTab)
+            .unwrap();
+        let tab = &snap.tabs[0];
+        assert!(!tab.dirty, "freshly opened unmodified PDF must not be dirty");
+        assert!(!session.has_unsaved_changes());
+        assert_eq!(tab.save_path.as_deref(), Some(pdf_path.as_path()));
+
+        let tab_id = tab.id.clone();
+        let node_id = tab.pages[0].node_id.clone();
+
+        // 2. Editing marks tab dirty
+        let snap = session
+            .place_evidence_stamp(
+                &tab_id,
+                &node_id,
+                "노".into(),
+                1,
+                None,
+                "#C81E1E".into(),
+                15.0,
+                5.0,
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(snap.tabs[0].dirty);
+        assert!(session.has_unsaved_changes());
+        let layer_id = snap.tabs[0].pages[0].layers[0].id().to_string();
+
+        // 3. Direct in-place save overwrites `pdf_path` safely and clears `dirty`
+        let report = session
+            .export_tab(
+                &tab_id,
+                &ExportOptions {
+                    output_path: pdf_path.clone(),
+                    strip_metadata: true,
+                    normalize_a4: false,
+                    compression: CompressionPreset::Original,
+                    redact_dpi: 200,
+                    include_brief: true,
+                    corporate_footer: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.page_count, 1);
+        assert!(!session.has_unsaved_changes(), "saving must clear dirty state");
+        assert!(!session.snapshot().tabs[0].dirty);
+
+        // 4. Subsequent edit + second direct overwrite uses snapshotted backing PDF (no double stamp!)
+        session
+            .update_evidence_stamp(&tab_id, &node_id, &layer_id, "사".into(), 9, None)
+            .unwrap();
+        assert!(session.has_unsaved_changes());
+
+        let report2 = session
+            .export_tab(
+                &tab_id,
+                &ExportOptions {
+                    output_path: pdf_path.clone(),
+                    strip_metadata: true,
+                    normalize_a4: false,
+                    compression: CompressionPreset::Original,
+                    redact_dpi: 200,
+                    include_brief: true,
+                    corporate_footer: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(report2.page_count, 1);
+        assert!(!session.has_unsaved_changes());
+
+        if session.capabilities().pdfium_available {
+            let ext = session.renderer().extract_page_text_boxes(&pdf_path, 0).unwrap();
+            assert!(
+                ext.full_text.contains('9'),
+                "second direct save should contain updated evidence number 9"
+            );
+            assert!(
+                !ext.full_text.contains('1'),
+                "second direct save must NOT retain stale evidence number 1 (no double-stamping)"
+            );
+        }
+    }
 }

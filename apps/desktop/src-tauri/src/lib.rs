@@ -649,15 +649,19 @@ fn paste_copied_page(
 
 #[tauri::command]
 fn export_tab(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     tab_id: String,
     options: ExportOptions,
 ) -> Result<ExportReport, String> {
-    state
-        .session
-        .lock()
+    let mut guard = state.session.lock();
+    let report = guard
         .export_tab(&tab_id, &options)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let snap = guard.snapshot();
+    drop(guard);
+    let _ = app.emit("superpdf://snapshot-updated", snap);
+    Ok(report)
 }
 
 #[tauri::command]
@@ -1572,8 +1576,21 @@ pub fn run() {
             responder.respond(build_404_response());
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                apply_silent_staged_update_on_exit(window.app_handle());
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app_handle = window.app_handle();
+                let has_dirty = app_handle
+                    .try_state::<AppState>()
+                    .map(|st| st.session.lock().has_unsaved_changes())
+                    .unwrap_or(false);
+                if has_dirty {
+                    api.prevent_close();
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                    let _ = window.emit("superpdf://close-requested", ());
+                } else {
+                    apply_silent_staged_update_on_exit(app_handle);
+                }
             }
             if let tauri::WindowEvent::DragDrop(dd) = event {
                 match dd {

@@ -298,6 +298,8 @@ pub struct DocumentTab {
     pub pages: Vec<PageNode>,
     pub dirty: bool,
     #[serde(default)]
+    pub save_path: Option<PathBuf>,
+    #[serde(default)]
     pub sibling_image_nav: Option<SiblingImageNav>,
 }
 

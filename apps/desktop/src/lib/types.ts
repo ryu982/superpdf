@@ -145,6 +145,7 @@ export interface DocumentTab {
   title: string;
   pages: PageNode[];
   dirty: boolean;
+  savePath: string | null;
   siblingImageNav: SiblingImageNav | null;
 }
 

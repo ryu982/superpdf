@@ -304,6 +304,7 @@ impl WorkspaceSession {
 
         let mut new_nodes: Vec<PageNode> = Vec::new();
         let mut first_title: Option<String> = None;
+        let mut first_orig_info: Option<(PathBuf, FileFormat)> = None;
         let mut total_ms = 0u64;
 
         for PreparedFile {
@@ -313,6 +314,9 @@ impl WorkspaceSession {
             dims,
         } in prepared
         {
+            if first_orig_info.is_none() {
+                first_orig_info = Some((orig_path.clone(), conv.format));
+            }
             let file_name = orig_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -363,6 +367,25 @@ impl WorkspaceSession {
             }
         }
 
+        // Opening a single existing disk file into a fresh tab starts clean (`dirty = false`).
+        // If it is a native PDF on disk, remember its path as the direct Ctrl+S target!
+        let (new_tab_dirty, new_tab_save_path) = if file_count == 1 {
+            if let Some((ref orig_path, fmt)) = first_orig_info {
+                let is_ephemeral = orig_path.starts_with(&self.cache_dir);
+                if is_ephemeral {
+                    (true, None)
+                } else if fmt == FileFormat::Pdf {
+                    (false, Some(orig_path.clone()))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (true, None)
+            }
+        } else {
+            (true, None)
+        };
+
         let added_count = new_nodes.len();
         let target_tab_id = match target_mode {
             DropTargetMode::NewTab => {
@@ -371,7 +394,8 @@ impl WorkspaceSession {
                     id: tab_id.clone(),
                     title: first_title.unwrap_or_else(|| "새 문서.pdf".into()),
                     pages: new_nodes,
-                    dirty: true,
+                    dirty: new_tab_dirty,
+                    save_path: new_tab_save_path,
                     sibling_image_nav: None,
                 });
                 self.active_tab_id = Some(tab_id.clone());
@@ -389,7 +413,8 @@ impl WorkspaceSession {
                         id: tab_id.clone(),
                         title: first_title.unwrap_or_else(|| "통합문서.pdf".into()),
                         pages: new_nodes,
-                        dirty: true,
+                        dirty: new_tab_dirty,
+                        save_path: new_tab_save_path,
                         sibling_image_nav: None,
                     });
                     self.active_tab_id = Some(tab_id.clone());
@@ -409,7 +434,8 @@ impl WorkspaceSession {
                         id: tab_id.clone(),
                         title: first_title.unwrap_or_else(|| "통합문서.pdf".into()),
                         pages: new_nodes,
-                        dirty: true,
+                        dirty: new_tab_dirty,
+                        save_path: new_tab_save_path,
                         sibling_image_nav: None,
                     });
                     self.active_tab_id = Some(tab_id.clone());
@@ -635,6 +661,7 @@ impl WorkspaceSession {
             title: format!("{base}_분할_{}p~.pdf", after_index + 2),
             pages: right,
             dirty: true,
+            save_path: None,
             sibling_image_nav: None,
         });
         self.last_status = Some(format!(
@@ -690,6 +717,7 @@ impl WorkspaceSession {
             title: format!("{base}_추출_{}.pdf", range_expr.replace(' ', "")),
             pages: extracted,
             dirty: true,
+            save_path: None,
             sibling_image_nav: None,
         });
         self.active_tab_id = Some(new_tab_id);
@@ -1185,19 +1213,61 @@ impl WorkspaceSession {
         self.snapshot()
     }
 
-    pub fn export_tab(&self, tab_id: &str, options: &ExportOptions) -> Result<ExportReport> {
-        let tab = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
-        export_tab_to_pdf(
-            tab,
-            &self.sources,
-            options,
-            &self.renderer,
-            Some(&self.stamps_dir),
-        )
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.tabs.iter().any(|t| t.dirty && !t.pages.is_empty())
+    }
+
+    pub fn export_tab(&mut self, tab_id: &str, options: &ExportOptions) -> Result<ExportReport> {
+        // If overwriting an open source PDF directly in-place, first snapshot its original backing PDF
+        // into `cache_dir` so in-memory layers, rotations, future zoom renders, repeated Ctrl+S saves,
+        // and Ctrl+Z undo never double-bake overlays onto an already-saved file!
+        for src in self.sources.values_mut() {
+            if paths_equal_ci(&src.pdf_backing_path, &options.output_path)
+                && src.pdf_backing_path.is_file()
+            {
+                std::fs::create_dir_all(&self.cache_dir)?;
+                let backup = self
+                    .cache_dir
+                    .join(format!("orig_backing_{}_{}.pdf", src.id, Uuid::new_v4()));
+                std::fs::copy(&src.pdf_backing_path, &backup)?;
+                self.renderer.evict_document(&src.pdf_backing_path);
+                src.pdf_backing_path = backup;
+            }
+        }
+
+        let report = {
+            let tab = self
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+            export_tab_to_pdf(
+                tab,
+                &self.sources,
+                options,
+                &self.renderer,
+                Some(&self.stamps_dir),
+            )?
+        };
+
+        let saved_name = options
+            .output_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string());
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.dirty = false;
+            tab.save_path = Some(options.output_path.clone());
+            if let Some(ref name) = saved_name {
+                tab.title = name.clone();
+            }
+        }
+        self.last_status = Some(format!(
+            "PDF 저장 완료: {} ({}p)",
+            saved_name.as_deref().unwrap_or("문서.pdf"),
+            report.page_count
+        ));
+        Ok(report)
     }
 
     pub fn extract_tab_all_text(&self, tab_id: &str) -> Result<String> {
@@ -1444,6 +1514,7 @@ impl WorkspaceSession {
             tab.title = file_name.clone();
             tab.pages = vec![new_node];
             tab.dirty = false;
+            tab.save_path = None;
             tab.sibling_image_nav = Some(SiblingImageNav {
                 current_index: next_idx,
                 total_count: siblings.len(),
@@ -1594,6 +1665,7 @@ impl WorkspaceSession {
                 tab.title = file_name.clone();
                 tab.pages = vec![new_node];
                 tab.dirty = false;
+                tab.save_path = None;
                 tab.sibling_image_nav = Some(SiblingImageNav {
                     current_index: new_idx,
                     total_count: remaining.len().max(1),

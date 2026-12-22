@@ -270,6 +270,14 @@
 
   let extractedTextPreview = $state<string | null>(null);
 
+  interface UnsavedPromptState {
+    mode: 'quit_app' | 'close_tab';
+    tabs: DocumentTab[];
+    targetTabId?: string;
+  }
+  let unsavedPrompt = $state<UnsavedPromptState | null>(null);
+  let savingBeforeClose = $state(false);
+
   const activeTab = $derived<DocumentTab | null>(
     snapshot.tabs.find((t) => t.id === snapshot.activeTabId) ?? snapshot.tabs[0] ?? null,
   );
@@ -1285,13 +1293,81 @@
       .catch(() => notify('클립보드 복사에 실패했습니다.', true));
   }
 
-  async function handleCloseActiveTab() {
-    if (!activeTab) return;
-    const next = await api.closeTab(activeTab.id).catch((e) => {
+  async function requestCloseTab(tabId: string) {
+    const tab = snapshot.tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    if (tab.dirty && tab.pages.length > 0) {
+      unsavedPrompt = { mode: 'close_tab', tabs: [tab], targetTabId: tab.id };
+      return;
+    }
+    const next = await api.closeTab(tab.id).catch((e) => {
       notify(String(e), true);
       return null;
     });
     if (next) applySnapshot(next);
+  }
+
+  async function handleCloseActiveTab() {
+    if (!activeTab) return;
+    await requestCloseTab(activeTab.id);
+  }
+
+  function requestQuitApp() {
+    showFileMenu = false;
+    if (!isTauri()) return;
+    const dirtyTabs = snapshot.tabs.filter((t) => t.dirty && t.pages.length > 0);
+    if (dirtyTabs.length > 0) {
+      unsavedPrompt = { mode: 'quit_app', tabs: dirtyTabs };
+      return;
+    }
+    void api.quitApp();
+  }
+
+  async function handleUnsavedSaveAndProceed() {
+    if (!unsavedPrompt || savingBeforeClose) return;
+    const prompt = unsavedPrompt;
+    savingBeforeClose = true;
+    try {
+      for (const tabRef of prompt.tabs) {
+        const fresh = snapshot.tabs.find((t) => t.id === tabRef.id);
+        if (!fresh || !fresh.dirty || fresh.pages.length === 0) continue;
+        const ok = await saveTabToPdf(fresh, false);
+        if (!ok) {
+          const remaining = prompt.tabs
+            .map((t) => snapshot.tabs.find((st) => st.id === t.id))
+            .filter((t): t is DocumentTab => Boolean(t && t.dirty && t.pages.length > 0));
+          unsavedPrompt = remaining.length > 0 ? { ...prompt, tabs: remaining } : null;
+          return;
+        }
+      }
+      unsavedPrompt = null;
+      if (prompt.mode === 'quit_app') {
+        if (isTauri()) await api.quitApp();
+      } else if (prompt.targetTabId) {
+        const next = await api.closeTab(prompt.targetTabId).catch((e) => {
+          notify(String(e), true);
+          return null;
+        });
+        if (next) applySnapshot(next);
+      }
+    } finally {
+      savingBeforeClose = false;
+    }
+  }
+
+  async function handleUnsavedDiscardAndProceed() {
+    if (!unsavedPrompt || savingBeforeClose) return;
+    const prompt = unsavedPrompt;
+    unsavedPrompt = null;
+    if (prompt.mode === 'quit_app') {
+      if (isTauri()) await api.quitApp();
+    } else if (prompt.targetTabId) {
+      const next = await api.closeTab(prompt.targetTabId).catch((e) => {
+        notify(String(e), true);
+        return null;
+      });
+      if (next) applySnapshot(next);
+    }
   }
 
   function adjustUiScale(dir: -1 | 1) {
@@ -1411,22 +1487,34 @@
     if (next) applySnapshot(next);
   }
 
-  async function handleExportPdf() {
+  async function saveTabToPdf(tab: DocumentTab, forceSaveAs: boolean): Promise<boolean> {
     showFileMenu = false;
-    if (!activeTab || exportablePageCount === 0 || !isTauri()) return;
+    if (!isTauri()) return false;
+    const tabExportableCount = tab.pages.filter((p) => includeBrief || p.role !== 'brief').length;
+    if (tabExportableCount === 0) {
+      notify(`"${tab.title}"에 저장할 페이지가 없습니다.`, true);
+      return false;
+    }
 
-    const savePath = await saveDialog({
-      title: 'PDF 저장 / 내보내기',
-      defaultPath: activeTab.title.toLowerCase().endsWith('.pdf')
-        ? activeTab.title
-        : `${activeTab.title.replace(/\.[^.]+$/, '')}.pdf`,
-      filters: [{ name: 'PDF 문서', extensions: ['pdf'] }],
-    });
-    if (!savePath) return;
+    let savePath: string | null = !forceSaveAs && tab.savePath ? tab.savePath : null;
+    if (!savePath) {
+      const defaultPath =
+        tab.savePath ??
+        (tab.title.toLowerCase().endsWith('.pdf')
+          ? tab.title
+          : `${tab.title.replace(/\.[^.]+$/, '')}.pdf`);
+      const picked = await saveDialog({
+        title: forceSaveAs ? '다른 이름으로 PDF 저장' : 'PDF 저장',
+        defaultPath,
+        filters: [{ name: 'PDF 문서', extensions: ['pdf'] }],
+      });
+      if (!picked) return false;
+      savePath = picked;
+    }
 
     const report = await runBusy('PDF 병합·증거번호 벡터 합성·보안 저장 중...', () =>
-      api.exportTab(activeTab.id, {
-        outputPath: savePath,
+      api.exportTab(tab.id, {
+        outputPath: savePath!,
         stripMetadata: settings.stripMetadata,
         normalizeA4: settings.normalizeA4,
         compression: settings.compression,
@@ -1435,14 +1523,29 @@
         corporateFooter: settings.corporateFooter.enabled ? settings.corporateFooter : null,
       }),
     );
-    if (report) {
-      const kb = (report.fileSizeBytes / 1024).toFixed(1);
-      notify(
-        `저장 완료 (${report.pageCount}p · ${kb} KB · ${report.elapsedMs}ms${
-          report.sanitizedPages > 0 ? ` · 영구삭제 ${report.sanitizedPages}p` : ''
-        })`,
-      );
-    }
+    if (!report) return false;
+
+    const latest = await api.getSnapshot().catch(() => null);
+    if (latest) snapshot = latest;
+
+    const kb = (report.fileSizeBytes / 1024).toFixed(1);
+    const savedName = savePath.split(/[\\/]/).pop() ?? tab.title;
+    notify(
+      `저장 완료: ${savedName} (${report.pageCount}p · ${kb} KB · ${report.elapsedMs}ms${
+        report.sanitizedPages > 0 ? ` · 영구삭제 ${report.sanitizedPages}p` : ''
+      })`,
+    );
+    return true;
+  }
+
+  async function handleSavePdf() {
+    if (!activeTab) return;
+    await saveTabToPdf(activeTab, false);
+  }
+
+  async function handleSavePdfAs() {
+    if (!activeTab) return;
+    await saveTabToPdf(activeTab, true);
   }
 
   async function handleExportPngs() {
@@ -1867,6 +1970,7 @@
   onMount(() => {
     let unlistenDrag: (() => void) | null = null;
     let unlistenSnapshot: (() => void) | null = null;
+    let unlistenCloseReq: (() => void) | null = null;
     let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
     let uiReadyFailsafeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1893,6 +1997,13 @@
         applySnapshot(event.payload);
       }).then((fn) => {
         unlistenSnapshot = fn;
+      });
+
+      // Listen for window X / Alt+F4 close requests when modified documents exist
+      listen<void>('superpdf://close-requested', () => {
+        requestQuitApp();
+      }).then((fn) => {
+        unlistenCloseReq = fn;
       });
 
       // Silent background check against GitHub Releases well after first paint
@@ -1963,7 +2074,7 @@
 
       if (matchesShortcut(e, sc.quitApp)) {
         e.preventDefault();
-        if (isTauri()) void api.quitApp();
+        requestQuitApp();
         return;
       }
 
@@ -2006,6 +2117,10 @@
       }
 
       if (e.key === 'Escape') {
+        if (unsavedPrompt) {
+          if (!savingBeforeClose) unsavedPrompt = null;
+          return;
+        }
         if (duplicateEvidenceWarning) {
           dismissDuplicateEvidenceWarning();
           return;
@@ -2041,9 +2156,12 @@
       if (matchesShortcut(e, sc.openFile)) {
         e.preventDefault();
         void pickAndIngestFiles('new_tab');
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSavePdfAs();
       } else if (matchesShortcut(e, sc.savePdf)) {
         e.preventDefault();
-        void handleExportPdf();
+        void handleSavePdf();
       } else if (matchesShortcut(e, sc.undo)) {
         e.preventDefault();
         void handleUndo();
@@ -2175,6 +2293,7 @@
         showDefaultViewerPrompt ||
         Boolean(evidenceMiniEditor) ||
         Boolean(duplicateEvidenceWarning) ||
+        Boolean(unsavedPrompt) ||
         Boolean(extractedTextPreview)
       ) {
         return;
@@ -2243,6 +2362,7 @@
     return () => {
       unlistenDrag?.();
       unlistenSnapshot?.();
+      unlistenCloseReq?.();
       if (updateCheckTimer) clearTimeout(updateCheckTimer);
       if (uiReadyFailsafeTimer) clearTimeout(uiReadyFailsafeTimer);
       if (scrollSyncRaf !== null) cancelAnimationFrame(scrollSyncRaf);
@@ -2538,8 +2658,20 @@
       <button onclick={() => pickAndIngestFiles('new_tab')} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700" title={`파일 열기 (${settings.shortcuts.openFile})`}>
         <svg class="qa-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
       </button>
-      <button onclick={handleExportPdf} disabled={!activeTab || exportablePageCount === 0} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-35" title={`PDF 저장 (${settings.shortcuts.savePdf})`}>
+      <button
+        onclick={handleSavePdf}
+        disabled={!activeTab || exportablePageCount === 0}
+        class="qa-btn relative rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-35"
+        title={
+          activeTab?.savePath
+            ? `PDF 저장 (${settings.shortcuts.savePdf} · 현재 파일에 바로 저장)`
+            : `PDF 저장 (${settings.shortcuts.savePdf})`
+        }
+      >
         <svg class="qa-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"/></svg>
+        {#if activeTab?.dirty && activeTab.pages.length > 0}
+          <span class="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-amber-500"></span>
+        {/if}
       </button>
       <button onclick={() => pickAndIngestFiles('merge_end')} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-ez-red font-bold" title="현재 문서에 파일 병합 추가">＋</button>
       <span class="w-px h-4 bg-ez-line mx-1"></span>
@@ -2560,16 +2692,19 @@
           onauxclick={(e) => {
             if (e.button === 1) {
               e.preventDefault();
-              api.closeTab(tab.id).then((s) => applySnapshot(s));
+              void requestCloseTab(tab.id);
             }
           }}
           role="tab"
           tabindex="0"
           onkeydown={(e) => e.key === 'Enter' && api.setActiveTab(tab.id).then((s) => applySnapshot(s))}
-          title={`${tab.title} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
+          title={`${tab.title}${tab.dirty && tab.pages.length > 0 ? ' (수정됨 · 저장 필요)' : ''} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
         >
-          <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.siblingImageNav ? 'bg-emerald-500' : 'bg-ez-red'}`}></span>
+          <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.dirty && tab.pages.length > 0 ? 'bg-amber-500' : tab.siblingImageNav ? 'bg-emerald-500' : 'bg-ez-red'}`}></span>
           <span class="max-w-[175px] truncate">{tab.title}</span>
+          {#if tab.dirty && tab.pages.length > 0}
+            <span class="text-amber-600 font-black -ml-1" title="저장되지 않은 변경 사항 있음">*</span>
+          {/if}
           <span class="text-slate-400 tabular-nums">
             {tab.siblingImageNav ? `${tab.siblingImageNav.currentIndex + 1}/${tab.siblingImageNav.totalCount}` : `${tab.pages.length}p`}
           </span>
@@ -2578,7 +2713,7 @@
             title={`탭 닫기 (${settings.shortcuts.closeTab})`}
             onclick={(e) => {
               e.stopPropagation();
-              api.closeTab(tab.id).then((s) => applySnapshot(s));
+              void requestCloseTab(tab.id);
             }}
           >×</button>
         </div>
@@ -2699,13 +2834,24 @@
           </label>
         {/if}
         {#if activeTab && activeTab.pages.length > 0}
-          <button
-            onclick={handleExportPdf}
-            disabled={exportablePageCount === 0}
-            class="px-2.5 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold transition disabled:opacity-40"
-          >
-            PDF 저장 ({exportablePageCount}p)
-          </button>
+          <div class="flex items-center gap-1">
+            <button
+              onclick={handleSavePdf}
+              disabled={exportablePageCount === 0}
+              class="px-2.5 py-0.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold transition disabled:opacity-40"
+              title={activeTab.savePath ? `현재 PDF 파일에 바로 저장 (${settings.shortcuts.savePdf})` : `PDF로 저장 (${settings.shortcuts.savePdf})`}
+            >
+              PDF 저장{activeTab.dirty ? ' *' : ''} ({exportablePageCount}p)
+            </button>
+            <button
+              onclick={handleSavePdfAs}
+              disabled={exportablePageCount === 0}
+              class="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold transition disabled:opacity-40"
+              title="다른 이름으로 PDF 저장 (Ctrl+Shift+S)"
+            >
+              다른 이름
+            </button>
+          </div>
         {/if}
         <button
           onclick={() => (ribbonCollapsed = !ribbonCollapsed)}
@@ -2728,11 +2874,18 @@
         </button>
         <div class="my-1 border-t border-ez-line"></div>
         <button
-          onclick={handleExportPdf}
+          onclick={handleSavePdf}
           disabled={!activeTab || exportablePageCount === 0}
           class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4 font-bold text-ez-red disabled:opacity-40"
         >
-          <span>💾 PDF로 저장</span><span class="text-slate-400 font-normal ui-text-sm">{settings.shortcuts.savePdf}</span>
+          <span>💾 PDF 저장{activeTab?.dirty ? ' *' : ''}</span><span class="text-slate-400 font-normal ui-text-sm">{settings.shortcuts.savePdf}</span>
+        </button>
+        <button
+          onclick={handleSavePdfAs}
+          disabled={!activeTab || exportablePageCount === 0}
+          class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4 text-slate-800 disabled:opacity-40"
+        >
+          <span>📝 다른 이름으로 PDF 저장...</span><span class="text-slate-400 ui-text-sm">Ctrl+Shift+S</span>
         </button>
         <button onclick={handleExportPngs} disabled={!activeTab || activeTab.pages.length === 0} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft disabled:opacity-40">
           🖼 전체 페이지 PNG 추출
@@ -2758,7 +2911,7 @@
           <span>⬆ GitHub 업데이트 확인</span><span class="text-slate-400 ui-text-sm">v{appVersion}</span>
         </button>
         <div class="my-1 border-t border-ez-line"></div>
-        <button onclick={() => isTauri() && api.quitApp()} class="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-700 flex items-center justify-between gap-4">
+        <button onclick={requestQuitApp} class="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-700 flex items-center justify-between gap-4">
           <span>⏻ 프로그램 종료</span><span class="text-slate-400 ui-text-sm">{settings.shortcuts.quitApp}</span>
         </button>
       </div>
@@ -4151,6 +4304,92 @@
             >
               번호 다시 수정
             </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Unsaved Changes Confirmation Modal (App Exit & Dirty Tab Close) -->
+    {#if unsavedPrompt}
+      <div class="fixed inset-0 z-[70] bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+        <div
+          class="bg-white rounded-lg max-w-md w-full shadow-2xl border border-ez-line overflow-hidden text-xs"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="변경 사항 저장 확인"
+        >
+          <div class="px-5 py-3 bg-[#F4F5F7] border-b border-ez-line flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="w-5 h-5 rounded-sm bg-ez-red text-white font-bold flex items-center justify-center">💾</span>
+              <h2 class="text-sm font-bold text-slate-900">
+                {unsavedPrompt.mode === 'quit_app'
+                  ? '종료하기 전에 변경 사항을 저장할까요?'
+                  : '탭을 닫기 전에 변경 사항을 저장할까요?'}
+              </h2>
+            </div>
+            <button
+              type="button"
+              disabled={savingBeforeClose}
+              onclick={() => (unsavedPrompt = null)}
+              class="text-slate-400 hover:text-slate-700 text-base leading-none disabled:opacity-40"
+              title="취소 (ESC)"
+            >
+              ×
+            </button>
+          </div>
+
+          <div class="p-5 space-y-3">
+            <p class="text-slate-700 leading-relaxed">
+              저장되지 않은 수정 문서가 <strong>{unsavedPrompt.tabs.length}개</strong> 있습니다.
+              저장하지 않고 {unsavedPrompt.mode === 'quit_app' ? '종료하면' : '닫으면'} 수정한 증거번호·도장·페이지 편집 내용이 사라집니다.
+            </p>
+            <div class="max-h-36 overflow-y-auto thin-scroll rounded border border-slate-200 bg-slate-50 divide-y divide-slate-200">
+              {#each unsavedPrompt.tabs as dTab (dTab.id)}
+                <div class="px-3 py-1.5 flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"></span>
+                    <span class="font-semibold text-slate-800 truncate">{dTab.title}</span>
+                    <span class="text-[10px] text-slate-400 shrink-0 tabular-nums">({dTab.pages.length}p)</span>
+                  </div>
+                  <span class="text-[10px] text-slate-500 shrink-0">
+                    {dTab.savePath ? '기존 PDF에 저장' : '저장 위치 선택'}
+                  </span>
+                </div>
+              {/each}
+            </div>
+          </div>
+
+          <div class="px-5 py-3 bg-[#F4F5F7] border-t border-ez-line flex items-center justify-between gap-2">
+            <button
+              type="button"
+              disabled={savingBeforeClose}
+              onclick={() => void handleUnsavedDiscardAndProceed()}
+              class="px-3 py-1.5 rounded border border-rose-300 bg-white hover:bg-rose-50 text-rose-700 font-semibold disabled:opacity-40"
+            >
+              저장 안 함
+            </button>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={savingBeforeClose}
+                onclick={() => (unsavedPrompt = null)}
+                class="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold disabled:opacity-40"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={savingBeforeClose}
+                onclick={() => void handleUnsavedSaveAndProceed()}
+                class="px-4 py-1.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold disabled:opacity-50"
+              >
+                {savingBeforeClose
+                  ? '저장 중...'
+                  : unsavedPrompt.mode === 'quit_app'
+                    ? '저장 후 종료'
+                    : '저장 후 닫기'}
+              </button>
+            </div>
           </div>
         </div>
       </div>
