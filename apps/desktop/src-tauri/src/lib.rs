@@ -382,6 +382,20 @@ fn reorder_page(
 }
 
 #[tauri::command]
+fn move_pages(
+    state: State<'_, AppState>,
+    tab_id: String,
+    node_ids: Vec<String>,
+    target_index: usize,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .session
+        .lock()
+        .move_pages(&tab_id, &node_ids, target_index)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn rotate_pages(
     state: State<'_, AppState>,
     tab_id: String,
@@ -1651,6 +1665,7 @@ pub fn run() {
             close_tab,
             rename_tab,
             reorder_page,
+            move_pages,
             rotate_pages,
             delete_pages,
             duplicate_pages,

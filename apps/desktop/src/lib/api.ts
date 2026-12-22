@@ -60,6 +60,9 @@ export const api = {
   reorderPage: (tabId: string, fromIndex: number, toIndex: number) =>
     invoke<WorkspaceSnapshot>('reorder_page', { tabId, fromIndex, toIndex }),
 
+  movePages: (tabId: string, nodeIds: string[], targetIndex: number) =>
+    invoke<WorkspaceSnapshot>('move_pages', { tabId, nodeIds, targetIndex }),
+
   rotatePages: (tabId: string, nodeIds: string[], deltaDeg: number) =>
     invoke<WorkspaceSnapshot>('rotate_pages', { tabId, nodeIds, deltaDeg }),
 

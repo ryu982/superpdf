@@ -553,6 +553,91 @@ impl WorkspaceSession {
         Ok(self.snapshot())
     }
 
+    /// Moves one or more selected pages (preserving their relative document order) so they are
+    /// inserted right before original 0-based index `target_index` (`target_index == len` = end).
+    pub fn move_pages(
+        &mut self,
+        tab_id: &str,
+        node_ids: &[String],
+        target_index: usize,
+    ) -> Result<WorkspaceSnapshot> {
+        if node_ids.is_empty() {
+            return Ok(self.snapshot());
+        }
+        let selected_set: std::collections::HashSet<&str> =
+            node_ids.iter().map(|s| s.as_str()).collect();
+
+        let (reordered_ids, moved_count, insert_pos_1based) = {
+            let tab = self
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+            let orig_len = tab.pages.len();
+            if orig_len < 2 {
+                return Ok(self.snapshot());
+            }
+
+            let clamped = target_index.min(orig_len);
+            let insert_pos = tab
+                .pages
+                .iter()
+                .take(clamped)
+                .filter(|p| !selected_set.contains(p.node_id.as_str()))
+                .count();
+
+            let mut moving_ids: Vec<&str> = Vec::new();
+            let mut remaining_ids: Vec<&str> = Vec::new();
+            for p in &tab.pages {
+                if selected_set.contains(p.node_id.as_str()) {
+                    moving_ids.push(p.node_id.as_str());
+                } else {
+                    remaining_ids.push(p.node_id.as_str());
+                }
+            }
+            if moving_ids.is_empty() || remaining_ids.is_empty() {
+                return Ok(self.snapshot());
+            }
+
+            let mut next_order: Vec<&str> = Vec::with_capacity(orig_len);
+            next_order.extend_from_slice(&remaining_ids[..insert_pos]);
+            next_order.extend_from_slice(&moving_ids);
+            next_order.extend_from_slice(&remaining_ids[insert_pos..]);
+
+            let unchanged = tab
+                .pages
+                .iter()
+                .zip(next_order.iter())
+                .all(|(p, id)| p.node_id.as_str() == *id);
+            if unchanged {
+                return Ok(self.snapshot());
+            }
+
+            (
+                next_order.into_iter().map(str::to_string).collect::<Vec<_>>(),
+                moving_ids.len(),
+                insert_pos + 1,
+            )
+        };
+
+        self.push_undo("페이지 이동");
+        let tab = self.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+        let mut by_id: HashMap<String, PageNode> = tab
+            .pages
+            .drain(..)
+            .map(|p| (p.node_id.clone(), p))
+            .collect();
+        tab.pages = reordered_ids
+            .into_iter()
+            .filter_map(|id| by_id.remove(&id))
+            .collect();
+        tab.dirty = true;
+        self.last_status = Some(format!(
+            "{moved_count}페이지를 {insert_pos_1based}번 위치로 이동했습니다."
+        ));
+        Ok(self.snapshot())
+    }
+
     pub fn rotate_pages(
         &mut self,
         tab_id: &str,

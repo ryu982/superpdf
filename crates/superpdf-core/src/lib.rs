@@ -921,4 +921,55 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_move_pages_contiguous_non_contiguous_and_undo() {
+        let dir = tempdir().unwrap();
+        let png = dir.path().join("p.png");
+        make_sample_png(&png);
+
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        session.set_prefer_native_com(false);
+
+        // Create 5 distinct pages: [0, 1, 2, 3, 4]
+        let snap = session.ingest_files(&[png], DropTargetMode::NewTab).unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let p0 = snap.tabs[0].pages[0].node_id.clone();
+        for _ in 0..4 {
+            session.duplicate_pages(&tab_id, std::slice::from_ref(&p0)).unwrap();
+        }
+        let ids: Vec<String> = session.snapshot().tabs[0]
+            .pages
+            .iter()
+            .map(|p| p.node_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 5);
+        // Logical labels: A=ids[0], B=ids[1], C=ids[2], D=ids[3], E=ids[4]
+
+        // 1. Move non-contiguous [B, E] before D (original index 3) -> [A, C, B, E, D]
+        let s1 = session
+            .move_pages(&tab_id, &[ids[1].clone(), ids[4].clone()], 3)
+            .unwrap();
+        let ord1: Vec<&str> = s1.tabs[0].pages.iter().map(|p| p.node_id.as_str()).collect();
+        assert_eq!(ord1, vec![ids[0].as_str(), ids[2].as_str(), ids[1].as_str(), ids[4].as_str(), ids[3].as_str()]);
+
+        // 2. Move contiguous [B, E] (now at indices 2, 3) to start (index 0) -> [B, E, A, C, D]
+        let s2 = session
+            .move_pages(&tab_id, &[ids[1].clone(), ids[4].clone()], 0)
+            .unwrap();
+        let ord2: Vec<&str> = s2.tabs[0].pages.iter().map(|p| p.node_id.as_str()).collect();
+        assert_eq!(ord2, vec![ids[1].as_str(), ids[4].as_str(), ids[0].as_str(), ids[2].as_str(), ids[3].as_str()]);
+
+        // 3. Move [B, E] to end (index 5) -> [A, C, D, B, E]
+        let s3 = session
+            .move_pages(&tab_id, &[ids[1].clone(), ids[4].clone()], 5)
+            .unwrap();
+        let ord3: Vec<&str> = s3.tabs[0].pages.iter().map(|p| p.node_id.as_str()).collect();
+        assert_eq!(ord3, vec![ids[0].as_str(), ids[2].as_str(), ids[3].as_str(), ids[1].as_str(), ids[4].as_str()]);
+
+        // 4. Undo restores [B, E, A, C, D]
+        let s_undo = session.undo();
+        let ord_undo: Vec<&str> = s_undo.tabs[0].pages.iter().map(|p| p.node_id.as_str()).collect();
+        assert_eq!(ord_undo, ord2);
+    }
 }

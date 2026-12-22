@@ -189,10 +189,28 @@
   let dropZoneHover = $state<'page_panel' | 'merge' | 'new_tab'>('merge');
   let dropFileNames = $state<string[]>([]);
 
-  // Thumbnail drag-to-reorder & Ctrl+C/V copied page
+  // Thumbnail drag-to-reorder, multi-page selection (Ctrl/Shift), right-click menu & move modal
   let draggingIdx = $state<number | null>(null);
   let dragOverIdx = $state<number | null>(null);
   let copiedPageRef = $state<{ tabId: string; nodeId: string } | null>(null);
+  let selectedPageNodeIds = $state<string[]>([]);
+  let selectionAnchorIdx = $state<number | null>(null);
+
+  interface PageContextMenuState {
+    x: number;
+    y: number;
+    targetNodeId: string;
+    targetIdx: number;
+  }
+  let pageContextMenu = $state<PageContextMenuState | null>(null);
+
+  interface MovePagesModalState {
+    nodeIds: string[];
+    targetPageVal: number | null;
+    position: 'before' | 'after';
+  }
+  let movePagesModal = $state<MovePagesModalState | null>(null);
+  let movePagesInputEl = $state<HTMLInputElement | null>(null);
 
   // Bookmarks / TOC & Search
   let bookmarks = $state<BookmarkItem[]>([]);
@@ -418,12 +436,74 @@
     );
   });
 
+  const effectiveSelectedNodeIds = $derived.by(() => {
+    if (!activeTab || activeTab.pages.length === 0) return [] as string[];
+    const set = new Set(selectedPageNodeIds);
+    const valid = activeTab.pages.filter((p) => set.has(p.nodeId)).map((p) => p.nodeId);
+    if (valid.length > 0) return valid;
+    return activePage ? [activePage.nodeId] : [];
+  });
+
+  const selectedPageIndices = $derived.by(() => {
+    if (!activeTab || effectiveSelectedNodeIds.length === 0) return [] as number[];
+    const set = new Set(effectiveSelectedNodeIds);
+    const out: number[] = [];
+    activeTab.pages.forEach((p, idx) => {
+      if (set.has(p.nodeId)) out.push(idx);
+    });
+    return out;
+  });
+
+  const canMoveSelectionToStart = $derived.by(() => {
+    const idxs = selectedPageIndices;
+    if (!activeTab || idxs.length === 0 || idxs.length >= activeTab.pages.length) return false;
+    return idxs[idxs.length - 1] !== idxs.length - 1;
+  });
+
+  const canMoveSelectionUp = $derived.by(() => {
+    const idxs = selectedPageIndices;
+    if (!activeTab || idxs.length === 0 || idxs.length >= activeTab.pages.length) return false;
+    return idxs[0] > 0;
+  });
+
+  const canMoveSelectionDown = $derived.by(() => {
+    const idxs = selectedPageIndices;
+    if (!activeTab || idxs.length === 0 || idxs.length >= activeTab.pages.length) return false;
+    return idxs[idxs.length - 1] < activeTab.pages.length - 1;
+  });
+
+  const canMoveSelectionToEnd = $derived.by(() => {
+    const idxs = selectedPageIndices;
+    if (!activeTab || idxs.length === 0 || idxs.length >= activeTab.pages.length) return false;
+    return idxs[0] !== activeTab.pages.length - idxs.length;
+  });
+
+  function formatSelectedPagesLabel(indices: number[]): string {
+    if (indices.length === 0) return '';
+    if (indices.length === 1) return `${indices[0] + 1}페이지`;
+    const isContiguous = indices.every((v, i) => i === 0 || v === indices[i - 1] + 1);
+    if (isContiguous) {
+      return `${indices.length}페이지 (${indices[0] + 1}~${indices[indices.length - 1] + 1}p)`;
+    }
+    const preview = indices
+      .slice(0, 3)
+      .map((i) => i + 1)
+      .join(', ');
+    return indices.length > 3
+      ? `${indices.length}페이지 (${preview}p 외 ${indices.length - 3})`
+      : `${indices.length}페이지 (${preview}p)`;
+  }
+
   $effect(() => {
     const curTabId = activeTab?.id ?? null;
     if (curTabId !== prevActiveTabIdForEvEditor) {
       prevActiveTabIdForEvEditor = curTabId;
       evidenceMiniEditor = null;
       duplicateEvidenceWarning = null;
+      selectedPageNodeIds = [];
+      selectionAnchorIdx = null;
+      pageContextMenu = null;
+      movePagesModal = null;
     }
   });
 
@@ -1570,29 +1650,61 @@
     }
   }
 
-  async function handleRotate(nodeId: string, delta = 90) {
-    if (!activeTab) return;
-    const next = await api.rotatePages(activeTab.id, [nodeId], delta).catch((e) => {
+  async function handleRotatePages(nodeIds: string[], delta = 90) {
+    if (!activeTab || nodeIds.length === 0) return;
+    pageContextMenu = null;
+    const next = await api.rotatePages(activeTab.id, nodeIds, delta).catch((e) => {
       notify(String(e), true);
       return null;
     });
     if (next) applySnapshot(next);
+  }
+
+  async function handleRotate(nodeId: string, delta = 90) {
+    await handleRotatePages([nodeId], delta);
+  }
+
+  async function handleRotateSelected(delta = 90) {
+    const ids = effectiveSelectedNodeIds;
+    if (ids.length === 0) return;
+    await handleRotatePages(ids, delta);
   }
 
   async function handleRotateAll(delta = 90) {
     showPageOptionsMenu = false;
     if (!activeTab || activeTab.pages.length === 0) return;
     const ids = activeTab.pages.map((p) => p.nodeId);
-    const next = await api.rotatePages(activeTab.id, ids, delta).catch((e) => {
+    await handleRotatePages(ids, delta);
+  }
+
+  async function handleDeletePages(nodeIds: string[]) {
+    if (!activeTab || nodeIds.length === 0) return;
+    pageContextMenu = null;
+    const next = await api.deletePages(activeTab.id, nodeIds).catch((e) => {
       notify(String(e), true);
       return null;
     });
-    if (next) applySnapshot(next);
+    if (next) {
+      selectedPageNodeIds = [];
+      selectionAnchorIdx = null;
+      applySnapshot(next);
+    }
   }
 
   async function handleDelete(nodeId: string) {
-    if (!activeTab) return;
-    const next = await api.deletePages(activeTab.id, [nodeId]).catch((e) => {
+    await handleDeletePages([nodeId]);
+  }
+
+  async function handleDeleteSelected() {
+    const ids = effectiveSelectedNodeIds;
+    if (ids.length === 0) return;
+    await handleDeletePages(ids);
+  }
+
+  async function handleDuplicatePages(nodeIds: string[]) {
+    if (!activeTab || nodeIds.length === 0) return;
+    pageContextMenu = null;
+    const next = await api.duplicatePages(activeTab.id, nodeIds).catch((e) => {
       notify(String(e), true);
       return null;
     });
@@ -1600,12 +1712,157 @@
   }
 
   async function handleDuplicate(nodeId: string) {
+    await handleDuplicatePages([nodeId]);
+  }
+
+  async function handleDuplicateSelected() {
+    const ids = effectiveSelectedNodeIds;
+    if (ids.length === 0) return;
+    await handleDuplicatePages(ids);
+  }
+
+  function handleThumbnailClick(
+    e: MouseEvent,
+    page: PageNode,
+    idx: number,
+    stayInGrid = false,
+  ) {
     if (!activeTab) return;
-    const next = await api.duplicatePages(activeTab.id, [nodeId]).catch((e) => {
-      notify(String(e), true);
+    pageContextMenu = null;
+    const ctrl = e.ctrlKey || e.metaKey;
+    const shift = e.shiftKey;
+
+    if (shift) {
+      e.preventDefault();
+      const anchor = selectionAnchorIdx ?? selectedPageIdx;
+      const lo = Math.min(anchor, idx);
+      const hi = Math.max(anchor, idx);
+      const rangeIds = activeTab.pages.slice(lo, hi + 1).map((p) => p.nodeId);
+      if (ctrl) {
+        const union = new Set([...effectiveSelectedNodeIds, ...rangeIds]);
+        selectedPageNodeIds = activeTab.pages
+          .filter((p) => union.has(p.nodeId))
+          .map((p) => p.nodeId);
+      } else {
+        selectedPageNodeIds = rangeIds;
+      }
+      selectedPageIdx = idx;
+      if (viewMode !== 'grid' && settings.continuousScroll) {
+        void scrollToPageInContinuous(idx);
+      }
+      return;
+    }
+
+    if (ctrl) {
+      e.preventDefault();
+      const cur = effectiveSelectedNodeIds;
+      if (cur.includes(page.nodeId)) {
+        if (cur.length > 1) {
+          const remaining = cur.filter((id) => id !== page.nodeId);
+          selectedPageNodeIds = remaining;
+          if (idx === selectedPageIdx) {
+            const fallbackId = remaining[remaining.length - 1];
+            const fallbackIdx = activeTab.pages.findIndex((p) => p.nodeId === fallbackId);
+            if (fallbackIdx >= 0) selectedPageIdx = fallbackIdx;
+          }
+        }
+      } else {
+        const nextSet = new Set([...cur, page.nodeId]);
+        selectedPageNodeIds = activeTab.pages
+          .filter((p) => nextSet.has(p.nodeId))
+          .map((p) => p.nodeId);
+        selectedPageIdx = idx;
+      }
+      selectionAnchorIdx = idx;
+      return;
+    }
+
+    selectedPageNodeIds = [page.nodeId];
+    selectionAnchorIdx = idx;
+    if (stayInGrid) {
+      selectedPageIdx = idx;
+    } else {
+      jumpToPage(idx + 1);
+    }
+  }
+
+  function handleThumbnailContextMenu(e: MouseEvent, page: PageNode, idx: number) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!activeTab) return;
+    evidenceMiniEditor = null;
+    if (!effectiveSelectedNodeIds.includes(page.nodeId)) {
+      selectedPageNodeIds = [page.nodeId];
+      selectionAnchorIdx = idx;
+      selectedPageIdx = idx;
+    }
+    const menuW = 224;
+    const menuH = 296;
+    const pad = 8;
+    const x = Math.max(pad, Math.min(window.innerWidth - menuW - pad, Math.round(e.clientX)));
+    const y = Math.max(pad, Math.min(window.innerHeight - menuH - pad, Math.round(e.clientY)));
+    pageContextMenu = { x, y, targetNodeId: page.nodeId, targetIdx: idx };
+  }
+
+  async function movePagesToTargetIndex(nodeIds: string[], targetIndex: number) {
+    if (!activeTab || nodeIds.length === 0) return;
+    pageContextMenu = null;
+    const next = await api.movePages(activeTab.id, nodeIds, targetIndex).catch((err) => {
+      notify(String(err), true);
       return null;
     });
-    if (next) applySnapshot(next);
+    if (next) {
+      applySnapshot(next);
+      const updatedTab = next.tabs.find((t) => t.id === activeTab.id);
+      if (updatedTab) {
+        const set = new Set(nodeIds);
+        selectedPageNodeIds = updatedTab.pages
+          .filter((p) => set.has(p.nodeId))
+          .map((p) => p.nodeId);
+        const firstNewIdx = updatedTab.pages.findIndex((p) => set.has(p.nodeId));
+        if (firstNewIdx >= 0) {
+          selectedPageIdx = firstNewIdx;
+          selectionAnchorIdx = firstNewIdx;
+          if (viewMode !== 'grid' && settings.continuousScroll) {
+            void scrollToPageInContinuous(firstNewIdx);
+          }
+        }
+      }
+    }
+  }
+
+  function openMovePagesModal(nodeIds?: string[]) {
+    if (!activeTab || activeTab.pages.length < 2) return;
+    const ids = nodeIds && nodeIds.length > 0 ? nodeIds : effectiveSelectedNodeIds;
+    if (ids.length === 0 || ids.length >= activeTab.pages.length) return;
+    pageContextMenu = null;
+    const firstSelIdx = activeTab.pages.findIndex((p) => ids.includes(p.nodeId));
+    const suggested = firstSelIdx === 0 ? activeTab.pages.length : 1;
+    movePagesModal = {
+      nodeIds: [...ids],
+      targetPageVal: suggested,
+      position: suggested === activeTab.pages.length ? 'after' : 'before',
+    };
+    void tick().then(() => {
+      movePagesInputEl?.focus();
+      movePagesInputEl?.select();
+    });
+  }
+
+  async function submitMovePagesModal() {
+    if (!movePagesModal || !activeTab) return;
+    const total = activeTab.pages.length;
+    const parsed = Math.floor(Number(movePagesModal.targetPageVal));
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > total) {
+      notify(`이동할 페이지 번호는 1~${total} 사이로 입력해 주세요.`, true);
+      movePagesInputEl?.focus();
+      movePagesInputEl?.select();
+      return;
+    }
+    const targetIndex = movePagesModal.position === 'before' ? parsed - 1 : parsed;
+    const ids = movePagesModal.nodeIds;
+    movePagesModal = null;
+    await movePagesToTargetIndex(ids, targetIndex);
   }
 
   async function handleReversePages() {
@@ -1759,12 +2016,28 @@
     draggingIdx = null;
     dragOverIdx = null;
     if (from === null || from === targetIdx || !activeTab) return;
+
+    const draggedPage = activeTab.pages[from];
+    if (
+      draggedPage &&
+      effectiveSelectedNodeIds.length > 1 &&
+      effectiveSelectedNodeIds.includes(draggedPage.nodeId)
+    ) {
+      const targetIndex = from < targetIdx ? targetIdx + 1 : targetIdx;
+      await movePagesToTargetIndex(effectiveSelectedNodeIds, targetIndex);
+      return;
+    }
+
     const next = await api.reorderPage(activeTab.id, from, targetIdx).catch((err) => {
       notify(String(err), true);
       return null;
     });
     if (next) {
       selectedPageIdx = targetIdx;
+      if (draggedPage) {
+        selectedPageNodeIds = [draggedPage.nodeId];
+        selectionAnchorIdx = targetIdx;
+      }
       applySnapshot(next);
     }
   }
@@ -2121,6 +2394,14 @@
           if (!savingBeforeClose) unsavedPrompt = null;
           return;
         }
+        if (movePagesModal) {
+          movePagesModal = null;
+          return;
+        }
+        if (pageContextMenu) {
+          pageContextMenu = null;
+          return;
+        }
         if (duplicateEvidenceWarning) {
           dismissDuplicateEvidenceWarning();
           return;
@@ -2184,7 +2465,7 @@
         activateStampTool();
       } else if (matchesShortcut(e, sc.rotateCw) && activePage) {
         e.preventDefault();
-        void handleRotate(activePage.nodeId, 90);
+        void handleRotateSelected(90);
       } else if (
         activePage &&
         (matchesShortcut(e, sc.deletePage) || (isStandaloneImageTab && e.key === 'Delete'))
@@ -2193,7 +2474,7 @@
         if (isStandaloneImageTab) {
           void handleDeleteCurrentImageFile();
         } else {
-          void handleDelete(activePage.nodeId);
+          void handleDeleteSelected();
         }
       } else if (matchesShortcut(e, sc.view1Page)) {
         e.preventDefault();
@@ -2293,6 +2574,8 @@
         showDefaultViewerPrompt ||
         Boolean(evidenceMiniEditor) ||
         Boolean(duplicateEvidenceWarning) ||
+        Boolean(pageContextMenu) ||
+        Boolean(movePagesModal) ||
         Boolean(unsavedPrompt) ||
         Boolean(extractedTextPreview)
       ) {
@@ -3166,8 +3449,9 @@
           <div class="ribbon-group">
             <div class="flex items-center gap-0.5">
               <button onclick={() => pickAndIngestFiles('merge_end')} class="ribbon-btn"><span class="ribbon-icon text-ez-red">＋</span><span>파일 삽입</span></button>
-              <button onclick={() => activePage && handleDuplicate(activePage.nodeId)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">❐</span><span>복제</span></button>
-              <button onclick={() => activePage && handleDelete(activePage.nodeId)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon text-rose-600">✕</span><span>삭제</span></button>
+              <button onclick={() => handleDuplicateSelected()} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">❐</span><span>복제</span></button>
+              <button onclick={() => handleDeleteSelected()} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon text-rose-600">✕</span><span>삭제</span></button>
+              <button onclick={() => openMovePagesModal()} disabled={!activeTab || activeTab.pages.length < 2 || effectiveSelectedNodeIds.length >= activeTab.pages.length} class="ribbon-btn" title="선택한 페이지를 원하는 위치로 이동"><span class="ribbon-icon text-sky-700 font-bold">↕</span><span>페이지 이동</span></button>
               <button onclick={() => activeTab && activeTab.pages.length > 1 && handleSplitAfter(selectedPageIdx)} disabled={!activeTab || activeTab.pages.length < 2 || selectedPageIdx >= activeTab.pages.length - 1} class="ribbon-btn"><span class="ribbon-icon">✂</span><span>뒤에서 분할</span></button>
             </div>
             <div class="ribbon-group-label">페이지 구성</div>
@@ -3184,7 +3468,7 @@
 
           <div class="ribbon-group">
             <div class="flex items-center gap-0.5">
-              <button onclick={() => activePage && handleRotate(activePage.nodeId, 90)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">↻</span><span>선택 회전</span></button>
+              <button onclick={() => handleRotateSelected(90)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">↻</span><span>선택 회전</span></button>
               <button onclick={() => handleRotateAll(90)} disabled={!activeTab || activeTab.pages.length === 0} class="ribbon-btn"><span class="ribbon-icon">⟳</span><span>전체 회전</span></button>
               <button onclick={handleReversePages} disabled={!activeTab || activeTab.pages.length < 2} class="ribbon-btn"><span class="ribbon-icon">⇅</span><span>역순 정렬</span></button>
             </div>
@@ -3392,9 +3676,45 @@
         <div class="flex-1 overflow-y-auto thin-scroll p-2.5 bg-[#FCFCFD]">
           {#if navPaneTab === 'pages'}
             {#if activeTab && activeTab.pages.length > 0}
+              {#if effectiveSelectedNodeIds.length > 1}
+                <div class="sticky top-0 z-20 mb-2 px-2 py-1.5 rounded bg-ez-soft border border-ez-softBorder flex items-center justify-between gap-1 text-[11px] shadow-sm">
+                  <span class="font-bold text-ez-redDark truncate">{effectiveSelectedNodeIds.length}p 선택됨</span>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onclick={() => openMovePagesModal()}
+                      disabled={effectiveSelectedNodeIds.length >= activeTab.pages.length}
+                      class="px-1.5 py-0.5 rounded bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-semibold disabled:opacity-40"
+                      title="선택한 페이지 이동"
+                    >
+                      ↕ 이동
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => void handleDeleteSelected()}
+                      class="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold"
+                      title="선택한 페이지 삭제 (Delete)"
+                    >
+                      삭제
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => {
+                        selectedPageNodeIds = activePage ? [activePage.nodeId] : [];
+                        selectionAnchorIdx = selectedPageIdx;
+                      }}
+                      class="px-1 py-0.5 rounded hover:bg-white/80 text-slate-500"
+                      title="다중 선택 해제"
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              {/if}
               <div class="flex flex-col items-center gap-1.5">
                 {#each activeTab.pages as page, idx (page.nodeId)}
                   {@const evLayers = pageEvidenceLayers(page)}
+                  {@const isSelected = effectiveSelectedNodeIds.includes(page.nodeId)}
                   {@const thW = page.rotation % 180 === 90 ? page.heightPt : page.widthPt}
                   {@const thH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt}
                   <div
@@ -3403,11 +3723,18 @@
                     ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
                     ondragleave={() => { if (dragOverIdx === idx) dragOverIdx = null; }}
                     ondrop={(e) => onThumbDrop(e, idx)}
-                    onclick={() => jumpToPage(idx + 1)}
+                    onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+                    onclick={(e) => handleThumbnailClick(e, page, idx, viewMode === 'grid')}
+                    oncontextmenu={(e) => handleThumbnailContextMenu(e, page, idx)}
                     role="button"
                     tabindex="0"
                     onkeydown={(e) => e.key === 'Enter' && jumpToPage(idx + 1)}
-                    class={`group w-full flex flex-col items-center py-1.5 px-2 rounded cursor-grab active:cursor-grabbing transition ${
+                    title="클릭: 이동 · Ctrl+클릭: 개별 다중 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 메뉴"
+                    class={`group w-full flex flex-col items-center py-1.5 px-2 rounded cursor-grab active:cursor-grabbing select-none transition ${
+                      isSelected && effectiveSelectedNodeIds.length > 1
+                        ? 'bg-ez-soft/85 ring-1 ring-ez-softBorder'
+                        : ''
+                    } ${
                       dragOverIdx === idx && draggingIdx !== null && draggingIdx !== idx
                         ? idx < draggingIdx ? 'drag-insert-top' : 'drag-insert-bottom'
                         : ''
@@ -3415,7 +3742,11 @@
                   >
                     <div class="relative">
                       <div
-                        class={`w-[128px] bg-white overflow-hidden transition shadow-sm ${idx === selectedPageIdx ? 'border-2 border-ez-red shadow-md' : 'border border-slate-300 group-hover:border-slate-400'}`}
+                        class={`w-[128px] bg-white overflow-hidden transition shadow-sm ${
+                          isSelected
+                            ? 'border-2 border-ez-red shadow-md'
+                            : 'border border-slate-300 group-hover:border-slate-400'
+                        }`}
                         style={`aspect-ratio: ${thW} / ${thH};`}
                       >
                         {#if snapshot.capabilities.pdfiumAvailable && isTauri() && thumbnailsReady}
@@ -3433,6 +3764,9 @@
                       </div>
 
                       <span class="absolute top-1 left-1 px-1 rounded bg-black/65 text-white text-[9px] font-bold">{formatShortName(page.sourceFormat)}</span>
+                      {#if isSelected && effectiveSelectedNodeIds.length > 1}
+                        <span class="absolute top-1 right-1 w-4 h-4 rounded-full bg-ez-red text-white text-[10px] font-black flex items-center justify-center shadow group-hover:hidden">✓</span>
+                      {/if}
                       {#if page.role === 'brief' && evLayers.length === 0}
                         <span class="absolute bottom-1 left-1 px-1.5 rounded bg-sky-700/90 text-white text-[9px] font-bold">서면</span>
                       {:else if evLayers.length > 0}
@@ -3468,7 +3802,7 @@
                     </div>
 
                     <div class="mt-1 flex items-center gap-1.5">
-                      <span class={`px-2 py-0.5 rounded-sm text-[11px] font-bold tabular-nums leading-none ${idx === selectedPageIdx ? 'bg-ez-red text-white' : 'text-slate-600'}`}>{idx + 1}</span>
+                      <span class={`px-2 py-0.5 rounded-sm text-[11px] font-bold tabular-nums leading-none ${isSelected ? 'bg-ez-red text-white' : 'text-slate-600'}`}>{idx + 1}</span>
                       {#if page.layers.length > 0}
                         <span class="text-[10px] text-ez-red font-semibold">· 편집 {page.layers.length}</span>
                       {/if}
@@ -3799,32 +4133,69 @@
           </button>
 
         {:else if viewMode === 'grid'}
-          <div class="mx-auto w-full max-w-5xl grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-5">
-            {#each activeTab.pages as p, idx (p.nodeId)}
-              <div
-                draggable="true"
-                ondragstart={(e) => onThumbDragStart(e, idx)}
-                ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
-                ondrop={(e) => onThumbDrop(e, idx)}
-                onclick={() => jumpToPage(idx + 1)}
-                role="button"
-                tabindex="0"
-                onkeydown={(e) => { if (e.key === 'Enter') jumpToPage(idx + 1); }}
-                class="flex flex-col items-center cursor-pointer group"
-              >
-                <div class={`w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${idx === selectedPageIdx ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
-                  {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
-                    <img src={pageRenderUrl(activeTab.id, p.nodeId, 320, p.rotation)} alt={`${idx + 1}페이지`} class="w-full h-full object-contain" loading="lazy" />
-                  {:else}
-                    <div class="w-full h-full flex items-center justify-center text-xs text-slate-400">Page {idx + 1}</div>
-                  {/if}
+          <div class="mx-auto w-full max-w-5xl flex flex-col gap-3">
+            <div class="flex items-center justify-between gap-2 px-3 py-1.5 rounded bg-white/10 text-xs text-slate-200">
+              <span>
+                {#if effectiveSelectedNodeIds.length > 1}
+                  <strong class="text-amber-300">{formatSelectedPagesLabel(selectedPageIndices)}</strong> 선택됨 · 우클릭하여 이동·삭제
+                {:else}
+                  Ctrl+클릭: 여러 페이지 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 · 더블클릭: 페이지 열기
+                {/if}
+              </span>
+              {#if effectiveSelectedNodeIds.length > 0}
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onclick={() => openMovePagesModal()}
+                    disabled={activeTab.pages.length < 2 || effectiveSelectedNodeIds.length >= activeTab.pages.length}
+                    class="px-2 py-0.5 rounded bg-white/15 hover:bg-white/25 text-white font-semibold disabled:opacity-35"
+                  >
+                    ↕ 페이지 이동
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => void handleDeleteSelected()}
+                    class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold"
+                  >
+                    🗑 삭제 ({effectiveSelectedNodeIds.length}p)
+                  </button>
                 </div>
-                <div class="mt-2 flex items-center gap-1.5 text-xs text-slate-200">
-                  <span class={`px-2 py-0.5 rounded-sm font-bold ${idx === selectedPageIdx ? 'bg-ez-red text-white' : 'bg-white/10'}`}>{idx + 1}</span>
-                  <span class="truncate max-w-[140px] opacity-80">{p.sourceName}</span>
+              {/if}
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-5">
+              {#each activeTab.pages as p, idx (p.nodeId)}
+                {@const isSelected = effectiveSelectedNodeIds.includes(p.nodeId)}
+                <div
+                  draggable="true"
+                  ondragstart={(e) => onThumbDragStart(e, idx)}
+                  ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
+                  ondrop={(e) => onThumbDrop(e, idx)}
+                  onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+                  onclick={(e) => handleThumbnailClick(e, p, idx, true)}
+                  ondblclick={() => jumpToPage(idx + 1)}
+                  oncontextmenu={(e) => handleThumbnailContextMenu(e, p, idx)}
+                  role="button"
+                  tabindex="0"
+                  onkeydown={(e) => { if (e.key === 'Enter') jumpToPage(idx + 1); }}
+                  class="flex flex-col items-center cursor-pointer group select-none"
+                >
+                  <div class={`relative w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${isSelected ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
+                    {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
+                      <img src={pageRenderUrl(activeTab.id, p.nodeId, 320, p.rotation)} alt={`${idx + 1}페이지`} class="w-full h-full object-contain" loading="lazy" />
+                    {:else}
+                      <div class="w-full h-full flex items-center justify-center text-xs text-slate-400">Page {idx + 1}</div>
+                    {/if}
+                    {#if isSelected && effectiveSelectedNodeIds.length > 1}
+                      <span class="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-ez-red text-white text-xs font-black flex items-center justify-center shadow">✓</span>
+                    {/if}
+                  </div>
+                  <div class="mt-2 flex items-center gap-1.5 text-xs text-slate-200">
+                    <span class={`px-2 py-0.5 rounded-sm font-bold ${isSelected ? 'bg-ez-red text-white' : 'bg-white/10'}`}>{idx + 1}</span>
+                    <span class="truncate max-w-[140px] opacity-80">{p.sourceName}</span>
+                  </div>
                 </div>
-              </div>
-            {/each}
+              {/each}
+            </div>
           </div>
 
         {:else if settings.continuousScroll}
@@ -4305,6 +4676,241 @@
               번호 다시 수정
             </button>
           </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Right-Click Page Context Menu (Move, Delete, Rotate, Duplicate for Single or Multi-Selected Pages) -->
+    {#if pageContextMenu && activeTab}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="fixed inset-0 z-40"
+        onmousedown={() => (pageContextMenu = null)}
+        oncontextmenu={(e) => {
+          e.preventDefault();
+          pageContextMenu = null;
+        }}
+      ></div>
+      <div
+        class="fixed z-50 w-[224px] bg-white rounded-lg shadow-2xl border border-slate-300 py-1 text-xs text-slate-800 select-none"
+        style={`left: ${pageContextMenu.x}px; top: ${pageContextMenu.y}px;`}
+        onmousedown={(e) => e.stopPropagation()}
+        role="menu"
+        aria-label="페이지 작업 메뉴"
+        tabindex="-1"
+      >
+        <div class="px-3 py-1.5 bg-[#F4F5F7] border-b border-ez-line flex items-center justify-between gap-2 text-[11px]">
+          <span class="font-bold text-slate-800 truncate">{formatSelectedPagesLabel(selectedPageIndices)}</span>
+          <span class="text-slate-400 tabular-nums shrink-0">/ {activeTab.pages.length}p</span>
+        </div>
+
+        <button
+          type="button"
+          disabled={activeTab.pages.length < 2 || effectiveSelectedNodeIds.length >= activeTab.pages.length}
+          onclick={() => openMovePagesModal(effectiveSelectedNodeIds)}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 font-semibold text-slate-800 disabled:opacity-40 disabled:hover:bg-transparent"
+          role="menuitem"
+        >
+          <span>⇄ 지정 페이지로 이동...</span>
+        </button>
+        <button
+          type="button"
+          disabled={!canMoveSelectionToStart}
+          onclick={() => void movePagesToTargetIndex(effectiveSelectedNodeIds, 0)}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700 disabled:opacity-40 disabled:hover:bg-transparent"
+          role="menuitem"
+        >
+          <span>⤒ 맨 앞으로 이동</span><span class="text-[10px] text-slate-400">1p</span>
+        </button>
+        <button
+          type="button"
+          disabled={!canMoveSelectionUp}
+          onclick={() => void movePagesToTargetIndex(effectiveSelectedNodeIds, Math.max(0, selectedPageIndices[0] - 1))}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700 disabled:opacity-40 disabled:hover:bg-transparent"
+          role="menuitem"
+        >
+          <span>↑ 앞으로 한 칸 이동</span>
+        </button>
+        <button
+          type="button"
+          disabled={!canMoveSelectionDown}
+          onclick={() =>
+            void movePagesToTargetIndex(
+              effectiveSelectedNodeIds,
+              Math.min(activeTab.pages.length, selectedPageIndices[selectedPageIndices.length - 1] + 2),
+            )}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700 disabled:opacity-40 disabled:hover:bg-transparent"
+          role="menuitem"
+        >
+          <span>↓ 뒤로 한 칸 이동</span>
+        </button>
+        <button
+          type="button"
+          disabled={!canMoveSelectionToEnd}
+          onclick={() => void movePagesToTargetIndex(effectiveSelectedNodeIds, activeTab.pages.length)}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700 disabled:opacity-40 disabled:hover:bg-transparent"
+          role="menuitem"
+        >
+          <span>⤓ 맨 뒤로 이동</span><span class="text-[10px] text-slate-400">{activeTab.pages.length}p</span>
+        </button>
+
+        <div class="my-1 border-t border-ez-line"></div>
+
+        <button
+          type="button"
+          onclick={() => void handleRotateSelected(90)}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700"
+          role="menuitem"
+        >
+          <span>↻ 시계 방향 90° 회전</span><span class="text-[10px] text-slate-400">{settings.shortcuts.rotateCw}</span>
+        </button>
+        <button
+          type="button"
+          onclick={() => void handleDuplicateSelected()}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700"
+          role="menuitem"
+        >
+          <span>❐ 페이지 복제</span>
+        </button>
+
+        <div class="my-1 border-t border-ez-line"></div>
+
+        <button
+          type="button"
+          onclick={() => void handleDeleteSelected()}
+          class="w-full px-3 py-1.5 text-left hover:bg-rose-50 flex items-center justify-between gap-2 font-bold text-rose-700"
+          role="menuitem"
+        >
+          <span>🗑 페이지 삭제 ({effectiveSelectedNodeIds.length}p)</span><span class="text-[10px] font-normal text-rose-400">Del</span>
+        </button>
+      </div>
+    {/if}
+
+    <!-- Move Pages Target Position Modal -->
+    {#if movePagesModal && activeTab}
+      <div class="fixed inset-0 z-[65] bg-black/45 backdrop-blur-[1px] flex items-center justify-center p-4">
+        <div
+          class="bg-white rounded-lg max-w-sm w-full shadow-2xl border border-ez-line overflow-hidden text-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="페이지 이동"
+        >
+          <div class="px-4 py-2.5 bg-[#F4F5F7] border-b border-ez-line flex items-center justify-between">
+            <div class="flex items-center gap-2 font-bold text-slate-900 text-sm">
+              <span class="text-ez-red">↕</span>
+              <span>페이지 이동</span>
+              <span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-semibold text-slate-600">
+                {movePagesModal.nodeIds.length}페이지 선택
+              </span>
+            </div>
+            <button
+              type="button"
+              onclick={() => (movePagesModal = null)}
+              class="text-slate-400 hover:text-slate-700 text-base leading-none"
+              title="닫기 (ESC)"
+            >
+              ×
+            </button>
+          </div>
+
+          <form
+            class="p-4 space-y-3"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void submitMovePagesModal();
+            }}
+          >
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                onclick={() => {
+                  if (!movePagesModal) return;
+                  movePagesModal.targetPageVal = 1;
+                  movePagesModal.position = 'before';
+                }}
+                class="flex-1 py-1.5 rounded border border-slate-300 bg-slate-50 hover:bg-ez-soft font-semibold text-slate-700"
+              >
+                ⤒ 맨 앞 (1p 앞)
+              </button>
+              <button
+                type="button"
+                onclick={() => {
+                  if (!movePagesModal || !activeTab) return;
+                  movePagesModal.targetPageVal = activeTab.pages.length;
+                  movePagesModal.position = 'after';
+                }}
+                class="flex-1 py-1.5 rounded border border-slate-300 bg-slate-50 hover:bg-ez-soft font-semibold text-slate-700"
+              >
+                ⤓ 맨 뒤 ({activeTab.pages.length}p 뒤)
+              </button>
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="text-[11px] font-semibold text-slate-600">이동할 기준 페이지 (1 ~ {activeTab.pages.length})</div>
+              <div class="flex items-center gap-2">
+                <input
+                  bind:this={movePagesInputEl}
+                  type="number"
+                  min="1"
+                  max={activeTab.pages.length}
+                  bind:value={movePagesModal.targetPageVal}
+                  class="w-20 h-8 px-2 rounded border border-slate-300 text-center font-bold text-slate-900 tabular-nums focus:outline-none focus:border-ez-red focus:ring-1 focus:ring-ez-red"
+                />
+                <span class="text-slate-600 font-semibold">페이지의</span>
+                <div class="flex-1 grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    onclick={() => {
+                      if (movePagesModal) movePagesModal.position = 'before';
+                    }}
+                    class={`py-1.5 rounded border font-bold transition ${
+                      movePagesModal.position === 'before'
+                        ? 'bg-ez-red border-ez-red text-white'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    앞으로
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => {
+                      if (movePagesModal) movePagesModal.position = 'after';
+                    }}
+                    class={`py-1.5 rounded border font-bold transition ${
+                      movePagesModal.position === 'after'
+                        ? 'bg-ez-red border-ez-red text-white'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    뒤로
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="px-2.5 py-1.5 rounded bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+              선택한 <strong class="text-slate-900">{movePagesModal.nodeIds.length}페이지</strong>를
+              <strong class="text-ez-red">
+                {Math.max(1, Math.min(activeTab.pages.length, Math.floor(Number(movePagesModal.targetPageVal) || 1)))}페이지 {movePagesModal.position === 'before' ? '앞' : '뒤'}
+              </strong>로 이동합니다.
+            </div>
+
+            <div class="pt-1 flex justify-end gap-2">
+              <button
+                type="button"
+                onclick={() => (movePagesModal = null)}
+                class="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                class="px-4 py-1.5 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold"
+              >
+                이동 적용
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     {/if}
