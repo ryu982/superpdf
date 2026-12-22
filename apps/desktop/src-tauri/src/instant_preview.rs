@@ -255,6 +255,7 @@ mod win {
         hwnd: AtomicIsize,
         handed_off: AtomicBool,
         frame: Mutex<Option<RenderedBmp>>,
+        saved_bounds: Mutex<Option<crate::win_platform::SavedWindowState>>,
     }
 
     static SHARED: OnceLock<Arc<PreviewShared>> = OnceLock::new();
@@ -265,6 +266,7 @@ mod win {
                 hwnd: AtomicIsize::new(0),
                 handed_off: AtomicBool::new(false),
                 frame: Mutex::new(None),
+                saved_bounds: Mutex::new(None),
             })
         })
     }
@@ -525,9 +527,13 @@ mod win {
 
     /// Spawns the native Win32 instant preview window on its own lightweight UI thread.
     /// Returns immediately (~1ms) so Tauri/WebView2 can initialize in parallel.
-    pub fn spawn_instant_window(title: &str) {
+    pub fn spawn_instant_window(
+        title: &str,
+        saved: Option<crate::win_platform::SavedWindowState>,
+    ) {
         let title_owned = title.to_string();
         let st = Arc::clone(shared());
+        *st.saved_bounds.lock() = saved;
 
         std::thread::Builder::new()
             .name("superpdf-preview-ui".into())
@@ -559,40 +565,45 @@ mod win {
                 };
                 RegisterClassExW(&wc);
 
-                let dpi = {
-                    let d = GetDpiForSystem();
-                    if d == 0 { 96 } else { d }
-                };
-                let scale = dpi as f32 / 96.0;
-                let mut work = RECT::default();
-                let has_work = SystemParametersInfoW(
-                    SPI_GETWORKAREA,
-                    0,
-                    &mut work as *mut RECT as *mut c_void,
-                    0,
-                ) != 0;
-
-                let mut rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: (1360.0 * scale).round() as i32,
-                    bottom: (880.0 * scale).round() as i32,
-                };
-                AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi);
-                let mut win_w = rect.right - rect.left;
-                let mut win_h = rect.bottom - rect.top;
-
-                let (x, y) = if has_work {
-                    let work_w = (work.right - work.left).max(640);
-                    let work_h = (work.bottom - work.top).max(480);
-                    win_w = win_w.min(work_w);
-                    win_h = win_h.min(work_h);
-                    (
-                        work.left + (work_w - win_w) / 2,
-                        work.top + (work_h - win_h) / 2,
-                    )
+                let (x, y, win_w, win_h, start_maximized) = if let Some(s) = saved {
+                    (s.x, s.y, s.width, s.height, s.maximized)
                 } else {
-                    (80, 50)
+                    let dpi = {
+                        let d = GetDpiForSystem();
+                        if d == 0 { 96 } else { d }
+                    };
+                    let scale = dpi as f32 / 96.0;
+                    let mut work = RECT::default();
+                    let has_work = SystemParametersInfoW(
+                        SPI_GETWORKAREA,
+                        0,
+                        &mut work as *mut RECT as *mut c_void,
+                        0,
+                    ) != 0;
+
+                    let mut rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: (1360.0 * scale).round() as i32,
+                        bottom: (880.0 * scale).round() as i32,
+                    };
+                    AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi);
+                    let mut w = rect.right - rect.left;
+                    let mut h = rect.bottom - rect.top;
+
+                    let (px, py) = if has_work {
+                        let work_w = (work.right - work.left).max(640);
+                        let work_h = (work.bottom - work.top).max(480);
+                        w = w.min(work_w);
+                        h = h.min(work_h);
+                        (
+                            work.left + (work_w - w) / 2,
+                            work.top + (work_h - h) / 2,
+                        )
+                    } else {
+                        (80, 50)
+                    };
+                    (px, py, w, h, false)
                 };
 
                 let title_w = to_wide(&title_owned);
@@ -622,7 +633,14 @@ mod win {
                 }
 
                 st.hwnd.store(hwnd, Ordering::SeqCst);
-                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(
+                    hwnd,
+                    if start_maximized {
+                        SW_SHOWMAXIMIZED
+                    } else {
+                        SW_SHOW
+                    },
+                );
                 UpdateWindow(hwnd);
 
                 // If the pre-loader already finished before CreateWindowExW returned, paint right away!
@@ -677,6 +695,9 @@ mod win {
 
             if tauri_hwnd != 0 {
                 if maximized {
+                    if let Some(sb) = *st.saved_bounds.lock() {
+                        crate::win_platform::apply_saved_window_bounds(tauri_hwnd, sb);
+                    }
                     ShowWindow(tauri_hwnd, SW_SHOWMAXIMIZED);
                 } else if has_rect {
                     // Place Tauri window directly BEHIND preview_hwnd and make it visible so WebView2
@@ -719,7 +740,11 @@ mod win {
 #[cfg(not(target_os = "windows"))]
 mod win {
     use superpdf_core::RenderedBmp;
-    pub fn spawn_instant_window(_title: &str) {}
+    pub fn spawn_instant_window(
+        _title: &str,
+        _saved: Option<crate::win_platform::SavedWindowState>,
+    ) {
+    }
     pub fn set_page_frame(_bmp: RenderedBmp) {}
     pub fn handoff_to_tauri_window(_tauri_hwnd: isize) {}
     pub fn is_active() -> bool {

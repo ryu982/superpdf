@@ -755,9 +755,331 @@ pub fn reveal_file_in_explorer(_path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+// =========================================================================
+// Persistent Last-Window Size / Position / Maximized State (Multi-Monitor Safe)
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedWindowState {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+impl SavedWindowState {
+    pub fn is_valid(&self) -> bool {
+        self.width >= 320
+            && self.height >= 240
+            && self.width <= 16_384
+            && self.height <= 16_384
+            && self.x > -30_000
+            && self.y > -30_000
+            && self.x < 30_000
+            && self.y < 30_000
+    }
+}
+
+pub fn window_state_file_path(base_dir: &std::path::Path) -> PathBuf {
+    base_dir.join("window_state.json")
+}
+
+pub fn read_window_state_from_path(path: &std::path::Path) -> Option<SavedWindowState> {
+    let raw = std::fs::read(path).ok()?;
+    let st: SavedWindowState = serde_json::from_slice(&raw).ok()?;
+    if st.is_valid() {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+pub fn write_window_state_to_path(
+    path: &std::path::Path,
+    state: &SavedWindowState,
+) -> std::io::Result<()> {
+    if !state.is_valid() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(state)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &json)?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::write(path, &json);
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod win_bounds {
+    use super::SavedWindowState;
+
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const WPF_RESTORETOMAXIMIZED: u32 = 0x0002;
+    const SW_SHOWMAXIMIZED: i32 = 3;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct WINDOWPLACEMENT {
+        length: u32,
+        flags: u32,
+        show_cmd: u32,
+        pt_min_position: POINT,
+        pt_max_position: POINT,
+        rc_normal_position: RECT,
+    }
+
+    #[repr(C)]
+    struct MONITORINFO {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsZoomed(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut RECT) -> i32;
+        fn GetWindowPlacement(hwnd: isize, lpwndpl: *mut WINDOWPLACEMENT) -> i32;
+        fn MonitorFromRect(lprc: *const RECT, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MONITORINFO) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    }
+
+    pub fn capture_hwnd_window_state(hwnd: isize) -> Option<SavedWindowState> {
+        if hwnd == 0 {
+            return None;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+                return None;
+            }
+            let zoomed = IsZoomed(hwnd) != 0;
+            let iconic = IsIconic(hwnd) != 0;
+
+            if !zoomed && !iconic {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r) == 0 {
+                    return None;
+                }
+                let st = SavedWindowState {
+                    x: r.left,
+                    y: r.top,
+                    width: r.right - r.left,
+                    height: r.bottom - r.top,
+                    maximized: false,
+                };
+                return st.is_valid().then_some(st);
+            }
+
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) == 0 {
+                return None;
+            }
+            let nr = wp.rc_normal_position;
+            let mut dx = 0i32;
+            let mut dy = 0i32;
+            let hmon = MonitorFromRect(&nr, MONITOR_DEFAULTTONEAREST);
+            if hmon != 0 {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cb_size = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    dx = mi.rc_work.left - mi.rc_monitor.left;
+                    dy = mi.rc_work.top - mi.rc_monitor.top;
+                }
+            }
+            let st = SavedWindowState {
+                x: nr.left + dx,
+                y: nr.top + dy,
+                width: nr.right - nr.left,
+                height: nr.bottom - nr.top,
+                maximized: zoomed || (wp.flags & WPF_RESTORETOMAXIMIZED) != 0,
+            };
+            st.is_valid().then_some(st)
+        }
+    }
+
+    pub fn clamp_window_state_to_monitor(state: SavedWindowState) -> SavedWindowState {
+        unsafe {
+            let r = RECT {
+                left: state.x,
+                top: state.y,
+                right: state.x.saturating_add(state.width),
+                bottom: state.y.saturating_add(state.height),
+            };
+            let hmon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+            if hmon == 0 {
+                return state;
+            }
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cb_size = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) == 0 {
+                return state;
+            }
+            let work = mi.rc_work;
+            let work_w = (work.right - work.left).max(640);
+            let work_h = (work.bottom - work.top).max(480);
+            let w = state.width.clamp(480, work_w);
+            let h = state.height.clamp(360, work_h);
+            let max_x = (work.right - w).max(work.left);
+            let max_y = (work.bottom - h).max(work.top);
+            let x = state.x.clamp(work.left, max_x);
+            let y = state.y.clamp(work.top, max_y);
+            SavedWindowState {
+                x,
+                y,
+                width: w,
+                height: h,
+                maximized: state.maximized,
+            }
+        }
+    }
+
+    pub fn apply_saved_window_bounds(hwnd: isize, state: SavedWindowState) {
+        if hwnd == 0 || !state.is_valid() {
+            return;
+        }
+        let clamped = clamp_window_state_to_monitor(state);
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    clamped.x,
+                    clamped.y,
+                    clamped.width,
+                    clamped.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub fn show_hwnd_maximized(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn save_window_state_for_hwnd(hwnd: isize, base_dir: &std::path::Path) {
+    if let Some(st) = win_bounds::capture_hwnd_window_state(hwnd) {
+        let _ = write_window_state_to_path(&window_state_file_path(base_dir), &st);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn save_window_state_for_hwnd(_hwnd: isize, _base_dir: &std::path::Path) {}
+
+#[cfg(target_os = "windows")]
+pub fn load_saved_window_state(base_dir: &std::path::Path) -> Option<SavedWindowState> {
+    let st = read_window_state_from_path(&window_state_file_path(base_dir))?;
+    Some(win_bounds::clamp_window_state_to_monitor(st))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn load_saved_window_state(base_dir: &std::path::Path) -> Option<SavedWindowState> {
+    read_window_state_from_path(&window_state_file_path(base_dir))
+}
+
+#[cfg(target_os = "windows")]
+pub fn apply_saved_window_bounds(hwnd: isize, state: SavedWindowState) {
+    win_bounds::apply_saved_window_bounds(hwnd, state);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_saved_window_bounds(_hwnd: isize, _state: SavedWindowState) {}
+
+#[cfg(target_os = "windows")]
+pub fn show_hwnd_maximized(hwnd: isize) {
+    win_bounds::show_hwnd_maximized(hwnd);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn show_hwnd_maximized(_hwnd: isize) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_saved_window_state_roundtrip_and_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "superpdf_winstate_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = window_state_file_path(&dir);
+
+        let valid = SavedWindowState {
+            x: 140,
+            y: 90,
+            width: 1180,
+            height: 780,
+            maximized: true,
+        };
+        write_window_state_to_path(&path, &valid).unwrap();
+        let loaded = read_window_state_from_path(&path).expect("should read valid window state");
+        assert_eq!(loaded, valid);
+
+        // Invalid/minimized bogus coordinates must be rejected and must not overwrite valid state
+        let bogus = SavedWindowState {
+            x: -32000,
+            y: -32000,
+            width: 160,
+            height: 28,
+            maximized: false,
+        };
+        assert!(!bogus.is_valid());
+        write_window_state_to_path(&path, &bogus).unwrap();
+        assert_eq!(read_window_state_from_path(&path), Some(valid));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

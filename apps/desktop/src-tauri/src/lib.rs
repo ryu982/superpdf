@@ -844,8 +844,24 @@ fn reveal_image_in_explorer(
     win_platform::reveal_file_in_explorer(&img_path)
 }
 
+fn persist_main_window_state(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let hwnd = state.main_hwnd.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    let base_dir = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| resolve_local_data_dir());
+    win_platform::save_window_state_for_hwnd(hwnd, &base_dir);
+}
+
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
+    persist_main_window_state(&app);
     apply_silent_staged_update_on_exit(&app);
     app.exit(0);
 }
@@ -1029,9 +1045,11 @@ fn apply_staged_update_now(app: tauri::AppHandle, relaunch: bool) -> Result<bool
         return Ok(false);
     };
     if relaunch {
-        let open_files = collect_open_relaunch_files(&app);
+        persist_main_window_state(&app);
+    let open_files = collect_open_relaunch_files(&app);
         updater::save_relaunch_args(&open_files);
     }
+    persist_main_window_state(&app);
     win_platform::disable_single_instance_handoff();
     updater::launch_update_applier(
         &staged.asset_path,
@@ -1051,6 +1069,7 @@ async fn download_and_apply_update(
     asset_name: String,
     install_kind: String,
 ) -> Result<String, String> {
+    persist_main_window_state(&app);
     let open_files = collect_open_relaunch_files(&app);
     let cached_staged = app
         .try_state::<AppState>()
@@ -1265,6 +1284,9 @@ pub fn run() {
         .collect();
     let use_instant_preview = !fast_cli_files.is_empty();
 
+    let early_base_dir = resolve_local_data_dir();
+    let saved_window_state = win_platform::load_saved_window_state(&early_base_dir);
+
     if use_instant_preview {
         let win_title = fast_cli_files
             .last()
@@ -1272,10 +1294,9 @@ pub fn run() {
             .and_then(|s| s.to_str())
             .map(|n| format!("{n} — SuperPDF"))
             .unwrap_or_else(|| "SuperPDF — 초경량 PDF 편집기 · 퀵 뷰어".into());
-        instant_preview::spawn_instant_window(&win_title);
+        instant_preview::spawn_instant_window(&win_title, saved_window_state);
     }
 
-    let early_base_dir = resolve_local_data_dir();
     let early_fast_files = fast_cli_files.clone();
     let early_boot_handle = std::thread::Builder::new()
         .name("superpdf-early-boot".into())
@@ -1508,8 +1529,25 @@ pub fn run() {
                     }
                 });
             } else if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
+                let restore_state = saved_window_state.or_else(|| {
+                    let base_dir = app
+                        .path()
+                        .app_local_data_dir()
+                        .unwrap_or_else(|_| resolve_local_data_dir());
+                    win_platform::load_saved_window_state(&base_dir)
+                });
+                if let Some(st) = restore_state {
+                    win_platform::apply_saved_window_bounds(main_hwnd, st);
+                    if st.maximized {
+                        win_platform::show_hwnd_maximized(main_hwnd);
+                    } else {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                    }
+                } else {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                }
                 let _ = win.set_focus();
                 win_platform::bring_hwnd_to_foreground(main_hwnd);
             }
@@ -1592,6 +1630,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app_handle = window.app_handle();
+                persist_main_window_state(app_handle);
                 let has_dirty = app_handle
                     .try_state::<AppState>()
                     .map(|st| st.session.lock().has_unsaved_changes())
@@ -1721,6 +1760,7 @@ pub fn run() {
                 event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
+                persist_main_window_state(app_handle);
                 apply_silent_staged_update_on_exit(app_handle);
             }
         });
