@@ -1,4 +1,5 @@
 mod instant_preview;
+mod update_ui;
 mod updater;
 mod win_platform;
 
@@ -201,11 +202,13 @@ fn apply_silent_staged_update_on_exit(app: &tauri::AppHandle) {
         });
 
     if let Some(staged) = maybe_staged {
+        win_platform::disable_single_instance_handoff();
         let _ = updater::launch_update_applier(
             &staged.asset_path,
             &staged.install_kind,
             true,
             false,
+            &staged.version,
         );
     }
 }
@@ -994,7 +997,14 @@ fn apply_staged_update_now(app: tauri::AppHandle, relaunch: bool) -> Result<bool
         let open_files = collect_open_relaunch_files(&app);
         updater::save_relaunch_args(&open_files);
     }
-    updater::launch_update_applier(&staged.asset_path, &staged.install_kind, true, relaunch)?;
+    win_platform::disable_single_instance_handoff();
+    updater::launch_update_applier(
+        &staged.asset_path,
+        &staged.install_kind,
+        true,
+        relaunch,
+        &staged.version,
+    )?;
     schedule_fast_exit_for_update(app, 200);
     Ok(true)
 }
@@ -1037,8 +1047,15 @@ async fn download_and_apply_update(
                 message: "준비된 업데이트를 즉시 적용하고 다시 실행합니다...".into(),
             },
         );
+        win_platform::disable_single_instance_handoff();
         updater::save_relaunch_args(&open_files);
-        updater::launch_update_applier(&staged.asset_path, &staged.install_kind, true, true)?;
+        updater::launch_update_applier(
+            &staged.asset_path,
+            &staged.install_kind,
+            true,
+            true,
+            &staged.version,
+        )?;
         staged.asset_path
     } else {
         let app_clone = app.clone();
@@ -1092,8 +1109,9 @@ async fn download_and_apply_update(
                 },
             );
 
+            win_platform::disable_single_instance_handoff();
             updater::save_relaunch_args(&relaunch_files);
-            updater::launch_update_applier(&path, &kind_clone, true, true)?;
+            updater::launch_update_applier(&path, &kind_clone, true, true, "")?;
             Ok::<PathBuf, String>(path)
         })
         .await
@@ -1143,8 +1161,23 @@ async fn render_page_png_base64(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 0. Native Win32 Update Applier Mode (`SuperPDF_Updater_<pid>.exe --apply-update-job <job.json>`):
+    //    Runs at T=1ms with a native Win32 progress bar window (ZERO PowerShell / ZERO WebView2)!
+    {
+        let mut raw_args = std::env::args_os().skip(1);
+        while let Some(arg) = raw_args.next() {
+            if arg == "--apply-update-job" {
+                if let Some(job_path) = raw_args.next() {
+                    updater::run_native_update_applier(Path::new(&job_path));
+                }
+                return;
+            }
+        }
+    }
+
     // 1. Parse CLI arguments at T=0ms (before Tauri / WebView2 / PDFium even start!)
     let mut allow_new_window = false;
+    let mut is_update_relaunch = false;
     let mut cli_files: Vec<PathBuf> = Vec::new();
     for arg in std::env::args_os().skip(1) {
         if arg == "--new-window" {
@@ -1152,12 +1185,20 @@ pub fn run() {
             continue;
         }
         if arg == "--relaunch-focus" {
+            is_update_relaunch = true;
             continue;
         }
         let p = PathBuf::from(&arg);
         if p.is_file() {
             cli_files.push(p);
         }
+    }
+
+    // 1.5. If a native update applier is ALREADY running right now (e.g. user clicked SuperPDF
+    //      immediately after closing it while WebView2 was still tearing down), hand off to the
+    //      active applier BEFORE touching the dying process's single-instance Named Pipe!
+    if !is_update_relaunch && updater::try_handoff_to_active_applier(&cli_files) {
+        return;
     }
 
     // 2. Ultra-fast (< 0.5ms) Win32 Named Pipe Single-Instance handoff:
@@ -1168,8 +1209,10 @@ pub fn run() {
 
     // 2.5. Zero-click submarine patch on restart:
     //      If a verified newer update was pre-staged in background (or an exit applier is mid-flight),
-    //      apply it silently right now without clicking any badge and auto-relaunch with `cli_files`!
-    if updater::try_apply_pending_update_on_startup(&cli_files) {
+    //      apply it via native progress UI and auto-relaunch with `cli_files`!
+    if is_update_relaunch {
+        updater::cleanup_obsolete_updater_artifacts_delayed();
+    } else if updater::try_apply_pending_update_on_startup(&cli_files) {
         return;
     }
 

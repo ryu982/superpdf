@@ -90,7 +90,7 @@
     open = $bindable(false),
     settings = $bindable<AppSettings>(),
     capabilities,
-    appVersion = '0.3.11',
+    appVersion = '0.3.12',
     availableUpdate = null,
     stagedUpdate = null,
     onCheckUpdates,
@@ -616,7 +616,7 @@
                   <div>
                     <div class="font-semibold text-slate-800">무음 자동 업데이트 (잠수함 패치)</div>
                     <div class="text-[11px] text-slate-500">
-                      팝업이나 설치 창 없이 백그라운드로 새 버전을 미리 내려받아 두고, 프로그램을 닫을 때 자동으로 교체합니다.
+                      백그라운드로 새 버전을 미리 내려받아 두고, 프로그램 종료 또는 재시작 시 전용 진행률 창(프로그레스바)을 띄워 설치·버전 검증을 완료합니다.
                     </div>
                   </div>
                 </label>

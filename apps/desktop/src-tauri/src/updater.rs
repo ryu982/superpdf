@@ -164,6 +164,46 @@ fn cleanup_obsolete_staged_files(keep_asset: Option<&Path>) {
     }
 }
 
+pub fn cleanup_obsolete_updater_artifacts_delayed() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        cleanup_obsolete_updater_artifacts();
+    });
+}
+
+fn cleanup_obsolete_updater_artifacts() {
+    if is_update_applier_running() {
+        return;
+    }
+    let dir = update_root_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let my_exe_norm = std::env::current_exe()
+        .ok()
+        .map(|p| normalize_win_path(&p.to_string_lossy()));
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_old_helper = (lower.starts_with("superpdf_updater_") && lower.ends_with(".exe"))
+            || (lower.starts_with("update_job_") && lower.ends_with(".json"))
+            || (lower.starts_with("apply_superpdf_update_") && lower.ends_with(".ps1"));
+        if !is_old_helper {
+            continue;
+        }
+        if my_exe_norm.as_deref() == Some(normalize_win_path(&p.to_string_lossy()).as_str()) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn is_update_applier_running() -> bool {
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -229,6 +269,30 @@ pub fn load_ready_pending_update_for_current_exe() -> Option<StagedUpdate> {
     })
 }
 
+/// Checks whether a native update applier is already running right now.
+/// If so, persists `cli_files` into `relaunch_args.json` so the applier automatically opens
+/// the new version with those files on completion, focuses the progress window, and returns `true`.
+/// Must be called BEFORE single-instance Named Pipe handoff so a re-click during shutdown never
+/// forwards to a dying old process!
+pub fn try_handoff_to_active_applier(cli_files: &[PathBuf]) -> bool {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cli_files;
+        return false;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if is_update_applier_running() {
+            append_updater_log("startup: applier active -> wrote relaunch_args, focusing progress UI");
+            write_relaunch_args_to(&relaunch_args_path(), cli_files);
+            let _ = crate::update_ui::bring_existing_progress_window_to_front();
+            return true;
+        }
+        false
+    }
+}
+
 /// Zero-click startup submarine patch:
 /// Called right after single-instance handoff in `run()` (before WebView2/PDFium boot).
 /// - If a newer verified update is already staged on disk for this executable:
@@ -247,8 +311,16 @@ pub fn try_apply_pending_update_on_startup(cli_files: &[PathBuf]) -> bool {
 
     #[cfg(target_os = "windows")]
     {
+        // Case A: An applier is ALREADY running right now (e.g., user closed app and immediately
+        // re-opened it while the progress bar is installing). Request relaunch, bring the progress
+        // bar to front, and exit cleanly without racing NSIS/file locks!
+        if try_handoff_to_active_applier(cli_files) {
+            return true;
+        }
+
         let manifest_path = pending_manifest_path();
         let Some(mut manifest) = load_pending_manifest(&manifest_path) else {
+            cleanup_obsolete_updater_artifacts();
             return false;
         };
 
@@ -260,12 +332,13 @@ pub fn try_apply_pending_update_on_startup(cli_files: &[PathBuf]) -> bool {
             return false;
         }
 
-        // Update already applied! Clean up obsolete staged files & manifest.
+        // Update already applied! Clean up obsolete staged files, manifest, and helper binaries.
         if !is_newer_version(CURRENT_VERSION, &manifest.version) {
             let _ = std::fs::remove_file(&manifest_path);
             let _ = std::fs::remove_file(&manifest.asset_path);
             let _ = std::fs::remove_file(relaunch_args_path());
             cleanup_obsolete_staged_files(None);
+            cleanup_obsolete_updater_artifacts();
             return false;
         }
 
@@ -279,14 +352,7 @@ pub fn try_apply_pending_update_on_startup(cli_files: &[PathBuf]) -> bool {
             return false;
         }
 
-        // Case A: An exit applier from moments ago is already patching -> request relaunch & exit fast!
-        if is_update_applier_running() {
-            append_updater_log("startup: exit applier active -> wrote relaunch_args and exiting");
-            write_relaunch_args_to(&relaunch_args_path(), cli_files);
-            return true;
-        }
-
-        // Case B: Anti-loop guard (never stall boot if AV/policy blocks patching repeatedly)
+        // Case B: Anti-loop guard (never stall boot forever if AV/policy blocks patching repeatedly)
         let now = now_epoch_secs();
         if manifest.attempt_count >= MAX_STARTUP_APPLY_ATTEMPTS
             && now.saturating_sub(manifest.last_attempt_epoch) < STARTUP_APPLY_COOLDOWN_SECS
@@ -302,11 +368,17 @@ pub fn try_apply_pending_update_on_startup(cli_files: &[PathBuf]) -> bool {
         save_pending_manifest(&manifest_path, &manifest);
 
         append_updater_log(&format!(
-            "startup: launching zero-click applier for v{} ({})",
+            "startup: launching native progress applier for v{} ({})",
             manifest.version, manifest.install_kind
         ));
         write_relaunch_args_to(&relaunch_args_path(), cli_files);
-        match launch_update_applier(&asset_path, &manifest.install_kind, true, true) {
+        match launch_update_applier(
+            &asset_path,
+            &manifest.install_kind,
+            true,
+            true,
+            &manifest.version,
+        ) {
             Ok(()) => true,
             Err(err) => {
                 append_updater_log(&format!("startup: launch_update_applier failed: {err}"));
@@ -707,307 +779,950 @@ where
     })
 }
 
-#[cfg(target_os = "windows")]
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
+// =========================================================================
+// Native Rust Win32 Update Applier (Zero PowerShell, Instant Progress UI,
+// Multi-Retry NSIS/MSI/Portable Engine, Real PE Version Verification)
+// =========================================================================
 
-#[cfg(target_os = "windows")]
-fn write_utf8_bom_file(path: &Path, content: &str) -> Result<(), String> {
-    let mut bytes = Vec::with_capacity(3 + content.len());
-    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-    bytes.extend_from_slice(content.as_bytes());
-    std::fs::write(path, bytes).map_err(|e| format!("업데이트 스크립트 저장 실패: {e}"))
-}
-
-#[cfg(target_os = "windows")]
-fn build_applier_script(
-    current_pid: u32,
-    exe_str: &str,
-    dl_str: &str,
-    pending_str: &str,
-    relaunch_args_str: &str,
-    log_str: &str,
-    install_kind: &str,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateJob {
+    old_pid: u32,
+    target_version: String,
+    target_exe: String,
+    asset_path: String,
+    install_kind: String,
     can_silent: bool,
     relaunch: bool,
-) -> String {
-    let lower_dl = dl_str.to_ascii_lowercase();
-    let relaunch_bool = if relaunch { "$true" } else { "$false" };
+}
 
-    let apply_body = if install_kind == "portable"
-        && lower_dl.ends_with(".exe")
-        && !lower_dl.contains("setup")
-    {
-        r#"        $bakExe = "$targetExe.old"
-        $applied = $false
-        $lastErr = ''
-        for ($try = 0; $try -lt 40; $try++) {
-            try {
-                if (Test-Path -LiteralPath $bakExe) {
-                    Remove-Item -LiteralPath $bakExe -Force -ErrorAction Stop
-                }
-                Move-Item -LiteralPath $targetExe -Destination $bakExe -Force -ErrorAction Stop
-                Copy-Item -LiteralPath $assetPath -Destination $targetExe -Force -ErrorAction Stop
-                $applied = $true
-                break
-            } catch {
-                $lastErr = $_.Exception.Message
-                if ((Test-Path -LiteralPath $bakExe) -and -not (Test-Path -LiteralPath $targetExe)) {
-                    Move-Item -LiteralPath $bakExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
-                }
-                Start-Sleep -Milliseconds 250
+#[cfg(target_os = "windows")]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Reads the real Windows PE `VS_FIXEDFILEINFO` `(major, minor, patch)` version from an `.exe`.
+#[cfg(target_os = "windows")]
+pub fn read_exe_product_version(path: &Path) -> Option<(u64, u64, u64)> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct VsFixedFileInfo {
+        dw_signature: u32,
+        dw_struc_version: u32,
+        dw_file_version_ms: u32,
+        dw_file_version_ls: u32,
+        dw_product_version_ms: u32,
+        dw_product_version_ls: u32,
+        dw_file_flags_mask: u32,
+        dw_file_flags: u32,
+        dw_file_os: u32,
+        dw_file_type: u32,
+        dw_file_subtype: u32,
+        dw_file_date_ms: u32,
+        dw_file_date_ls: u32,
+    }
+
+    #[link(name = "version")]
+    extern "system" {
+        fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(
+            lptstr_filename: *const u16,
+            dw_handle: u32,
+            dw_len: u32,
+            lp_data: *mut c_void,
+        ) -> i32;
+        fn VerQueryValueW(
+            p_block: *const c_void,
+            lp_sub_block: *const u16,
+            lplp_buffer: *mut *const c_void,
+            pu_len: *mut u32,
+        ) -> i32;
+    }
+
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let mut handle = 0u32;
+        let sz = GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle);
+        if sz == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; sz as usize];
+        if GetFileVersionInfoW(wide.as_ptr(), handle, sz, buf.as_mut_ptr() as *mut c_void) == 0 {
+            return None;
+        }
+        let root = to_wide_null("\\");
+        let mut ptr: *const c_void = std::ptr::null();
+        let mut len = 0u32;
+        if VerQueryValueW(
+            buf.as_ptr() as *const c_void,
+            root.as_ptr(),
+            &mut ptr,
+            &mut len,
+        ) == 0
+            || ptr.is_null()
+            || (len as usize) < std::mem::size_of::<VsFixedFileInfo>()
+        {
+            return None;
+        }
+        let info = &*(ptr as *const VsFixedFileInfo);
+        if info.dw_signature != 0xFEEF_04BD {
+            return None;
+        }
+        let (ms, ls) = if info.dw_product_version_ms != 0 || info.dw_product_version_ls != 0 {
+            (info.dw_product_version_ms, info.dw_product_version_ls)
+        } else {
+            (info.dw_file_version_ms, info.dw_file_version_ls)
+        };
+        let major = ((ms >> 16) & 0xFFFF) as u64;
+        let minor = (ms & 0xFFFF) as u64;
+        let patch = ((ls >> 16) & 0xFFFF) as u64;
+        Some((major, minor, patch))
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct OwnedMutex {
+    handle: isize,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for OwnedMutex {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReleaseMutex(h_mutex: isize) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+        if self.handle != 0 {
+            unsafe {
+                let _ = ReleaseMutex(self.handle);
+                let _ = CloseHandle(self.handle);
             }
         }
-        if ($applied) {
-            Write-Log "portable swap succeeded after try=$try"
-            Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
-        } else {
-            Write-Log "portable swap failed: $lastErr"
-        }"#
-    } else if lower_dl.ends_with(".msi") {
-        if can_silent {
-            r#"        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $assetPath, '/qn', '/norestart') -Wait -PassThru
-        $code = if ($proc) { $proc.ExitCode } else { -1 }
-        Write-Log "msi silent upgrade exitCode=$code"
-        if ($code -eq 0 -or $code -eq 3010) {
-            Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
-        }"#
-        } else {
-            r#"        try {
-            Write-Log "launching elevated passive msi installer"
-            $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $assetPath, '/passive', '/norestart') -Verb RunAs -Wait -PassThru -ErrorAction Stop
-            $code = if ($proc) { $proc.ExitCode } else { -1 }
-            Write-Log "msi elevated upgrade exitCode=$code"
-            if ($code -eq 0 -or $code -eq 3010) {
-                Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
-                Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
-            }
-        } catch {
-            Write-Log "msi elevated launch canceled/failed: $($_.Exception.Message)"
-        }"#
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_update_mutex(timeout_ms: u32) -> Option<OwnedMutex> {
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut core::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let wide = to_wide_null(UPDATE_APPLY_MUTEX_NAME);
+    unsafe {
+        let h = CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr());
+        if h == 0 {
+            return None;
         }
-    } else if can_silent {
-        r#"        $proc = Start-Process -FilePath $assetPath -ArgumentList @('/S') -Wait -PassThru
-        $code = if ($proc) { $proc.ExitCode } else { -1 }
-        Write-Log "nsis silent upgrade exitCode=$code"
-        if ($code -eq 0) {
-            $nsisRan = $true
-            Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
-        }"#
-    } else {
-        r#"        try {
-            Write-Log "launching elevated silent nsis installer"
-            $proc = Start-Process -FilePath $assetPath -ArgumentList @('/S', '/UPDATE') -Verb RunAs -Wait -PassThru -ErrorAction Stop
-            $code = if ($proc) { $proc.ExitCode } else { -1 }
-            Write-Log "nsis elevated silent upgrade exitCode=$code"
-            if ($code -eq 0) {
-                $nsisRan = $true
-                Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
-                Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
-            }
-        } catch {
-            Write-Log "nsis elevated silent failed ($($_.Exception.Message)); trying interactive wait"
-            try {
-                $proc2 = Start-Process -FilePath $assetPath -ArgumentList @('/UPDATE') -Wait -PassThru -ErrorAction Stop
-                $code2 = if ($proc2) { $proc2.ExitCode } else { -1 }
-                Write-Log "nsis interactive upgrade exitCode=$code2"
-                if ($code2 -eq 0) {
-                    $nsisRan = $true
-                    Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
-                    Remove-Item -LiteralPath $pendingPath -Force -ErrorAction SilentlyContinue
+        let res = WaitForSingleObject(h, timeout_ms);
+        if res == WAIT_OBJECT_0 || res == WAIT_ABANDONED {
+            Some(OwnedMutex { handle: h })
+        } else {
+            let _ = CloseHandle(h);
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn find_pids_for_exe(target_exe: &Path) -> Vec<u32> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            h_process: isize,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let target_norm = normalize_win_path(&target_exe.to_string_lossy());
+    let my_pid = std::process::id();
+    let mut pids = Vec::new();
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == 0 || snap == INVALID_HANDLE_VALUE {
+            return pids;
+        }
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let pid = entry.th32_process_id;
+                if pid != 0 && pid != my_pid {
+                    let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if hp != 0 {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(hp, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                            let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+                            if normalize_win_path(&path_str) == target_norm {
+                                pids.push(pid);
+                            }
+                        }
+                        let _ = CloseHandle(hp);
+                    }
                 }
-            } catch {
-                Write-Log "nsis interactive launch failed: $($_.Exception.Message)"
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
             }
-        }"#
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_target_processes_exit(old_pid: u32, target_exe: &Path, max_wait_ms: u64) {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    // 1. Wait directly on the parent SuperPDF PID handle first
+    if old_pid != 0 && old_pid != std::process::id() {
+        unsafe {
+            let hp = OpenProcess(SYNCHRONIZE, 0, old_pid);
+            if hp != 0 {
+                let _ = WaitForSingleObject(hp, max_wait_ms.min(8_000) as u32);
+                let _ = CloseHandle(hp);
+            }
+        }
+    }
+
+    // 2. Also wait until NO other process is running from `target_exe`
+    let started = std::time::Instant::now();
+    while started.elapsed().as_millis() < max_wait_ms as u128 {
+        if find_pids_for_exe(target_exe).is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+
+    // 3. Give Windows kernel & Restart Manager 500ms to finish releasing PE file handles
+    std::thread::sleep(std::time::Duration::from_millis(500));
+}
+
+#[cfg(target_os = "windows")]
+fn read_hkcu_install_dir() -> Option<PathBuf> {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut core::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey = to_wide_null(r"Software\cheong\SuperPDF");
+    let mut buf = [0u16; 512];
+    let mut cb = (buf.len() * 2) as u32;
+    unsafe {
+        let rc = RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            std::ptr::null(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut cb,
+        );
+        if rc != 0 || cb < 2 {
+            return None;
+        }
+        let chars = (cb as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..chars])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_relaunch_exe(target_exe: &Path, nsis_ran: bool) -> PathBuf {
+    let mut chosen = target_exe.to_path_buf();
+    let cand_local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|d| d.join("SuperPDF").join("SuperPDF.exe"));
+
+    if nsis_ran || !chosen.exists() {
+        if let Some(reg_dir) = read_hkcu_install_dir() {
+            let reg_exe = reg_dir.join("SuperPDF.exe");
+            if reg_exe.is_file() {
+                chosen = reg_exe;
+            }
+        }
+        if !chosen.exists() {
+            if let Some(ref local) = cand_local {
+                if local.is_file() {
+                    chosen = local.clone();
+                }
+            }
+        } else if nsis_ran
+            && normalize_win_path(&chosen.to_string_lossy()).contains(r"\program files")
+        {
+            if let Some(ref local) = cand_local {
+                if local.is_file() {
+                    chosen = local.clone();
+                }
+            }
+        }
+    }
+    chosen
+}
+
+#[cfg(target_os = "windows")]
+fn run_shell_execute_wait(
+    verb: Option<&str>,
+    file: &Path,
+    params: &str,
+    show_cmd: i32,
+) -> Result<u32, String> {
+    use std::ffi::c_void;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: isize,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: isize,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: isize,
+        dw_hot_key: u32,
+        h_icon_or_monitor: isize,
+        h_process: isize,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let verb_w = verb.map(to_wide_null);
+    let file_w = to_wide_null(&file.to_string_lossy());
+    let params_w = to_wide_null(params);
+    let dir_w = file
+        .parent()
+        .map(|p| to_wide_null(&p.to_string_lossy()));
+
+    unsafe {
+        let mut sei: ShellExecuteInfoW = std::mem::zeroed();
+        sei.cb_size = std::mem::size_of::<ShellExecuteInfoW>() as u32;
+        sei.f_mask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        sei.lp_verb = verb_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        sei.lp_file = file_w.as_ptr();
+        sei.lp_parameters = if params.is_empty() {
+            std::ptr::null()
+        } else {
+            params_w.as_ptr()
+        };
+        sei.lp_directory = dir_w.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+        sei.n_show = show_cmd;
+
+        if ShellExecuteExW(&mut sei) == 0 {
+            let err = GetLastError();
+            return Err(format!("ShellExecuteExW failed (win32={err})"));
+        }
+
+        let mut exit_code = 0u32;
+        if sei.h_process != 0 {
+            let _ = WaitForSingleObject(sei.h_process, INFINITE);
+            let _ = GetExitCodeProcess(sei.h_process, &mut exit_code);
+            let _ = CloseHandle(sei.h_process);
+        }
+        Ok(exit_code)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn consume_relaunch_args_if_present() -> Option<Vec<String>> {
+    let path = relaunch_args_path();
+    if !path.is_file() {
+        return None;
+    }
+    let args = std::fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<RelaunchArgsFile>(&raw).ok())
+        .map(|f| {
+            f.args
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    Some(args)
+}
+
+#[cfg(target_os = "windows")]
+fn verify_installed_exe_version(exe: &Path, expected_ver: Option<(u64, u64, u64)>) -> (bool, Option<(u64, u64, u64)>) {
+    let actual = read_exe_product_version(exe);
+    match (actual, expected_ver) {
+        (Some(act), Some(exp)) if exp > (0, 0, 0) => (act >= exp, Some(act)),
+        (Some(act), _) => (true, Some(act)),
+        (None, _) => (exe.is_file(), None),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn relaunch_target_exe_with_retry(relaunch_exe: &Path, file_args: &[String]) -> bool {
+    let already = find_pids_for_exe(relaunch_exe);
+    if !already.is_empty() {
+        append_updater_log(&format!(
+            "relaunch skipped: already running pid={}",
+            already[0]
+        ));
+        return true;
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    append_updater_log(&format!(
+        "relaunching exe={} (files={})",
+        relaunch_exe.display(),
+        file_args.len()
+    ));
+
+    for attempt in 0..8 {
+        let mut cmd = std::process::Command::new(relaunch_exe);
+        cmd.arg("--relaunch-focus");
+        for arg in file_args {
+            cmd.arg(arg);
+        }
+        if let Some(dir) = relaunch_exe.parent() {
+            cmd.current_dir(dir);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                append_updater_log(&format!(
+                    "relaunched pid={} try={attempt}",
+                    child.id()
+                ));
+                return true;
+            }
+            Err(e) => {
+                append_updater_log(&format!("relaunch try={attempt} failed: {e}"));
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }
+    }
+    append_updater_log("relaunch exhausted all retries");
+    false
+}
+
+/// Executes inside `%TEMP%\SuperPDF_Update\SuperPDF_Updater_<pid>.exe --apply-update-job <job.json>`.
+/// Runs at T=1ms BEFORE WebView2/PDFium initialization, shows a native Win32 progress bar window,
+/// applies the update with retries and PE version verification, and relaunches if requested.
+#[cfg(target_os = "windows")]
+pub fn run_native_update_applier(job_path: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNORMAL: i32 = 1;
+
+    let raw = match std::fs::read(job_path) {
+        Ok(b) => b,
+        Err(e) => {
+            append_updater_log(&format!("applier: failed to read job {}: {e}", job_path.display()));
+            return;
+        }
+    };
+    let _ = std::fs::remove_file(job_path);
+
+    let job: UpdateJob = match serde_json::from_slice(&raw) {
+        Ok(j) => j,
+        Err(e) => {
+            append_updater_log(&format!("applier: invalid job json: {e}"));
+            return;
+        }
     };
 
-    format!(
-        r#"$ErrorActionPreference = 'SilentlyContinue'
-$oldPid = {current_pid}
-$targetExe = {target_q}
-$assetPath = {asset_q}
-$pendingPath = {pending_q}
-$relaunchArgsPath = {relaunch_args_q}
-$logPath = {log_q}
-$relaunchRequested = {relaunch_bool}
-$nsisRan = $false
+    let ver_label = if job.target_version.trim().is_empty() {
+        "새 버전".to_string()
+    } else {
+        format!("v{}", normalize_version(&job.target_version))
+    };
+    let title = format!("SuperPDF {ver_label} 업데이트");
+    let init_footer = if job.relaunch {
+        "설치가 완료되면 SuperPDF가 자동으로 다시 실행됩니다."
+    } else {
+        "설치가 완료되면 이 창이 자동으로 닫힙니다."
+    };
 
-function Write-Log([string]$m) {{
-    try {{
-        $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        Add-Content -LiteralPath $logPath -Value "[$ts][applier][oldPid=$oldPid] $m" -Encoding UTF8 -ErrorAction SilentlyContinue
-    }} catch {{}}
-}}
+    append_updater_log(&format!(
+        "native applier started (oldPid={} ver={} kind={} silent={} relaunch={})",
+        job.old_pid, job.target_version, job.install_kind, job.can_silent, job.relaunch
+    ));
 
-Write-Log "applier started (relaunch=$relaunchRequested)"
-$mutex = New-Object System.Threading.Mutex($false, {mutex_q})
-$acquired = $false
-try {{
-    try {{
-        $acquired = $mutex.WaitOne(25000)
-    }} catch [System.Threading.AbandonedMutexException] {{
-        $acquired = $true
-    }}
-    if (-not $acquired) {{
-        Write-Log "mutex timeout; exiting"
-        exit 0
-    }}
-    Write-Log "mutex acquired"
+    crate::update_ui::run_with_progress_window(
+        &title,
+        "업데이트를 준비하고 있습니다...",
+        init_footer,
+        move |ui| {
+            let Some(mutex_guard) = acquire_update_mutex(25_000) else {
+                append_updater_log("native applier: mutex timeout; exiting");
+                ui.set_error("다른 업데이트 작업이 진행 중입니다", "잠시 후 다시 시도해 주세요.");
+                std::thread::sleep(std::time::Duration::from_millis(1800));
+                return;
+            };
+            let mut mutex_guard = Some(mutex_guard);
+            append_updater_log("native applier: mutex acquired");
 
-    $procBase = [System.IO.Path]::GetFileNameWithoutExtension($targetExe)
-    for ($i = 0; $i -lt 150; $i++) {{
-        $oldAlive = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-        $samePath = @(Get-Process -Name $procBase -ErrorAction SilentlyContinue | Where-Object {{
-            try {{ $_.Path -ieq $targetExe }} catch {{ $false }}
-        }})
-        if (-not $oldAlive -and $samePath.Count -eq 0) {{ break }}
-        Start-Sleep -Milliseconds 100
-    }}
-    Write-Log "target processes exited"
+            let target_exe = PathBuf::from(&job.target_exe);
+            let asset_path = PathBuf::from(&job.asset_path);
+            let lower_dl = job.asset_path.to_ascii_lowercase();
 
-    if (Test-Path -LiteralPath $assetPath) {{
-{apply_body}
-    }} else {{
-        Write-Log "asset already consumed or missing: $assetPath"
-    }}
+            ui.set_progress(
+                16,
+                "기존 SuperPDF 종료 대기 중...",
+                "파일 잠금이 완전히 해제될 때까지 잠시 기다립니다.",
+            );
+            wait_for_target_processes_exit(job.old_pid, &target_exe, 15_000);
+            append_updater_log("native applier: target processes exited");
 
-    $shouldRelaunch = $relaunchRequested
-    $launchArgs = @()
-    if (Test-Path -LiteralPath $relaunchArgsPath) {{
-        $shouldRelaunch = $true
-        try {{
-            $meta = Get-Content -LiteralPath $relaunchArgsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($meta -and $meta.args) {{
-                $launchArgs = @($meta.args | Where-Object {{ $_ -and $_.ToString().Length -gt 0 }})
-            }}
-        }} catch {{}}
-        Remove-Item -LiteralPath $relaunchArgsPath -Force -ErrorAction SilentlyContinue
-    }}
+            let mut applied_ok = false;
+            let mut nsis_ran = false;
+            let mut last_err = String::new();
 
-    $relaunchExe = $targetExe
-    if ($nsisRan -or -not (Test-Path -LiteralPath $relaunchExe)) {{
-        $regDir = $null
-        try {{
-            $regObj = Get-ItemProperty -Path 'HKCU:\Software\cheong\SuperPDF' -ErrorAction SilentlyContinue
-            if ($regObj -and $regObj.'(default)') {{ $regDir = $regObj.'(default)'.ToString() }}
-        }} catch {{}}
-        $candLocal = Join-Path $env:LOCALAPPDATA 'SuperPDF\SuperPDF.exe'
-        if ($regDir -and (Test-Path -LiteralPath (Join-Path $regDir 'SuperPDF.exe'))) {{
-            $relaunchExe = Join-Path $regDir 'SuperPDF.exe'
-        }} elseif ((-not (Test-Path -LiteralPath $relaunchExe)) -and (Test-Path -LiteralPath $candLocal)) {{
-            $relaunchExe = $candLocal
-        }} elseif ($nsisRan -and ($relaunchExe -imatch '\\Program Files') -and (Test-Path -LiteralPath $candLocal)) {{
-            $relaunchExe = $candLocal
-        }}
-    }}
+            if !asset_path.is_file() {
+                append_updater_log(&format!(
+                    "native applier: asset missing or already consumed: {}",
+                    asset_path.display()
+                ));
+                applied_ok = true;
+            } else if job.install_kind == "portable"
+                && lower_dl.ends_with(".exe")
+                && !lower_dl.contains("setup")
+            {
+                // === PORTABLE ATOMIC SWAP ===
+                ui.set_progress(
+                    40,
+                    format!("{ver_label} 실행 파일 교체 중..."),
+                    "새 버전을 안전하게 복사하고 무결성을 검증합니다.",
+                );
+                ui.set_auto_creep(82);
 
-    if ($shouldRelaunch -and (Test-Path -LiteralPath $relaunchExe)) {{
-        $relaunchBase = [System.IO.Path]::GetFileNameWithoutExtension($relaunchExe)
-        $alreadyRunning = @(Get-Process -Name $relaunchBase -ErrorAction SilentlyContinue | Where-Object {{
-            try {{ $_.Path -ieq $relaunchExe }} catch {{ $false }}
-        }})
-        if ($alreadyRunning.Count -gt 0) {{
-            Write-Log "relaunch skipped: already running pid=$($alreadyRunning[0].Id)"
-        }} else {{
-            Start-Sleep -Milliseconds 250
-            $relaunchDir = Split-Path -Parent $relaunchExe
-            $allArgs = @('--relaunch-focus')
-            if ($launchArgs.Count -gt 0) {{
-                $allArgs += @($launchArgs | ForEach-Object {{ '"' + ($_.ToString().Replace('"', '\"')) + '"' }})
-            }}
-            Write-Log "relaunching exe=$relaunchExe (files=$($launchArgs.Count))"
-            $relaunched = $false
-            for ($r = 0; $r -lt 8; $r++) {{
-                try {{
-                    $newProc = Start-Process -FilePath $relaunchExe -ArgumentList $allArgs -WorkingDirectory $relaunchDir -WindowStyle Normal -PassThru -ErrorAction Stop
-                    if ($newProc -and $newProc.Id -gt 0) {{
-                        Write-Log "relaunched pid=$($newProc.Id) try=$r"
-                        $relaunched = $true
-                        break
-                    }}
-                }} catch {{
-                    Write-Log "relaunch try=$r failed: $($_.Exception.Message)"
-                }}
-                Start-Sleep -Milliseconds 400
-            }}
-            if (-not $relaunched) {{
-                Write-Log "relaunch exhausted all retries"
-            }}
-        }}
-    }} elseif ($shouldRelaunch) {{
-        Write-Log "relaunch skipped: target not found ($relaunchExe)"
-    }}
-    Write-Log "applier finished"
-}} finally {{
-    if ($acquired) {{
-        try {{ $mutex.ReleaseMutex() }} catch {{}}
-    }}
-    try {{ $mutex.Dispose() }} catch {{}}
-    if ($PSCommandPath) {{
-        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-    }}
-}}
-"#,
-        current_pid = current_pid,
-        target_q = ps_single_quote(exe_str),
-        asset_q = ps_single_quote(dl_str),
-        pending_q = ps_single_quote(pending_str),
-        relaunch_args_q = ps_single_quote(relaunch_args_str),
-        log_q = ps_single_quote(log_str),
-        relaunch_bool = relaunch_bool,
-        mutex_q = ps_single_quote(UPDATE_APPLY_MUTEX_NAME),
-        apply_body = apply_body,
-    )
+                let expected_size = std::fs::metadata(&asset_path).map(|m| m.len()).unwrap_or(0);
+                let bak_exe = PathBuf::from(format!("{}.old", target_exe.to_string_lossy()));
+
+                for attempt in 0..40 {
+                    if bak_exe.exists() {
+                        if let Err(e) = std::fs::remove_file(&bak_exe) {
+                            last_err = format!("bak remove: {e}");
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            continue;
+                        }
+                    }
+                    if let Err(e) = std::fs::rename(&target_exe, &bak_exe) {
+                        last_err = format!("rename old: {e}");
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        continue;
+                    }
+                    match std::fs::copy(&asset_path, &target_exe) {
+                        Ok(copied) if copied >= 100_000 && (expected_size == 0 || copied == expected_size) => {
+                            let _ = std::fs::remove_file(&bak_exe);
+                            applied_ok = true;
+                            append_updater_log(&format!(
+                                "native applier: portable swap succeeded after try={attempt} ({copied} bytes)"
+                            ));
+                            break;
+                        }
+                        Ok(copied) => {
+                            last_err = format!("size mismatch ({copied} != {expected_size})");
+                            let _ = std::fs::remove_file(&target_exe);
+                            let _ = std::fs::rename(&bak_exe, &target_exe);
+                        }
+                        Err(e) => {
+                            last_err = format!("copy new: {e}");
+                            if bak_exe.exists() && !target_exe.exists() {
+                                let _ = std::fs::rename(&bak_exe, &target_exe);
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                if !applied_ok {
+                    append_updater_log(&format!("native applier: portable swap failed: {last_err}"));
+                }
+            } else if lower_dl.ends_with(".msi") {
+                // === MSI UPGRADE ===
+                ui.set_progress(
+                    35,
+                    format!("{ver_label} MSI 패키지 설치 중..."),
+                    "Windows 설치 프로그램이 업데이트를 적용하고 있습니다.",
+                );
+                ui.set_auto_creep(85);
+
+                let expected_ver = if !job.target_version.trim().is_empty() {
+                    Some(parse_semver_tuple(&job.target_version))
+                } else {
+                    None
+                };
+
+                let params = if job.can_silent {
+                    format!("/i \"{}\" /qn /norestart", asset_path.to_string_lossy())
+                } else {
+                    format!("/i \"{}\" /passive /norestart", asset_path.to_string_lossy())
+                };
+                let verb = if job.can_silent { None } else { Some("runas") };
+                let show = if job.can_silent { SW_HIDE } else { SW_SHOWNORMAL };
+
+                for attempt in 0..3 {
+                    let res = run_shell_execute_wait(verb, Path::new("msiexec.exe"), &params, show);
+                    match res {
+                        Ok(code) => {
+                            append_updater_log(&format!(
+                                "native applier: msi attempt={attempt} exitCode={code}"
+                            ));
+                            if code == 0 || code == 3010 {
+                                let (ver_ok, actual) =
+                                    verify_installed_exe_version(&target_exe, expected_ver);
+                                append_updater_log(&format!(
+                                    "native applier: msi verify ok={ver_ok} actual={actual:?} expected={expected_ver:?}"
+                                ));
+                                applied_ok = ver_ok;
+                                break;
+                            }
+                            last_err = format!("MSI exitCode={code}");
+                            if code == 1618 {
+                                ui.set_progress(
+                                    45,
+                                    "다른 Windows 설치 완료 대기 중...",
+                                    format!("잠시 후 자동으로 재시도합니다 ({}/3)", attempt + 2),
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(2500));
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e.clone();
+                            append_updater_log(&format!("native applier: msi launch err: {e}"));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                // === NSIS INSTALLER UPGRADE (with retry + PE version verify + interactive fallback) ===
+                let expected_ver = read_exe_product_version(&asset_path).or_else(|| {
+                    if !job.target_version.trim().is_empty() {
+                        Some(parse_semver_tuple(&job.target_version))
+                    } else {
+                        None
+                    }
+                });
+
+                ui.set_progress(
+                    32,
+                    format!("{ver_label} 설치 중... 잠시만 기다려 주세요"),
+                    "새 버전 파일을 설치하고 실행 환경을 갱신하고 있습니다.",
+                );
+                ui.set_auto_creep(85);
+
+                if job.can_silent {
+                    let retry_delays_ms = [700u64, 1500, 2500];
+                    for attempt in 0..4 {
+                        if attempt > 0 {
+                            ui.set_progress(
+                                36 + (attempt as u8) * 10,
+                                format!("설치 재시도 중 ({}/4)...", attempt + 1),
+                                "파일 잠금 해제를 확인한 뒤 다시 설치합니다.",
+                            );
+                            ui.set_auto_creep(85);
+                            wait_for_target_processes_exit(0, &target_exe, 4_000);
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                retry_delays_ms[(attempt - 1).min(retry_delays_ms.len() - 1)],
+                            ));
+                        }
+
+                        let status = std::process::Command::new(&asset_path)
+                            .args(["/S", "/UPDATE"])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .status();
+
+                        match status {
+                            Ok(st) => {
+                                let code = st.code().unwrap_or(-1);
+                                append_updater_log(&format!(
+                                    "native applier: nsis silent attempt={attempt} exitCode={code}"
+                                ));
+                                if code == 0 {
+                                    nsis_ran = true;
+                                    let check_exe = resolve_relaunch_exe(&target_exe, true);
+                                    let (ver_ok, actual) =
+                                        verify_installed_exe_version(&check_exe, expected_ver);
+                                    append_updater_log(&format!(
+                                        "native applier: nsis verify exe={} ok={ver_ok} actual={actual:?} expected={expected_ver:?}",
+                                        check_exe.display()
+                                    ));
+                                    if ver_ok {
+                                        applied_ok = true;
+                                        break;
+                                    }
+                                    last_err = format!(
+                                        "설치 후 버전 불일치 (actual={actual:?}, expected={expected_ver:?})"
+                                    );
+                                } else {
+                                    last_err = format!("NSIS exitCode={code}");
+                                }
+                            }
+                            Err(e) => {
+                                last_err = format!("NSIS spawn err: {e}");
+                                append_updater_log(&format!(
+                                    "native applier: nsis silent spawn failed: {e}"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+
+                    // Fallback: if silent install still couldn't succeed, show interactive installer
+                    // instead of silently failing and lying to the user!
+                    if !applied_ok {
+                        append_updater_log(&format!(
+                            "native applier: silent nsis failed ({last_err}); falling back to interactive installer"
+                        ));
+                        ui.set_progress(
+                            60,
+                            "일반 설치 창으로 전환합니다...",
+                            "열리는 설치 창에서 다음을 눌러 업데이트를 완료해 주세요.",
+                        );
+                        if let Ok(code) =
+                            run_shell_execute_wait(None, &asset_path, "/UPDATE", SW_SHOWNORMAL)
+                        {
+                            append_updater_log(&format!(
+                                "native applier: nsis interactive fallback exitCode={code}"
+                            ));
+                            if code == 0 {
+                                nsis_ran = true;
+                                let check_exe = resolve_relaunch_exe(&target_exe, true);
+                                let (ver_ok, actual) =
+                                    verify_installed_exe_version(&check_exe, expected_ver);
+                                append_updater_log(&format!(
+                                    "native applier: nsis interactive verify ok={ver_ok} actual={actual:?}"
+                                ));
+                                applied_ok = ver_ok;
+                            }
+                        }
+                    }
+                } else {
+                    // Non-writable install directory (e.g. Program Files): elevate with UAC + wait
+                    ui.set_progress(
+                        40,
+                        "관리자 권한으로 업데이트 설치 중...",
+                        "권한 확인 창이 나타나면 [예]를 선택해 주세요.",
+                    );
+                    ui.set_auto_creep(85);
+                    match run_shell_execute_wait(Some("runas"), &asset_path, "/S /UPDATE", SW_HIDE)
+                    {
+                        Ok(0) => {
+                            nsis_ran = true;
+                            let check_exe = resolve_relaunch_exe(&target_exe, true);
+                            let (ver_ok, actual) =
+                                verify_installed_exe_version(&check_exe, expected_ver);
+                            append_updater_log(&format!(
+                                "native applier: elevated silent nsis verify ok={ver_ok} actual={actual:?}"
+                            ));
+                            applied_ok = ver_ok;
+                        }
+                        other => {
+                            append_updater_log(&format!(
+                                "native applier: elevated silent nsis result={other:?}; trying interactive"
+                            ));
+                            ui.set_progress(
+                                55,
+                                "일반 설치 창으로 전환합니다...",
+                                "열리는 설치 창에서 업데이트를 완료해 주세요.",
+                            );
+                            if let Ok(0) =
+                                run_shell_execute_wait(None, &asset_path, "/UPDATE", SW_SHOWNORMAL)
+                            {
+                                nsis_ran = true;
+                                let check_exe = resolve_relaunch_exe(&target_exe, true);
+                                let (ver_ok, _) =
+                                    verify_installed_exe_version(&check_exe, expected_ver);
+                                applied_ok = ver_ok;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Check if user requested relaunch (either initially OR by clicking SuperPDF mid-install!)
+            let mut should_relaunch = job.relaunch;
+            let mut launch_args = Vec::new();
+            if let Some(args) = consume_relaunch_args_if_present() {
+                should_relaunch = true;
+                launch_args = args;
+                ui.set_footer("재실행 요청됨 — 설치 완료 즉시 SuperPDF를 실행합니다.");
+            }
+
+            let relaunch_exe = resolve_relaunch_exe(&target_exe, nsis_ran);
+
+            if applied_ok {
+                let _ = std::fs::remove_file(&asset_path);
+                let _ = std::fs::remove_file(pending_manifest_path());
+
+                if should_relaunch && relaunch_exe.is_file() {
+                    ui.set_done(
+                        format!("{ver_label} 업데이트 완료!"),
+                        "새 버전 SuperPDF를 다시 실행하고 있습니다...",
+                    );
+                    // CRITICAL: Release the Named Mutex BEFORE spawning the new SuperPDF so the
+                    // relaunched process never thinks an applier is still active!
+                    drop(mutex_guard.take());
+                    let _ = relaunch_target_exe_with_retry(&relaunch_exe, &launch_args);
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                } else {
+                    ui.set_done(
+                        format!("{ver_label} 업데이트가 완료되었습니다!"),
+                        "다음 실행부터 최신 버전이 바로 적용됩니다.",
+                    );
+                    // Wait briefly so user sees green 100% confirmation; also catch last-moment relaunch!
+                    for _ in 0..8 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        if let Some(late_args) = consume_relaunch_args_if_present() {
+                            if relaunch_exe.is_file() {
+                                ui.set_done(
+                                    format!("{ver_label} 업데이트 완료!"),
+                                    "SuperPDF를 바로 실행합니다...",
+                                );
+                                drop(mutex_guard.take());
+                                let _ = relaunch_target_exe_with_retry(&relaunch_exe, &late_args);
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                            break;
+                        }
+                    }
+                    drop(mutex_guard.take());
+                }
+            } else {
+                append_updater_log(&format!("native applier: FAILED ({last_err})"));
+                ui.set_error(
+                    "업데이트를 자동으로 적용하지 못했습니다",
+                    if last_err.is_empty() {
+                        "잠시 후 다시 시도하거나 GitHub에서 직접 설치해 주세요.".to_string()
+                    } else {
+                        format!("원인: {last_err}")
+                    },
+                );
+                std::thread::sleep(std::time::Duration::from_millis(3200));
+                drop(mutex_guard.take());
+                if should_relaunch && relaunch_exe.is_file() {
+                    let _ = relaunch_target_exe_with_retry(&relaunch_exe, &launch_args);
+                }
+            }
+
+            append_updater_log(&format!(
+                "native applier finished (applied_ok={applied_ok}, relaunched={should_relaunch})"
+            ));
+        },
+    );
 }
 
-/// Spawns `powershell.exe` completely hidden (`CREATE_NO_WINDOW`) WITHOUT `DETACHED_PROCESS`.
-/// IMPORTANT: Combining `DETACHED_PROCESS` with `CREATE_NO_WINDOW` causes Windows PowerShell 5.1
-/// to silently exit with code 0 without executing the `-File` script!
-#[cfg(target_os = "windows")]
-fn spawn_hidden_powershell_file(script_path: &Path) -> std::io::Result<std::process::Child> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(not(target_os = "windows"))]
+pub fn run_native_update_applier(_job_path: &Path) {}
 
-    std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &script_path.to_string_lossy(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
+/// Extracts a semver-like `X.Y.Z` substring from an asset filename if `target_version` is empty.
+fn extract_version_hint(asset_path: &Path, target_version: &str) -> String {
+    let trimmed = normalize_version(target_version);
+    if parse_semver_tuple(&trimmed) > (0, 0, 0) {
+        return trimmed;
+    }
+    if let Some(name) = asset_path.file_name().and_then(|n| n.to_str()) {
+        for part in name.split(['_', '-', ' ']) {
+            let clean = normalize_version(part);
+            if parse_semver_tuple(&clean) > (0, 0, 0) {
+                return clean;
+            }
+        }
+    }
+    String::new()
 }
 
-/// Spawns a detached Windows PowerShell updater script serialized by a named mutex that waits for
-/// SuperPDF processes at `current_exe` to exit, then applies the update:
-/// - `silent = true`: zero UI/wizard (`SuperPDF.exe` in-place atomic swap, NSIS `/S`, or MSI `/qn`)
-///   whenever the current install directory is user-writable.
-/// - `relaunch = true`: automatically relaunches SuperPDF after patching (forwarding any CLI files
-///   captured in `relaunch_args.json`);
-///   `relaunch = false`: silently patches in the background after normal exit, and still relaunches
-///   automatically if the user restarts SuperPDF while the patch is mid-flight!
+/// Spawns a self-copied native Win32 updater helper (`%TEMP%\SuperPDF_Update\SuperPDF_Updater_<pid>.exe`)
+/// with a visible progress bar window (ZERO PowerShell!), serialized by a named mutex:
+/// - Waits cleanly for SuperPDF processes at `current_exe` to exit
+/// - Applies the update with multi-retry + real PE `GetFileVersionInfoW` verification + interactive fallback
+/// - Automatically relaunches SuperPDF if `relaunch = true` or if the user clicks SuperPDF mid-install.
 #[cfg(target_os = "windows")]
 pub fn launch_update_applier(
     downloaded_path: &Path,
     install_kind: &str,
     silent: bool,
     relaunch: bool,
+    target_version: &str,
 ) -> Result<(), String> {
+    use std::process::Stdio;
+
     if APPLIER_LAUNCHED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -1018,42 +1733,57 @@ pub fn launch_update_applier(
     let update_dir = update_root_dir();
     std::fs::create_dir_all(&update_dir)
         .map_err(|e| format!("임시 업데이트 폴더 생성 실패: {e}"))?;
-    let script_path = update_dir.join(format!("apply_superpdf_update_{current_pid}.ps1"));
 
-    let dl_str = downloaded_path.to_string_lossy().to_string();
-    let exe_str = current_exe.to_string_lossy().to_string();
-    let pending_str = pending_manifest_path().to_string_lossy().to_string();
-    let relaunch_args_str = relaunch_args_path().to_string_lossy().to_string();
-    let log_str = updater_log_path().to_string_lossy().to_string();
-    let can_silent = silent && is_current_install_writable();
-
-    let script = build_applier_script(
-        current_pid,
-        &exe_str,
-        &dl_str,
-        &pending_str,
-        &relaunch_args_str,
-        &log_str,
-        install_kind,
-        can_silent,
-        relaunch,
-    );
-
-    if let Err(err) = write_utf8_bom_file(&script_path, &script) {
+    let helper_exe = update_dir.join(format!("SuperPDF_Updater_{current_pid}.exe"));
+    if let Err(e) = std::fs::copy(&current_exe, &helper_exe) {
         APPLIER_LAUNCHED.store(false, Ordering::SeqCst);
-        append_updater_log(&format!("write_script failed: {err}"));
-        return Err(err);
+        append_updater_log(&format!("copy helper exe failed: {e}"));
+        return Err(format!("업데이터 헬퍼 준비 실패: {e}"));
     }
 
-    if let Err(e) = spawn_hidden_powershell_file(&script_path) {
+    let can_silent = silent && is_current_install_writable();
+    let version_hint = extract_version_hint(downloaded_path, target_version);
+    let job = UpdateJob {
+        old_pid: current_pid,
+        target_version: version_hint.clone(),
+        target_exe: current_exe.to_string_lossy().to_string(),
+        asset_path: downloaded_path.to_string_lossy().to_string(),
+        install_kind: install_kind.to_string(),
+        can_silent,
+        relaunch,
+    };
+
+    let job_path = update_dir.join(format!("update_job_{current_pid}.json"));
+    let job_bytes = serde_json::to_vec_pretty(&job)
+        .map_err(|e| format!("업데이트 작업 직렬화 실패: {e}"))?;
+    if let Err(e) = std::fs::write(&job_path, job_bytes) {
         APPLIER_LAUNCHED.store(false, Ordering::SeqCst);
-        append_updater_log(&format!("spawn powershell failed: {e}"));
+        let _ = std::fs::remove_file(&helper_exe);
+        append_updater_log(&format!("write update job failed: {e}"));
+        return Err(format!("업데이트 작업 저장 실패: {e}"));
+    }
+
+    let spawn_res = std::process::Command::new(&helper_exe)
+        .arg("--apply-update-job")
+        .arg(&job_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    if let Err(e) = spawn_res {
+        APPLIER_LAUNCHED.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&job_path);
+        let _ = std::fs::remove_file(&helper_exe);
+        append_updater_log(&format!("spawn native helper failed: {e}"));
         return Err(format!("업데이트 적용 프로세스 실행 실패: {e}"));
     }
 
     append_updater_log(&format!(
-        "spawned hidden applier script={} kind={} can_silent={} relaunch={}",
-        script_path.display(),
+        "spawned native updater helper={} job={} ver={} kind={} can_silent={} relaunch={}",
+        helper_exe.display(),
+        job_path.display(),
+        version_hint,
         install_kind,
         can_silent,
         relaunch
@@ -1067,6 +1797,7 @@ pub fn launch_update_applier(
     _install_kind: &str,
     _silent: bool,
     _relaunch: bool,
+    _target_version: &str,
 ) -> Result<(), String> {
     Err("자동 업데이트 적용은 Windows 환경에서만 지원됩니다.".into())
 }
@@ -1568,64 +2299,48 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn test_applier_script_generation_is_valid_powershell() {
-        for (kind, asset, can_silent, relaunch) in [
-            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64-setup.exe", true, false),
-            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64-setup.exe", true, true),
-            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64-setup.exe", false, true),
-            ("portable", r"C:\Temp\SuperPDF.exe", true, true),
-            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64_ko-KR.msi", true, true),
-            ("installer", r"C:\Temp\SuperPDF_0.3.5_x64_ko-KR.msi", false, true),
-        ] {
-            let script = build_applier_script(
-                4242,
-                r"C:\Users\ryu\AppData\Local\SuperPDF\SuperPDF.exe",
-                asset,
-                r"C:\Temp\pending.json",
-                r"C:\Temp\relaunch_args.json",
-                r"C:\Temp\updater.log",
-                kind,
-                can_silent,
-                relaunch,
-            );
-            assert!(script.contains("Local\\SuperPDF_UpdateApply_Mutex"));
-            assert!(script.contains("$relaunchArgsPath"));
-            assert!(script.contains("$pendingPath"));
-            assert!(script.contains("$relaunchExe"));
-            assert!(script.contains("--relaunch-focus"));
-            assert!(script.contains("Write-Log"));
-            // When user clicked Apply Update (relaunch=true), NEVER suppress relaunch even for non-silent installs
-            if relaunch {
-                assert!(script.contains("$relaunchRequested = $true"));
-                assert!(!script.contains("$relaunchRequested = $false"));
-            }
+    fn test_pe_version_reader_and_update_job_roundtrip() {
+        // Real system binary always has a valid VS_FIXEDFILEINFO
+        let win_exe = Path::new(r"C:\Windows\System32\notepad.exe");
+        if win_exe.is_file() {
+            let ver = read_exe_product_version(win_exe)
+                .expect("notepad.exe should expose valid PE ProductVersion");
+            assert!(ver.0 >= 10, "expected Windows 10+ version, got {ver:?}");
         }
+
+        // Verify extract_version_hint from filename & explicit target_version
+        assert_eq!(
+            extract_version_hint(Path::new(r"C:\Temp\SuperPDF_0.3.12_x64-setup.exe"), ""),
+            "0.3.12"
+        );
+        assert_eq!(
+            extract_version_hint(Path::new(r"C:\Temp\SuperPDF.exe"), "v0.3.12"),
+            "0.3.12"
+        );
+
+        let job = UpdateJob {
+            old_pid: 4242,
+            target_version: "0.3.12".into(),
+            target_exe: r"C:\Users\ryu\AppData\Local\SuperPDF\SuperPDF.exe".into(),
+            asset_path: r"C:\Temp\0.3.12_SuperPDF_0.3.12_x64-setup.exe".into(),
+            install_kind: "installer".into(),
+            can_silent: true,
+            relaunch: true,
+        };
+        let bytes = serde_json::to_vec(&job).unwrap();
+        let back: UpdateJob = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back.old_pid, 4242);
+        assert_eq!(back.target_version, "0.3.12");
+        assert!(back.relaunch);
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn test_hidden_powershell_spawn_actually_executes_script() {
-        let base = std::env::temp_dir().join(format!(
-            "superpdf_ps_exec_test_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::create_dir_all(&base);
-        let marker = base.join("ran_ok.txt");
-        let script = base.join("test_run.ps1");
-        let _ = std::fs::remove_file(&marker);
-        let content = format!(
-            "Set-Content -LiteralPath {} -Value 'SUBMARINE_OK' -Encoding UTF8",
-            ps_single_quote(&marker.to_string_lossy())
-        );
-        write_utf8_bom_file(&script, &content).unwrap();
-
-        let mut child = spawn_hidden_powershell_file(&script).expect("spawn powershell");
-        let status = child.wait().expect("wait powershell");
-        assert!(status.success(), "powershell exited with {status:?}");
-        let got = std::fs::read_to_string(&marker)
-            .expect("marker file MUST exist (proves script actually ran without DETACHED_PROCESS bug)");
-        assert!(got.contains("SUBMARINE_OK"));
-        let _ = std::fs::remove_dir_all(&base);
+    fn test_native_mutex_acquire_and_detection() {
+        let _guard = acquire_update_mutex(1000).expect("should acquire update mutex");
+        // Same thread owns the mutex, drop releases cleanly
+        drop(_guard);
+        assert!(!is_update_applier_running());
     }
 
     #[test]

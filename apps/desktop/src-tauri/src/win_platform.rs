@@ -331,6 +331,15 @@ pub fn bring_hwnd_to_foreground(_hwnd: isize) {}
 // Ultra-Fast Win32 Named Pipe Single-Instance IPC (< 0.5ms handoff!)
 // =========================================================================
 
+static SINGLE_INSTANCE_SHUTTING_DOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Disables accepting new single-instance Named Pipe handoffs once this process
+/// begins shutting down for an update (so re-clicks immediately fall through to the updater).
+pub fn disable_single_instance_handoff() {
+    SINGLE_INSTANCE_SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(target_os = "windows")]
 fn single_instance_pipe_name() -> String {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
@@ -446,7 +455,7 @@ pub fn try_forward_to_existing_instance(paths: &[PathBuf]) -> bool {
     frame.extend_from_slice(&payload);
 
     let mut written: u32 = 0;
-    let ok = unsafe {
+    let write_ok = unsafe {
         WriteFile(
             handle,
             frame.as_ptr(),
@@ -455,24 +464,26 @@ pub fn try_forward_to_existing_instance(paths: &[PathBuf]) -> bool {
             std::ptr::null_mut(),
         ) != 0
     };
-    if ok {
+    let mut acked = false;
+    if write_ok {
         unsafe {
             FlushFileBuffers(handle);
             let mut ack = [0u8; 2];
             let mut read = 0u32;
-            let _ = ReadFile(
+            let read_ok = ReadFile(
                 handle,
                 ack.as_mut_ptr(),
                 ack.len() as u32,
                 &mut read,
                 std::ptr::null_mut(),
-            );
+            ) != 0;
+            acked = read_ok && read == 2 && &ack == b"OK";
         }
     }
     unsafe {
         CloseHandle(handle);
     }
-    ok
+    acked
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -559,7 +570,7 @@ where
                     || GetLastError() == ERROR_PIPE_CONNECTED
             };
 
-            if connected {
+            if connected && !SINGLE_INSTANCE_SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
                 let mut len_buf = [0u8; 4];
                 let mut total_read = 0usize;
                 while total_read < 4 {
