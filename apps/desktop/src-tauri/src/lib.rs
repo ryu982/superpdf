@@ -2,6 +2,7 @@ mod instant_preview;
 mod update_ui;
 mod updater;
 mod win_platform;
+mod win_print;
 
 use base64::Engine;
 use flate2::read::ZlibDecoder;
@@ -1178,6 +1179,97 @@ async fn download_and_apply_update(
 }
 
 #[tauri::command]
+fn list_printers() -> Vec<win_print::PrinterInfo> {
+    win_print::list_windows_printers()
+}
+
+#[tauri::command]
+async fn open_printer_properties(
+    state: State<'_, AppState>,
+    printer_name: String,
+    existing_devmode_b64: Option<String>,
+) -> Result<Option<win_print::PrinterDevModeResult>, String> {
+    let owner_hwnd = state.main_hwnd.load(Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        win_print::open_native_printer_properties(
+            owner_hwnd,
+            &printer_name,
+            existing_devmode_b64.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("프린터 속성 창 오류: {e}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn print_tab(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    page_indices: Vec<usize>,
+    printer_name: String,
+    copies: u32,
+    collate: bool,
+    orientation: String,
+    scale_mode: String,
+    grayscale: bool,
+    duplex: String,
+    devmode_b64: Option<String>,
+    corporate_footer: Option<superpdf_core::CorporateFooter>,
+) -> Result<win_print::PrintReport, String> {
+    if page_indices.is_empty() {
+        return Err("인쇄할 페이지가 없습니다.".into());
+    }
+    let (temp_pdf_path, doc_title, renderer) = {
+        let guard = state.session.lock();
+        let (path, title, _dims) = guard
+            .export_pages_subset_to_temp_pdf(&tab_id, &page_indices, corporate_footer)
+            .map_err(|e| e.to_string())?;
+        (path, title, guard.renderer())
+    };
+
+    let spec = win_print::PrintJobSpec {
+        printer_name,
+        doc_title,
+        copies,
+        collate,
+        orientation,
+        scale_mode,
+        grayscale,
+        duplex,
+        devmode_b64,
+        output_file: None,
+    };
+
+    let app_clone = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let result =
+            win_print::print_pdf_to_windows_printer(&temp_pdf_path, &renderer, &spec, |cur, tot| {
+                let _ = app_clone.emit(
+                    "superpdf://print-progress",
+                    win_print::PrintProgress {
+                        current: cur,
+                        total: tot,
+                        message: if cur == 0 {
+                            format!("인쇄 준비 중... (총 {tot}쪽)")
+                        } else {
+                            format!("프린터로 전송 중... ({cur} / {tot}쪽)")
+                        },
+                    },
+                );
+            });
+        renderer.evict_document(&temp_pdf_path);
+        let _ = std::fs::remove_file(&temp_pdf_path);
+        result
+    })
+    .await
+    .map_err(|e| format!("인쇄 작업 오류: {e}"))?;
+
+    res
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     updater::open_github_url(&url)
 }
@@ -1727,6 +1819,9 @@ pub fn run() {
             paste_copied_page,
             export_tab,
             export_tab_pngs,
+            list_printers,
+            open_printer_properties,
+            print_tab,
             extract_tab_text,
             reverse_pages,
             search_tab_text,

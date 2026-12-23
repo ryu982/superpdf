@@ -3,9 +3,10 @@ use crate::convert::{builtin_doc, ingest_and_convert, win_com};
 use crate::error::{Result, SuperPdfError};
 use crate::history::{HistoryEntry, HistoryManager};
 use crate::model::{
-    format_evidence_label, BookmarkItem, DocumentTab, DropTargetMode, EditLayer,
-    EngineCapabilities, ExportOptions, ExportReport, FileFormat, PageNode, PageRole, PiiMatch,
-    RegisteredStamp, SearchHit, SiblingImageNav, SourceDocument, WorkspaceSnapshot,
+    format_evidence_label, BookmarkItem, CompressionPreset, CorporateFooter, DocumentTab,
+    DropTargetMode, EditLayer, EngineCapabilities, ExportOptions, ExportReport, FileFormat,
+    PageNode, PageRole, PiiMatch, RegisteredStamp, SearchHit, SiblingImageNav, SourceDocument,
+    WorkspaceSnapshot,
 };
 use crate::pdf_ops::{export_tab_to_pdf, extract_tab_text, inspect_pdf, parse_page_range_expr};
 use crate::pii::scan_text_for_pii;
@@ -1353,6 +1354,74 @@ impl WorkspaceSession {
             report.page_count
         ));
         Ok(report)
+    }
+
+    /// Exports ONLY the specified 0-based page indices of `tab_id` into a temporary print-ready PDF
+    /// (preserving all content formats: PDF, Image, HWP, HWPX, DOCX + all overlays, evidence stamps,
+    /// seals, rotations, redactions, and optional corporate footer) WITHOUT mutating `dirty` or `save_path`.
+    pub fn export_pages_subset_to_temp_pdf(
+        &self,
+        tab_id: &str,
+        page_indices: &[usize],
+        corporate_footer: Option<CorporateFooter>,
+    ) -> Result<(PathBuf, String, Vec<(f32, f32)>)> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+
+        let selected_pages: Vec<PageNode> = page_indices
+            .iter()
+            .filter_map(|&idx| tab.pages.get(idx).cloned())
+            .collect();
+        if selected_pages.is_empty() {
+            return Err(SuperPdfError::EmptyDocument);
+        }
+
+        let dims: Vec<(f32, f32)> = selected_pages
+            .iter()
+            .map(|p| {
+                if p.rotation % 180 == 90 {
+                    (p.height_pt.max(1.0), p.width_pt.max(1.0))
+                } else {
+                    (p.width_pt.max(1.0), p.height_pt.max(1.0))
+                }
+            })
+            .collect();
+
+        let temp_tab = DocumentTab {
+            id: tab.id.clone(),
+            title: tab.title.clone(),
+            pages: selected_pages,
+            dirty: false,
+            save_path: None,
+            sibling_image_nav: None,
+        };
+
+        std::fs::create_dir_all(&self.cache_dir)?;
+        let out_path = self
+            .cache_dir
+            .join(format!("print_job_{}.pdf", Uuid::new_v4()));
+
+        let opts = ExportOptions {
+            output_path: out_path.clone(),
+            strip_metadata: false,
+            normalize_a4: false,
+            compression: CompressionPreset::Original,
+            redact_dpi: 300,
+            include_brief: true,
+            corporate_footer,
+        };
+        export_tab_to_pdf(
+            &temp_tab,
+            &self.sources,
+            &opts,
+            &self.renderer,
+            Some(&self.stamps_dir),
+        )?;
+
+        Ok((out_path, tab.title.clone(), dims))
     }
 
     pub fn extract_tab_all_text(&self, tab_id: &str) -> Result<String> {

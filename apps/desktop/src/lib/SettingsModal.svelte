@@ -4,6 +4,7 @@
   export interface ShortcutMap {
     openFile: string;
     savePdf: string;
+    printDoc: string;
     closeTab: string;
     quitApp: string;
     openSettings: string;
@@ -23,6 +24,7 @@
   export const DEFAULT_SHORTCUTS: ShortcutMap = {
     openFile: 'Ctrl+O',
     savePdf: 'Ctrl+S',
+    printDoc: 'Ctrl+P',
     closeTab: 'Ctrl+W',
     quitApp: 'Ctrl+Q',
     openSettings: 'Ctrl+,',
@@ -42,6 +44,7 @@
   export const SHORTCUT_LABELS: Array<{ key: keyof ShortcutMap; label: string }> = [
     { key: 'openFile', label: '파일 열기 (새 탭)' },
     { key: 'savePdf', label: 'PDF 저장' },
+    { key: 'printDoc', label: '문서 인쇄' },
     { key: 'closeTab', label: '현재 탭 닫기' },
     { key: 'quitApp', label: '프로그램 종료' },
     { key: 'openSettings', label: '설정 창 열기' },

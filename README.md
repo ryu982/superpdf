@@ -6,13 +6,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.16/SuperPDF_0.3.16_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.17/SuperPDF_0.3.17_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.16/SuperPDF.exe">무설치 버전 ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.17/SuperPDF.exe">무설치 버전 ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.16/SuperPDF_0.3.16_x64_ko-KR.msi">MSI ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.17/SuperPDF_0.3.17_x64_ko-KR.msi">MSI ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.16">v0.3.16 변경 내역</a>
+  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.17">v0.3.17 변경 내역</a>
 </p>
 
 ## Windows에서 설치나 실행이 차단될 때
@@ -71,7 +71,7 @@
 | 기능 | 단축키 |
 | --- | --- |
 | 파일 열기 (새 탭) | `Ctrl + O` |
-| PDF 저장 / 다른 이름으로 저장 | `Ctrl + S` / `Ctrl + Shift + S` |
+| PDF 저장 / 다른 이름으로 저장 / 인쇄 | `Ctrl + S` / `Ctrl + Shift + S` / `Ctrl + P` |
 | 현재 탭 닫기 / 종료 | `Ctrl + W` / `Ctrl + Q` |
 | 환경 설정 (아이콘·글자 크기 · 단축키 · 기본 뷰어) | `Ctrl + ,` |
 | 본문 검색 / 왼쪽 탐색 창 토글 | `Ctrl + F` / `Ctrl + B` |

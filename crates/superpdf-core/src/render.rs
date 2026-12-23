@@ -337,6 +337,88 @@ impl PdfRenderer {
         Ok(png_bytes)
     }
 
+    /// Renders a PDF page specifically for Windows GDI printing using `FPDF_PRINTING` quality
+    /// (`use_print_quality(true)`), returning 4-byte-aligned top-down BGR24 scanlines ready for
+    /// `StretchDIBits` (`biHeight = -(h as i32)`), along with `(width_px, height_px, page_w_pt, page_h_pt)`.
+    /// Does NOT pollute the interactive viewer tile cache.
+    pub fn render_page_for_print_bgr24(
+        &self,
+        pdf_path: &Path,
+        page_index: u32,
+        target_width: u32,
+        grayscale: bool,
+    ) -> Result<(Vec<u8>, u32, u32, f32, f32)> {
+        let clamped_width = target_width.clamp(300, 3800);
+        self.with_doc(pdf_path, |doc| {
+            let page = doc
+                .pages()
+                .get(page_index as u16)
+                .map_err(|e| SuperPdfError::Pdf(format!("인쇄 페이지 로드 실패: {e}")))?;
+
+            let page_w_pt = page.width().value.max(1.0);
+            let page_h_pt = page.height().value.max(1.0);
+
+            let render_cfg = PdfRenderConfig::new()
+                .set_target_width(clamped_width as i32)
+                .set_format(PdfBitmapFormat::BGR)
+                .set_reverse_byte_order(false)
+                .render_annotations(true)
+                .render_form_data(true)
+                .use_print_quality(true);
+
+            let bitmap = page
+                .render_with_config(&render_cfg)
+                .map_err(|e| SuperPdfError::Pdf(format!("인쇄 페이지 렌더링 실패: {e}")))?;
+            let w = bitmap.width().max(1) as u32;
+            let h = bitmap.height().max(1) as u32;
+            let raw = bitmap.as_raw_bytes();
+
+            let stride = ((w as usize) * 3 + 3) & !3;
+            let total_bytes = stride * (h as usize);
+            let mut bgr = if raw.len() == total_bytes {
+                raw.to_vec()
+            } else {
+                let mut out = Vec::with_capacity(total_bytes);
+                let src_stride = if h > 0 { raw.len() / (h as usize) } else { 0 };
+                let copy_len = ((w as usize) * 3).min(src_stride);
+                let pad_len = stride.saturating_sub(copy_len);
+                let pad = [0u8; 4];
+                for y in 0..h as usize {
+                    let row_start = y * src_stride;
+                    if row_start + copy_len <= raw.len() {
+                        out.extend_from_slice(&raw[row_start..row_start + copy_len]);
+                        if pad_len > 0 {
+                            out.extend_from_slice(&pad[..pad_len]);
+                        }
+                    } else {
+                        out.resize(out.len() + stride, 255);
+                    }
+                }
+                out
+            };
+
+            if grayscale {
+                for y in 0..h as usize {
+                    let row_start = y * stride;
+                    let row_end = row_start + (w as usize) * 3;
+                    let row = &mut bgr[row_start..row_end];
+                    for px in row.chunks_exact_mut(3) {
+                        // BGR order -> BT.709 perceptual luminance
+                        let b = px[0] as u32;
+                        let g = px[1] as u32;
+                        let r = px[2] as u32;
+                        let lum = ((54 * r + 183 * g + 19 * b) >> 8) as u8;
+                        px[0] = lum;
+                        px[1] = lum;
+                        px[2] = lum;
+                    }
+                }
+            }
+
+            Ok((bgr, w, h, page_w_pt, page_h_pt))
+        })
+    }
+
     /// Renders a PDF page at high DPI and permanently burns `VisualMosaic` and `TrueRedaction` layers
     /// into raw RGB bytes so sensitive text/image data is 100% irrecoverable.
     pub fn render_sanitized_rgb(

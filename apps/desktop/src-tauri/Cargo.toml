@@ -26,3 +26,7 @@ serde_json.workspace = true
 parking_lot.workspace = true
 base64.workspace = true
 flate2.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+zip.workspace = true

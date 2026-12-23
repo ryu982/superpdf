@@ -4,6 +4,7 @@
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { api, isTauri, pageRenderUrl, stampImageUrl } from './lib/api';
   import ImageInfoPanel from './lib/ImageInfoPanel.svelte';
+  import PrintModal from './lib/PrintModal.svelte';
   import SettingsModal, { DEFAULT_SHORTCUTS, type AppSettings } from './lib/SettingsModal.svelte';
   import StampModal from './lib/StampModal.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
@@ -135,13 +136,14 @@
   let showPageOptionsMenu = $state(false);
   let showSettingsModal = $state(false);
   let showStampModal = $state(false);
+  let showPrintModal = $state(false);
   let showResetConfirm = $state(false);
   let showDefaultViewerPrompt = $state(false);
   let promptDontAsk = $state(false);
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.12');
+  let appVersion = $state('0.3.17');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -1628,6 +1630,17 @@
     await saveTabToPdf(activeTab, true);
   }
 
+  function openPrintModal() {
+    showFileMenu = false;
+    pageContextMenu = null;
+    evidenceMiniEditor = null;
+    if (!activeTab || activeTab.pages.length === 0) {
+      notify('인쇄할 문서가 열려 있지 않습니다.', true);
+      return;
+    }
+    showPrintModal = true;
+  }
+
   async function handleExportPngs() {
     showFileMenu = false;
     if (!activeTab || activeTab.pages.length === 0 || !isTauri()) return;
@@ -2330,13 +2343,25 @@
     }
 
     const onKeyDown = async (e: KeyboardEvent) => {
-      if (showSettingsModal || showUpdateModal) return; // Modals handle their own recording/ESC
+      if (showSettingsModal || showUpdateModal || showPrintModal) {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') e.preventDefault();
+        return; // Modals handle their own recording/ESC
+      }
       if (showStampModal) {
         if (e.key === 'Escape') showStampModal = false;
         return;
       }
 
       const sc = settings.shortcuts;
+
+      if (
+        matchesShortcut(e, sc.printDoc) ||
+        ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p')
+      ) {
+        e.preventDefault();
+        openPrintModal();
+        return;
+      }
 
       if (matchesShortcut(e, sc.openSettings)) {
         e.preventDefault();
@@ -2569,6 +2594,7 @@
         !viewportEl.contains(e.target) ||
         showSettingsModal ||
         showStampModal ||
+        showPrintModal ||
         showUpdateModal ||
         showResetConfirm ||
         showDefaultViewerPrompt ||
@@ -2956,6 +2982,14 @@
           <span class="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-amber-500"></span>
         {/if}
       </button>
+      <button
+        onclick={openPrintModal}
+        disabled={!activeTab || activeTab.pages.length === 0}
+        class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-35"
+        title={`문서 인쇄 (${settings.shortcuts.printDoc})`}
+      >
+        <svg class="qa-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 9V4h12v5M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2M6 14h12v6H6v-6z"/></svg>
+      </button>
       <button onclick={() => pickAndIngestFiles('merge_end')} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-ez-red font-bold" title="현재 문서에 파일 병합 추가">＋</button>
       <span class="w-px h-4 bg-ez-line mx-1"></span>
       <button onclick={handleUndo} disabled={!snapshot.canUndo} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`실행 취소 (${settings.shortcuts.undo})`}>↶</button>
@@ -3134,6 +3168,14 @@
             >
               다른 이름
             </button>
+            <button
+              onclick={openPrintModal}
+              disabled={activeTab.pages.length === 0}
+              class="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-ez-soft hover:border-ez-softBorder text-slate-800 font-semibold transition disabled:opacity-40"
+              title={`문서 콘텐츠 인쇄 (${settings.shortcuts.printDoc})`}
+            >
+              🖨 인쇄
+            </button>
           </div>
         {/if}
         <button
@@ -3169,6 +3211,13 @@
           class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4 text-slate-800 disabled:opacity-40"
         >
           <span>📝 다른 이름으로 PDF 저장...</span><span class="text-slate-400 ui-text-sm">Ctrl+Shift+S</span>
+        </button>
+        <button
+          onclick={openPrintModal}
+          disabled={!activeTab || activeTab.pages.length === 0}
+          class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4 font-semibold text-slate-900 disabled:opacity-40"
+        >
+          <span>🖨 인쇄... (콘텐츠 영역)</span><span class="text-slate-400 font-normal ui-text-sm">{settings.shortcuts.printDoc}</span>
         </button>
         <button onclick={handleExportPngs} disabled={!activeTab || activeTab.pages.length === 0} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft disabled:opacity-40">
           🖼 전체 페이지 PNG 추출
@@ -4337,6 +4386,18 @@
       bind:stampSizeMm={stampSizeMm}
       bind:stampOpacity={stampOpacity}
       onStartStamping={startStampingWith}
+      onNotify={notify}
+    />
+
+    <!-- Native Windows Content-Only Print Preview & Spooler Modal (Ctrl+P) -->
+    <PrintModal
+      bind:open={showPrintModal}
+      tab={activeTab}
+      currentPageIdx={selectedPageIdx}
+      selectedPageIndices={selectedPageIndices}
+      includeBriefDefault={includeBrief}
+      corporateFooter={settings.corporateFooter}
+      pdfiumAvailable={snapshot.capabilities.pdfiumAvailable}
       onNotify={notify}
     />
 

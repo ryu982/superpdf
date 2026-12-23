@@ -7,6 +7,9 @@ import type {
   ImageDetailedInfo,
   PageRole,
   PiiMatch,
+  PrinterDevModeResult,
+  PrinterInfo,
+  PrintReport,
   RegisteredStamp,
   SearchHit,
   StagedUpdate,
@@ -157,6 +160,28 @@ export const api = {
 
   exportTabPngs: (tabId: string, outputDir: string, widthPx: number) =>
     invoke<string[]>('export_tab_pngs', { tabId, outputDir, widthPx }),
+
+  listPrinters: () => invoke<PrinterInfo[]>('list_printers'),
+
+  openPrinterProperties: (printerName: string, existingDevmodeB64: string | null) =>
+    invoke<PrinterDevModeResult | null>('open_printer_properties', {
+      printerName,
+      existingDevmodeB64,
+    }),
+
+  printTab: (args: {
+    tabId: string;
+    pageIndices: number[];
+    printerName: string;
+    copies: number;
+    collate: boolean;
+    orientation: 'auto' | 'portrait' | 'landscape';
+    scaleMode: 'fit' | 'shrink' | 'actual';
+    grayscale: boolean;
+    duplex: 'driver' | 'simplex' | 'long_edge' | 'short_edge';
+    devmodeB64: string | null;
+    corporateFooter: import('./types').CorporateFooter | null;
+  }) => invoke<PrintReport>('print_tab', args),
 
   extractTabText: (tabId: string) => invoke<string>('extract_tab_text', { tabId }),
   reversePages: (tabId: string) => invoke<WorkspaceSnapshot>('reverse_pages', { tabId }),

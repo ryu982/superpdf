@@ -326,3 +326,33 @@ export interface ImageDetailedInfo {
   avgBrightnessPct: number;
   dominantColors: string[];
 }
+
+export interface PrinterInfo {
+  name: string;
+  driverName: string;
+  portName: string;
+  location: string;
+  isDefault: boolean;
+  statusLabel: string;
+}
+
+export interface PrinterDevModeResult {
+  devmodeB64: string;
+  orientation: 'portrait' | 'landscape' | string;
+  duplex: 'driver' | 'simplex' | 'long_edge' | 'short_edge' | string;
+  grayscale: boolean;
+  copies: number;
+}
+
+export interface PrintReport {
+  printerName: string;
+  printedPages: number;
+  copies: number;
+  elapsedMs: number;
+}
+
+export interface PrintProgress {
+  current: number;
+  total: number;
+  message: string;
+}

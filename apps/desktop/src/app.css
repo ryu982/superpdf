@@ -144,3 +144,9 @@ input[type='range'].ez-slider::-webkit-slider-thumb {
   cursor: pointer;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
 }
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+}
