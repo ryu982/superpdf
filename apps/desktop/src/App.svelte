@@ -143,7 +143,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.17');
+  let appVersion = $state('0.3.18');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -172,6 +172,12 @@
   let zoomPct = $state(100);
   let viewportWidthPx = $state(1040);
   let viewportEl = $state<HTMLDivElement | null>(null);
+  let navPaneScrollEl = $state<HTMLDivElement | null>(null);
+  let nextThumbScrollAlign: 'center' | 'nearest' = 'center';
+  let thumbAlignResetRaf: number | null = null;
+  let lastThumbScrollAt = 0;
+  let prevThumbSyncTabId: string | null = null;
+  let prevThumbSyncVisible = false;
   let wheelDeltaAccum = 0;
   let lastWheelEventAt = 0;
   let lastWheelFlipAt = 0;
@@ -529,6 +535,35 @@
     }
   });
 
+  $effect(() => {
+    const tabId = activeTab?.id ?? null;
+    const pageCount = activeTab?.pages.length ?? 0;
+    const targetIdx = selectedPageIdx;
+    const visible = showNavPane && navPaneTab === 'pages';
+    const spreadMode = viewMode;
+    // Track spread mode & pagesPerSpread so changing 1/2/3-page view re-centers the visible spread
+    void pagesPerSpread;
+    void spreadMode;
+
+    const tabChanged = tabId !== prevThumbSyncTabId;
+    const justBecameVisible = visible && !prevThumbSyncVisible;
+    prevThumbSyncTabId = tabId;
+    prevThumbSyncVisible = visible;
+
+    const align = nextThumbScrollAlign;
+    nextThumbScrollAlign = 'center';
+    if (thumbAlignResetRaf !== null) {
+      cancelAnimationFrame(thumbAlignResetRaf);
+      thumbAlignResetRaf = null;
+    }
+
+    if (!visible || !tabId || pageCount === 0) return;
+    const forceInstant = tabChanged || justBecameVisible;
+    void tick().then(() => {
+      syncThumbnailScrollToIndex(targetIdx, align, forceInstant);
+    });
+  });
+
   function startDeferredBootTasks() {
     if (deferredBootStarted || !isTauri()) return;
     deferredBootStarted = true;
@@ -809,12 +844,100 @@
     }
   }
 
+  function markLeftPaneInteraction() {
+    nextThumbScrollAlign = 'nearest';
+    if (thumbAlignResetRaf !== null) cancelAnimationFrame(thumbAlignResetRaf);
+    thumbAlignResetRaf = requestAnimationFrame(() => {
+      thumbAlignResetRaf = null;
+      nextThumbScrollAlign = 'center';
+    });
+  }
+
+  function syncSingleSelectionToIndex(nextIdx: number) {
+    if (!activeTab || nextIdx < 0 || nextIdx >= activeTab.pages.length) return;
+    if (selectedPageNodeIds.length <= 1) {
+      selectedPageNodeIds = [activeTab.pages[nextIdx].nodeId];
+      selectionAnchorIdx = nextIdx;
+    }
+  }
+
+  function syncThumbnailScrollToIndex(
+    targetIdx: number,
+    align: 'center' | 'nearest' = 'center',
+    forceInstant = false,
+  ) {
+    if (!showNavPane || navPaneTab !== 'pages' || !navPaneScrollEl || !activeTab) return;
+    if (targetIdx < 0 || targetIdx >= activeTab.pages.length) return;
+
+    const container = navPaneScrollEl;
+    const targetEl = container.querySelector<HTMLElement>(`[data-thumb-index="${targetIdx}"]`);
+    if (!targetEl) return;
+
+    const cRect = container.getBoundingClientRect();
+    if (cRect.height <= 0) return;
+    const tRect = targetEl.getBoundingClientRect();
+    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+    if (maxScroll <= 1) return;
+
+    let desiredTop = container.scrollTop;
+    const pad = 10;
+
+    if (align === 'nearest') {
+      if (tRect.top >= cRect.top + pad && tRect.bottom <= cRect.bottom - pad) {
+        return;
+      }
+      const elTopInScroll = container.scrollTop + (tRect.top - cRect.top);
+      const elBottomInScroll = container.scrollTop + (tRect.bottom - cRect.top);
+      if (tRect.top < cRect.top + pad) {
+        desiredTop = elTopInScroll - pad;
+      } else {
+        desiredTop = elBottomInScroll - container.clientHeight + pad;
+      }
+    } else {
+      const spreadSize = viewMode === 'grid' ? 1 : pagesPerSpread;
+      const spreadStart = Math.floor(targetIdx / spreadSize) * spreadSize;
+      const spreadEnd = Math.min(activeTab.pages.length - 1, spreadStart + spreadSize - 1);
+      const firstEl =
+        spreadStart === targetIdx
+          ? targetEl
+          : container.querySelector<HTMLElement>(`[data-thumb-index="${spreadStart}"]`) ?? targetEl;
+      const lastEl =
+        spreadEnd === spreadStart
+          ? firstEl
+          : container.querySelector<HTMLElement>(`[data-thumb-index="${spreadEnd}"]`) ?? firstEl;
+
+      const fRect = firstEl.getBoundingClientRect();
+      const lRect = lastEl.getBoundingClientRect();
+      const groupTopInScroll = container.scrollTop + (fRect.top - cRect.top);
+      const groupBottomInScroll = container.scrollTop + (lRect.bottom - cRect.top);
+      const groupHeight = groupBottomInScroll - groupTopInScroll;
+
+      desiredTop = groupTopInScroll + groupHeight / 2 - container.clientHeight / 2;
+      const targetTopInScroll = container.scrollTop + (tRect.top - cRect.top);
+      if (desiredTop > targetTopInScroll - pad) {
+        desiredTop = targetTopInScroll - pad;
+      }
+    }
+
+    desiredTop = Math.max(0, Math.min(maxScroll, Math.round(desiredTop)));
+    const delta = Math.abs(desiredTop - container.scrollTop);
+    if (delta < 2) return;
+
+    const now = performance.now();
+    const rapidScroll = now - lastThumbScrollAt < 160;
+    const largeJump = delta > container.clientHeight * 1.6;
+    const behavior: ScrollBehavior = forceInstant || rapidScroll || largeJump ? 'auto' : 'smooth';
+    lastThumbScrollAt = now;
+    container.scrollTo({ top: desiredTop, behavior });
+  }
+
   function stepSpread(dir: -1 | 1): boolean {
     if (!activeTab || activeTab.pages.length === 0) return false;
     const step = pagesPerSpread;
     const nextIdx = dir > 0 ? currentSpreadStart + step : currentSpreadStart - step;
     if (nextIdx < 0 || nextIdx >= activeTab.pages.length) return false;
     selectedPageIdx = nextIdx;
+    syncSingleSelectionToIndex(nextIdx);
     if (viewMode === 'grid') viewMode = lastPageViewMode;
     if (settings.continuousScroll) {
       void scrollToPageInContinuous(nextIdx);
@@ -832,7 +955,18 @@
       scrollSyncRaf = null;
       if (!viewportEl || !activeTab || !settings.continuousScroll || viewMode === 'grid') return;
       const vpRect = viewportEl.getBoundingClientRect();
-      const focusY = vpRect.top + Math.min(180, vpRect.height * 0.28);
+      const maxScroll = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+      const topFocusY = vpRect.top + Math.min(180, vpRect.height * 0.28);
+      let focusY = topFocusY;
+      if (maxScroll > 2) {
+        const remainingBottom = Math.max(0, maxScroll - viewportEl.scrollTop);
+        const bottomBand = Math.min(maxScroll, Math.max(1, vpRect.height * 0.45));
+        if (remainingBottom < bottomBand) {
+          const t = 1 - remainingBottom / bottomBand;
+          const bottomFocusY = vpRect.bottom - Math.min(48, vpRect.height * 0.12);
+          focusY = topFocusY + (bottomFocusY - topFocusY) * t;
+        }
+      }
       const nodes = viewportEl.querySelectorAll<HTMLElement>('[data-page-index]');
       let bestIdx = selectedPageIdx;
       let bestDist = Infinity;
@@ -851,8 +985,13 @@
           if (dist === 0) break;
         }
       }
+      if (pagesPerSpread > 1) {
+        const currentRowStart = Math.floor(selectedPageIdx / pagesPerSpread) * pagesPerSpread;
+        if (bestIdx === currentRowStart) return;
+      }
       if (bestIdx !== selectedPageIdx && bestIdx >= 0 && bestIdx < activeTab.pages.length) {
         selectedPageIdx = bestIdx;
+        syncSingleSelectionToIndex(bestIdx);
       }
     });
   }
@@ -861,6 +1000,7 @@
     if (!activeTab || activeTab.pages.length === 0) return;
     const nextIdx = Math.max(0, Math.min(activeTab.pages.length - 1, oneBased - 1));
     selectedPageIdx = nextIdx;
+    syncSingleSelectionToIndex(nextIdx);
     if (viewMode === 'grid') viewMode = lastPageViewMode;
     if (settings.continuousScroll) {
       void scrollToPageInContinuous(nextIdx);
@@ -1739,9 +1879,11 @@
     page: PageNode,
     idx: number,
     stayInGrid = false,
+    fromLeftPane = false,
   ) {
     if (!activeTab) return;
     pageContextMenu = null;
+    if (fromLeftPane) markLeftPaneInteraction();
     const ctrl = e.ctrlKey || e.metaKey;
     const shift = e.shiftKey;
 
@@ -1799,12 +1941,18 @@
     }
   }
 
-  function handleThumbnailContextMenu(e: MouseEvent, page: PageNode, idx: number) {
+  function handleThumbnailContextMenu(
+    e: MouseEvent,
+    page: PageNode,
+    idx: number,
+    fromLeftPane = false,
+  ) {
     e.preventDefault();
     e.stopPropagation();
     if (!activeTab) return;
     evidenceMiniEditor = null;
     if (!effectiveSelectedNodeIds.includes(page.nodeId)) {
+      if (fromLeftPane) markLeftPaneInteraction();
       selectedPageNodeIds = [page.nodeId];
       selectionAnchorIdx = idx;
       selectedPageIdx = idx;
@@ -2066,6 +2214,7 @@
 
   function onPageMouseDown(e: MouseEvent, page: PageNode, pageIdx: number) {
     selectedPageIdx = pageIdx;
+    syncSingleSelectionToIndex(pageIdx);
     if (!activeTab || cursorTool === 'hand') return;
 
     if (cursorTool === 'evidence_stamp') {
@@ -2675,6 +2824,7 @@
       if (updateCheckTimer) clearTimeout(updateCheckTimer);
       if (uiReadyFailsafeTimer) clearTimeout(uiReadyFailsafeTimer);
       if (scrollSyncRaf !== null) cancelAnimationFrame(scrollSyncRaf);
+      if (thumbAlignResetRaf !== null) cancelAnimationFrame(thumbAlignResetRaf);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('paste', onPaste);
       window.removeEventListener('wheel', onWheel);
@@ -2756,6 +2906,7 @@
             if (cursorTool !== 'hand') return;
             e.stopPropagation();
             selectedPageIdx = idx;
+            syncSingleSelectionToIndex(idx);
             openEvidenceMiniPopup(page.nodeId, idx, layer, e.currentTarget as HTMLElement, false);
           }}
           role="button"
@@ -2765,6 +2916,7 @@
               e.preventDefault();
               e.stopPropagation();
               selectedPageIdx = idx;
+              syncSingleSelectionToIndex(idx);
               openEvidenceMiniPopup(page.nodeId, idx, layer, e.currentTarget as HTMLElement, false);
             }
           }}
@@ -3722,7 +3874,7 @@
         </div>
 
         <!-- Pane Content -->
-        <div class="flex-1 overflow-y-auto thin-scroll p-2.5 bg-[#FCFCFD]">
+        <div bind:this={navPaneScrollEl} class="flex-1 overflow-y-auto thin-scroll p-2.5 bg-[#FCFCFD]">
           {#if navPaneTab === 'pages'}
             {#if activeTab && activeTab.pages.length > 0}
               {#if effectiveSelectedNodeIds.length > 1}
@@ -3764,17 +3916,19 @@
                 {#each activeTab.pages as page, idx (page.nodeId)}
                   {@const evLayers = pageEvidenceLayers(page)}
                   {@const isSelected = effectiveSelectedNodeIds.includes(page.nodeId)}
+                  {@const isCurrentView = idx === selectedPageIdx}
                   {@const thW = page.rotation % 180 === 90 ? page.heightPt : page.widthPt}
                   {@const thH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt}
                   <div
+                    data-thumb-index={idx}
                     draggable="true"
                     ondragstart={(e) => onThumbDragStart(e, idx)}
                     ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
                     ondragleave={() => { if (dragOverIdx === idx) dragOverIdx = null; }}
                     ondrop={(e) => onThumbDrop(e, idx)}
                     onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
-                    onclick={(e) => handleThumbnailClick(e, page, idx, viewMode === 'grid')}
-                    oncontextmenu={(e) => handleThumbnailContextMenu(e, page, idx)}
+                    onclick={(e) => handleThumbnailClick(e, page, idx, viewMode === 'grid', true)}
+                    oncontextmenu={(e) => handleThumbnailContextMenu(e, page, idx, true)}
                     role="button"
                     tabindex="0"
                     onkeydown={(e) => e.key === 'Enter' && jumpToPage(idx + 1)}
@@ -3794,7 +3948,9 @@
                         class={`w-[128px] bg-white overflow-hidden transition shadow-sm ${
                           isSelected
                             ? 'border-2 border-ez-red shadow-md'
-                            : 'border border-slate-300 group-hover:border-slate-400'
+                            : isCurrentView
+                              ? 'border-2 border-slate-500 shadow-sm'
+                              : 'border border-slate-300 group-hover:border-slate-400'
                         }`}
                         style={`aspect-ratio: ${thW} / ${thH};`}
                       >
@@ -3830,6 +3986,7 @@
                               onmousedown={(e) => e.stopPropagation()}
                               onclick={(e) => {
                                 e.stopPropagation();
+                                markLeftPaneInteraction();
                                 jumpToPage(idx + 1);
                                 openEvidenceMiniPopup(page.nodeId, idx, evLayer, e.currentTarget as HTMLElement, true);
                               }}
