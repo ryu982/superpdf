@@ -194,6 +194,15 @@ pub enum EditLayer {
     },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedRect {
+    pub x_pct: f32,
+    pub y_pct: f32,
+    pub w_pct: f32,
+    pub h_pct: f32,
+}
+
 impl EditLayer {
     pub fn id(&self) -> &str {
         match self {
@@ -214,6 +223,21 @@ impl EditLayer {
             self,
             EditLayer::VisualMosaic { .. } | EditLayer::TrueRedaction { .. }
         )
+    }
+
+    pub fn is_vector_overlay(&self) -> bool {
+        match self {
+            EditLayer::EvidenceStamp { .. }
+            | EditLayer::ImageStamp { .. }
+            | EditLayer::Stamp { .. }
+            | EditLayer::TextInsert { .. }
+            | EditLayer::StickyNote { .. } => true,
+            EditLayer::TrueRedaction {
+                replacement_label: Some(lbl),
+                ..
+            } if !lbl.trim().is_empty() => true,
+            _ => false,
+        }
     }
 }
 

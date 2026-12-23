@@ -69,6 +69,160 @@ pub fn read_clipboard_file_paths() -> Vec<String> {
     Vec::new()
 }
 
+/// Packs 24-bit RGB top-down pixels into a standard Win32 `CF_DIB` payload
+/// (40-byte `BITMAPINFOHEADER` with positive `biHeight` bottom-up 24-bit BGR + 4-byte-aligned rows)
+/// compatible with every Windows application (Paint, Word, HWP, KakaoTalk, Slack, Chrome, etc.).
+pub fn pack_bottom_up_dib24(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let stride = (((w as usize) * 3) + 3) & !3;
+    let img_bytes = stride * (h as usize);
+    let mut dib = vec![0u8; 40 + img_bytes];
+
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+    dib[4..8].copy_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dib[8..12].copy_from_slice(&(h as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib[14..16].copy_from_slice(&24u16.to_le_bytes()); // biBitCount
+    dib[16..20].copy_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib[20..24].copy_from_slice(&(img_bytes as u32).to_le_bytes()); // biSizeImage
+    dib[24..28].copy_from_slice(&3780i32.to_le_bytes()); // biXPelsPerMeter (~96 DPI)
+    dib[28..32].copy_from_slice(&3780i32.to_le_bytes()); // biYPelsPerMeter (~96 DPI)
+    // biClrUsed = 0, biClrImportant = 0 (already zeroed)
+
+    let src_stride = (w as usize) * 3;
+    for dst_row in 0..(h as usize) {
+        let src_row = (h as usize) - 1 - dst_row;
+        let src_base = src_row * src_stride;
+        let dst_base = 40 + dst_row * stride;
+        if src_base + src_stride > rgb.len() {
+            break;
+        }
+        for x in 0..(w as usize) {
+            let s = src_base + x * 3;
+            let d = dst_base + x * 3;
+            dib[d] = rgb[s + 2]; // B
+            dib[d + 1] = rgb[s + 1]; // G
+            dib[d + 2] = rgb[s]; // R
+        }
+    }
+    dib
+}
+
+/// Returns the current Win32 clipboard sequence number (increments whenever ANY app updates the clipboard).
+#[cfg(target_os = "windows")]
+pub fn get_clipboard_sequence_number() -> u32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_clipboard_sequence_number() -> u32 {
+    0
+}
+
+/// Writes an RGB image (plus PNG bytes) directly to the native Windows system clipboard
+/// in BOTH `CF_DIB` and `"PNG"` formats, returning the new clipboard sequence number.
+#[cfg(target_os = "windows")]
+pub fn write_clipboard_rgb_image(
+    rgb: &[u8],
+    w: u32,
+    h: u32,
+    png_bytes: &[u8],
+) -> Result<u32, String> {
+    if w == 0 || h == 0 {
+        return Err("복사할 이미지 크기가 올바르지 않습니다.".into());
+    }
+    const CF_DIB: u32 = 8;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut core::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut core::ffi::c_void;
+        fn GlobalLock(h_mem: *mut core::ffi::c_void) -> *mut u8;
+        fn GlobalUnlock(h_mem: *mut core::ffi::c_void) -> i32;
+        fn GlobalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    unsafe fn set_bytes_format(format: u32, data: &[u8]) -> Result<(), String> {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if hmem.is_null() {
+            return Err("클립보드 메모리 할당에 실패했습니다.".into());
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return Err("클립보드 메모리 잠금에 실패했습니다.".into());
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(format, hmem).is_null() {
+            GlobalFree(hmem);
+            return Err("클립보드 데이터 기록에 실패했습니다.".into());
+        }
+        // On success, Windows owns `hmem` — do NOT call GlobalFree.
+        Ok(())
+    }
+
+    let dib = pack_bottom_up_dib24(rgb, w, h);
+
+    let mut opened = false;
+    for _ in 0..12 {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    if !opened {
+        return Err("Windows 클립보드가 다른 프로그램에서 사용 중입니다. 잠시 후 다시 시도하세요.".into());
+    }
+
+    let result = unsafe {
+        if EmptyClipboard() == 0 {
+            Err("클립보드 초기화에 실패했습니다.".into())
+        } else {
+            let dib_res = set_bytes_format(CF_DIB, &dib);
+            if !png_bytes.is_empty() {
+                let png_fmt_w: Vec<u16> = "PNG\0".encode_utf16().collect();
+                let cf_png = RegisterClipboardFormatW(png_fmt_w.as_ptr());
+                if cf_png != 0 {
+                    let _ = set_bytes_format(cf_png, png_bytes);
+                }
+            }
+            dib_res
+        }
+    };
+
+    unsafe {
+        CloseClipboard();
+    }
+
+    result?;
+    Ok(unsafe { GetClipboardSequenceNumber() })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn write_clipboard_rgb_image(
+    _rgb: &[u8],
+    _w: u32,
+    _h: u32,
+    _png_bytes: &[u8],
+) -> Result<u32, String> {
+    Err("Windows 환경에서만 네이티브 이미지 클립보드 복사를 지원합니다.".into())
+}
+
 const IMAGE_EXTS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff",
 ];
@@ -1079,6 +1233,29 @@ mod tests {
         assert_eq!(read_window_state_from_path(&path), Some(valid));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pack_bottom_up_dib24_header_and_pixel_order() {
+        // 3x2 RGB image (stride = ((3*3)+3)&!3 = 12 bytes per row, 3 padding bytes per row)
+        // Top row (y=0): Red, Green, Blue
+        // Bottom row (y=1): Yellow (255,255,0), Cyan (0,255,255), White (255,255,255)
+        let rgb = vec![
+            255, 0, 0, 0, 255, 0, 0, 0, 255, // y=0
+            255, 255, 0, 0, 255, 255, 255, 255, 255, // y=1
+        ];
+        let dib = pack_bottom_up_dib24(&rgb, 3, 2);
+        assert_eq!(dib.len(), 40 + 12 * 2);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 24);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 24);
+        // Bottom-up: first stored row is y=1 (Yellow -> BGR [0,255,255], Cyan -> [255,255,0], White -> [255,255,255])
+        assert_eq!(&dib[40..49], &[0, 255, 255, 255, 255, 0, 255, 255, 255]);
+        assert_eq!(&dib[49..52], &[0, 0, 0]); // padding
+        // Second stored row is y=0 (Red -> [0,0,255], Green -> [0,255,0], Blue -> [255,0,0])
+        assert_eq!(&dib[52..61], &[0, 0, 255, 0, 255, 0, 255, 0, 0]);
     }
 
     #[cfg(target_os = "windows")]

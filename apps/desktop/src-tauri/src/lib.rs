@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use superpdf_core::{
     inspect_image_detailed, prepare_ingest_files, BookmarkItem, DropTargetMode, EditLayer,
-    ExportOptions, ExportReport, ImageDetailedInfo, PageRole, PdfRenderer, PiiMatch,
-    RegisteredStamp, SearchHit, WorkspaceSession, WorkspaceSnapshot,
+    ExportOptions, ExportReport, ImageDetailedInfo, NormalizedRect, PageRole, PdfRenderer,
+    PiiMatch, RegisteredStamp, SearchHit, WorkspaceSession, WorkspaceSnapshot,
 };
 use tauri::{Emitter, Manager, State, UriSchemeResponder};
 
@@ -115,6 +115,7 @@ struct RenderJob {
     page_idx: u32,
     rotation: u16,
     width_px: u32,
+    mosaics: Vec<(f32, f32, f32, f32, u8)>,
     renderer: Arc<PdfRenderer>,
     responder: UriSchemeResponder,
 }
@@ -158,7 +159,19 @@ impl PriorityRenderWorker {
                     .renderer
                     .render_page_bmp(&job.pdf_path, job.page_idx, job.rotation, job.width_px)
                 {
-                    Ok(bmp) => job.responder.respond(build_bmp_response((*bmp.bytes).clone())),
+                    Ok(bmp) => {
+                        let bytes = if job.mosaics.is_empty() {
+                            (*bmp.bytes).clone()
+                        } else {
+                            superpdf_core::render::apply_mosaic_to_bmp_bytes(
+                                &bmp.bytes,
+                                bmp.width,
+                                bmp.height,
+                                &job.mosaics,
+                            )
+                        };
+                        job.responder.respond(build_bmp_response(bytes));
+                    }
                     Err(_) => job.responder.respond(build_404_response()),
                 }
             })
@@ -1274,6 +1287,56 @@ fn open_external_url(url: String) -> Result<(), String> {
     updater::open_github_url(&url)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClipboardCopyResult {
+    width_px: u32,
+    height_px: u32,
+    clipboard_seq: u32,
+}
+
+#[tauri::command]
+fn get_clipboard_sequence_number() -> u32 {
+    win_platform::get_clipboard_sequence_number()
+}
+
+#[tauri::command]
+async fn copy_page_image_to_clipboard(
+    state: State<'_, AppState>,
+    tab_id: String,
+    node_id: String,
+    width_px: u32,
+    crop: Option<NormalizedRect>,
+) -> Result<ClipboardCopyResult, String> {
+    let (node, pdf_path, stamps_dir, renderer) = state
+        .session
+        .lock()
+        .page_render_inputs(&tab_id, &node_id)
+        .map_err(|e| e.to_string())?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (rgb, w, h) = superpdf_core::pdf_ops::render_composited_page_rgb(
+            &node,
+            &pdf_path,
+            width_px,
+            crop,
+            &renderer,
+            Some(&stamps_dir),
+        )
+        .map_err(|e| e.to_string())?;
+        let png = superpdf_core::render::encode_rgb_to_png(&rgb, w, h)
+            .map_err(|e| e.to_string())?;
+        let seq = win_platform::write_clipboard_rgb_image(&rgb, w, h, &png)?;
+        Ok::<ClipboardCopyResult, String>(ClipboardCopyResult {
+            width_px: w,
+            height_px: h,
+            clipboard_seq: seq,
+        })
+    })
+    .await
+    .map_err(|e| format!("클립보드 복사 작업 오류: {e}"))?
+}
+
 #[tauri::command]
 async fn render_page_png_base64(
     state: State<'_, AppState>,
@@ -1281,19 +1344,20 @@ async fn render_page_png_base64(
     node_id: String,
     width_px: u32,
 ) -> Result<String, String> {
-    let (pdf_path, page_idx, rotation, renderer) = {
-        let guard = state.session.lock();
-        let node = guard
-            .get_page_node(&tab_id, &node_id)
-            .ok_or_else(|| "페이지를 찾을 수 없습니다.".to_string())?;
-        let pdf_path = guard
-            .resolve_source_pdf(&node.source_id)
-            .ok_or_else(|| "원본 PDF 경로를 찾을 수 없습니다.".to_string())?
-            .to_path_buf();
-        (pdf_path, node.source_page_index, node.rotation, guard.renderer())
-    };
-    let png = tauri::async_runtime::spawn_blocking(move || {
-        renderer.render_page_png(&pdf_path, page_idx, rotation, width_px)
+    let (node, pdf_path, stamps_dir, renderer) = state
+        .session
+        .lock()
+        .page_render_inputs(&tab_id, &node_id)
+        .map_err(|e| e.to_string())?;
+    let (png, _, _) = tauri::async_runtime::spawn_blocking(move || {
+        superpdf_core::pdf_ops::render_composited_page_png(
+            &node,
+            &pdf_path,
+            width_px,
+            None,
+            &renderer,
+            Some(&stamps_dir),
+        )
     })
     .await
     .map_err(|e| format!("렌더링 작업 오류: {e}"))?
@@ -1686,22 +1750,48 @@ pub fn run() {
                     let guard = state.session.lock();
                     guard.get_page_node(tab_id, node_id).and_then(|node| {
                         guard.resolve_source_pdf(&node.source_id).map(|p| {
+                            let mosaics: Vec<(f32, f32, f32, f32, u8)> = node
+                                .layers
+                                .iter()
+                                .filter_map(|l| match l {
+                                    EditLayer::VisualMosaic {
+                                        x_pct,
+                                        y_pct,
+                                        w_pct,
+                                        h_pct,
+                                        block_px,
+                                        ..
+                                    } => Some((*x_pct, *y_pct, *w_pct, *h_pct, *block_px)),
+                                    _ => None,
+                                })
+                                .collect();
                             (
                                 p.to_path_buf(),
                                 node.source_page_index,
                                 node.rotation,
+                                mosaics,
                                 guard.renderer(),
                             )
                         })
                     })
                 };
 
-                if let Some((pdf_path, page_idx, rotation, renderer)) = lookup {
+                if let Some((pdf_path, page_idx, rotation, mosaics, renderer)) = lookup {
                     // Instant 0.05ms cache hit path (zero thread hop, zero PDFium lock!)
                     if let Some(hit) =
                         renderer.lookup_cached_bmp(&pdf_path, page_idx, rotation, width_px)
                     {
-                        responder.respond(build_bmp_response((*hit.bytes).clone()));
+                        let bytes = if mosaics.is_empty() {
+                            (*hit.bytes).clone()
+                        } else {
+                            superpdf_core::render::apply_mosaic_to_bmp_bytes(
+                                &hit.bytes,
+                                hit.width,
+                                hit.height,
+                                &mosaics,
+                            )
+                        };
+                        responder.respond(build_bmp_response(bytes));
                         return;
                     }
                     // Offload render to priority worker (main viewport pages jump ahead of thumbnails!)
@@ -1710,6 +1800,7 @@ pub fn run() {
                         page_idx,
                         rotation,
                         width_px,
+                        mosaics,
                         renderer,
                         responder,
                     });
@@ -1847,6 +1938,8 @@ pub fn run() {
             download_and_apply_update,
             open_external_url,
             render_page_png_base64,
+            copy_page_image_to_clipboard,
+            get_clipboard_sequence_number,
         ])
         .build(tauri::generate_context!())
         .expect("SuperPDF 초기화 중 오류가 발생했습니다.")

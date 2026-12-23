@@ -1,10 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   BookmarkItem,
+  ClipboardCopyResult,
   EditLayer,
   ExportOptions,
   ExportReport,
   ImageDetailedInfo,
+  NormalizedRect,
   PageRole,
   PiiMatch,
   PrinterDevModeResult,
@@ -24,9 +26,11 @@ export function pageRenderUrl(
   nodeId: string,
   widthPx: number,
   rotation: number,
+  mosaicKey = '',
 ): string {
   // On Windows WebView2, custom URI scheme `superpdf` resolves via `http://superpdf.localhost/...`
-  return `http://superpdf.localhost/render/${encodeURIComponent(tabId)}/${encodeURIComponent(nodeId)}/${Math.round(widthPx)}?r=${rotation}`;
+  const suffix = mosaicKey ? `&m=${encodeURIComponent(mosaicKey)}` : '';
+  return `http://superpdf.localhost/render/${encodeURIComponent(tabId)}/${encodeURIComponent(nodeId)}/${Math.round(widthPx)}?r=${rotation}${suffix}`;
 }
 
 export function stampImageUrl(stampId: string): string {
@@ -154,6 +158,21 @@ export const api = {
 
   renderPagePngBase64: (tabId: string, nodeId: string, widthPx: number) =>
     invoke<string>('render_page_png_base64', { tabId, nodeId, widthPx }),
+
+  copyPageImageToClipboard: (
+    tabId: string,
+    nodeId: string,
+    widthPx: number,
+    crop: NormalizedRect | null = null,
+  ) =>
+    invoke<ClipboardCopyResult>('copy_page_image_to_clipboard', {
+      tabId,
+      nodeId,
+      widthPx,
+      crop,
+    }),
+
+  getClipboardSequenceNumber: () => invoke<number>('get_clipboard_sequence_number'),
 
   exportTab: (tabId: string, options: ExportOptions) =>
     invoke<ExportReport>('export_tab', { tabId, options }),

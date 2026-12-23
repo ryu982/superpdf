@@ -972,4 +972,133 @@ mod tests {
         let ord_undo: Vec<&str> = s_undo.tabs[0].pages.iter().map(|p| p.node_id.as_str()).collect();
         assert_eq!(ord_undo, ord2);
     }
+
+    #[test]
+    fn test_mosaic_pixelation_in_viewer_bmp_composited_png_and_cropped_copy() {
+        let dir = tempdir().unwrap();
+        // High-contrast vertical split image: left half pure RED (255,0,0), right half pure BLUE (0,0,255)
+        let img_path = dir.path().join("split.png");
+        let mut img = RgbImage::new(400, 400);
+        for y in 0..400 {
+            for x in 0..400 {
+                let px = if x < 200 {
+                    Rgb([255, 0, 0])
+                } else {
+                    Rgb([0, 0, 255])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        img.save_with_format(&img_path, ImageFormat::Png).unwrap();
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        session.set_prefer_native_com(false);
+        session.set_image_margin_mm(0.0);
+
+        if !session.capabilities().pdfium_available {
+            return;
+        }
+
+        let snap = session
+            .ingest_files(&[img_path], DropTargetMode::NewTab)
+            .unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let node_id = snap.tabs[0].pages[0].node_id.clone();
+
+        // Draw a bold mosaic right across the red/blue center seam (x=0.30..0.70, y=0.35..0.65)
+        session
+            .add_layer(
+                &tab_id,
+                &node_id,
+                EditLayer::VisualMosaic {
+                    id: "m1".into(),
+                    x_pct: 0.30,
+                    y_pct: 0.35,
+                    w_pct: 0.40,
+                    h_pct: 0.30,
+                    block_px: 20,
+                },
+            )
+            .unwrap();
+
+        // 1. Live viewer BMP mosaic helper actually pixelates the center seam (purple-ish average!)
+        let pdf_path = session
+            .resolve_source_pdf(&snap.tabs[0].pages[0].source_id)
+            .unwrap()
+            .to_path_buf();
+        let raw_bmp = session
+            .renderer()
+            .render_page_bmp(&pdf_path, 0, 0, 800)
+            .unwrap();
+        let mosaiced_bmp = render::apply_mosaic_to_bmp_bytes(
+            &raw_bmp.bytes,
+            raw_bmp.width,
+            raw_bmp.height,
+            &[(0.30, 0.35, 0.40, 0.30, 20)],
+        );
+        assert_ne!(
+            *raw_bmp.bytes, mosaiced_bmp,
+            "Live viewer BMP with mosaic must differ from raw un-mosaiced BMP"
+        );
+
+        // 2. Full-page composited PNG copy (Ctrl+C) reflects mosaic cleanly
+        let (full_png, full_w, full_h) = session
+            .render_composited_page_png(&tab_id, &node_id, 800, None)
+            .unwrap();
+        let decoded_full = image::load_from_memory(&full_png).unwrap().to_rgb8();
+        assert_eq!(decoded_full.dimensions(), (full_w, full_h));
+
+        // Check a pixel on the center seam inside the mosaic (x = full_w/2, y = full_h/2):
+        // Because block_px=20 straddles the red/blue edge, pixels inside the seam block blend red & blue,
+        // or each 20x20 block is strictly uniform!
+        let cx = full_w / 2;
+        let cy = full_h / 2;
+        // Outside mosaic (top-left of image area, around x=full_w*0.25, y=full_h*0.20) remains pure red-ish
+        let p_outside_left = decoded_full.get_pixel(full_w / 4, full_h / 3);
+        let p_outside_right = decoded_full.get_pixel((full_w * 3) / 4, full_h / 3);
+        assert!(p_outside_left[0] > 200 && p_outside_left[2] < 40);
+        assert!(p_outside_right[2] > 200 && p_outside_right[0] < 40);
+
+        // Inside mosaic across the center seam: compare against raw un-mosaiced PNG -> must differ!
+        let raw_png = session
+            .renderer()
+            .render_page_png(&pdf_path, 0, 0, 800)
+            .unwrap();
+        let decoded_raw = image::load_from_memory(&raw_png).unwrap().to_rgb8();
+        let mut diff_inside = 0usize;
+        for dy in (cy.saturating_sub(20))..(cy + 20).min(full_h) {
+            for dx in (cx.saturating_sub(20))..(cx + 20).min(full_w) {
+                if decoded_full.get_pixel(dx, dy) != decoded_raw.get_pixel(dx, dy) {
+                    diff_inside += 1;
+                }
+            }
+        }
+        assert!(
+            diff_inside > 50,
+            "Composited PNG copy MUST burn mosaic pixels into the center seam (diff={diff_inside})"
+        );
+
+        // 3. Cropped area selection copy (선택 도구) preserves mosaic and matches requested crop ratio
+        let crop = NormalizedRect {
+            x_pct: 0.25,
+            y_pct: 0.30,
+            w_pct: 0.50,
+            h_pct: 0.40,
+        };
+        let (crop_png, cw, ch) = session
+            .render_composited_page_png(&tab_id, &node_id, 800, Some(crop))
+            .unwrap();
+        let decoded_crop = image::load_from_memory(&crop_png).unwrap().to_rgb8();
+        assert_eq!(decoded_crop.dimensions(), (cw, ch));
+        assert!(cw >= 700, "Cropped selection should upscale cleanly for crisp output (cw={cw})");
+        // Verify mosaic block uniformity in the center of the cropped image
+        let mid_px = decoded_crop.get_pixel(cw / 2, ch / 2);
+        let neighbor_px = decoded_crop.get_pixel(cw / 2 + 1, ch / 2);
+        assert_eq!(
+            mid_px, neighbor_px,
+            "Adjacent pixels inside a mosaic block in cropped copy should be uniform"
+        );
+    }
 }

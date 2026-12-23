@@ -1,12 +1,12 @@
 use crate::error::{Result, SuperPdfError};
-use crate::model::EditLayer;
+use crate::model::{EditLayer, NormalizedRect};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
 use lru::LruCache;
 use parking_lot::Mutex;
 use pdfium_render::prelude::*;
 use std::fs::OpenOptions;
-use std::io::BufReader;
+use std::io::{BufReader, Cursor};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -419,6 +419,40 @@ impl PdfRenderer {
         })
     }
 
+    /// Renders a PDF page directly to an `RgbaImage` at `target_width` px, returning `(rgba, eff_w_pt, eff_h_pt)`.
+    pub fn render_page_rgba(
+        &self,
+        pdf_path: &Path,
+        page_index: u32,
+        rotation: u16,
+        target_width: u32,
+    ) -> Result<(RgbaImage, f32, f32)> {
+        let clamped_width = target_width.clamp(120, MAX_RENDER_WIDTH_PX);
+        self.with_doc(pdf_path, |doc| {
+            render_doc_page_rgba(doc, page_index, rotation, clamped_width)
+        })
+    }
+
+    /// Renders an in-memory PDF byte buffer directly to an `RgbaImage` (zero temp files on disk!).
+    pub fn render_pdf_bytes_rgba(
+        &self,
+        pdf_bytes: Vec<u8>,
+        page_index: u32,
+        rotation: u16,
+        target_width: u32,
+    ) -> Result<(RgbaImage, f32, f32)> {
+        let clamped_width = target_width.clamp(120, MAX_RENDER_WIDTH_PX);
+        let mut guard = global_engine_lock().lock();
+        let engine = guard.as_mut().ok_or_else(|| {
+            SuperPdfError::RendererUnavailable("pdfium.dll을 찾을 수 없습니다.".into())
+        })?;
+        let doc = engine
+            .pdfium
+            .load_pdf_from_reader(Cursor::new(pdf_bytes), None)
+            .map_err(|e| SuperPdfError::Pdf(format!("메모리 PDF 로드 실패: {e}")))?;
+        render_doc_page_rgba(&doc, page_index, rotation, clamped_width)
+    }
+
     /// Renders a PDF page at high DPI and permanently burns `VisualMosaic` and `TrueRedaction` layers
     /// into raw RGB bytes so sensitive text/image data is 100% irrecoverable.
     pub fn render_sanitized_rgb(
@@ -455,87 +489,8 @@ impl PdfRenderer {
             let mut rgba = bitmap.as_image().into_rgba8();
             let (w, h) = rgba.dimensions();
 
-            // Burn VisualMosaic & TrueRedaction directly into bitmap pixels!
-            for layer in layers {
-                match layer {
-                    EditLayer::VisualMosaic {
-                        x_pct,
-                        y_pct,
-                        w_pct,
-                        h_pct,
-                        block_px,
-                        ..
-                    } => {
-                        let rx = (*x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
-                        let ry = (*y_pct * h as f32).round().clamp(0.0, h as f32) as u32;
-                        let rw = (*w_pct * w as f32).round().max(1.0) as u32;
-                        let rh = (*h_pct * h as f32).round().max(1.0) as u32;
-                        let scaled_block =
-                            ((*block_px as f32) * (w as f32 / 800.0)).round().max(6.0) as u32;
-                        apply_mosaic_rgba(&mut rgba, rx, ry, rw, rh, scaled_block);
-                    }
-                    EditLayer::TrueRedaction {
-                        x_pct,
-                        y_pct,
-                        w_pct,
-                        h_pct,
-                        fill_hex,
-                        ..
-                    } => {
-                        let rx = (*x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
-                        let ry = (*y_pct * h as f32).round().clamp(0.0, h as f32) as u32;
-                        let rw = (*w_pct * w as f32).round().max(1.0) as u32;
-                        let rh = (*h_pct * h as f32).round().max(1.0) as u32;
-                        let (r, g, b) = parse_hex_rgb(fill_hex).unwrap_or((15, 23, 42));
-                        fill_rect_rgba(&mut rgba, rx, ry, rw, rh, Rgba([r, g, b, 255]));
-                    }
-                    EditLayer::Highlight {
-                        x_pct,
-                        y_pct,
-                        w_pct,
-                        h_pct,
-                        color_hex,
-                        opacity,
-                        ..
-                    } => {
-                        let rx = (*x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
-                        let ry = (*y_pct * h as f32).round().clamp(0.0, h as f32) as u32;
-                        let rw = (*w_pct * w as f32).round().max(1.0) as u32;
-                        let rh = (*h_pct * h as f32).round().max(1.0) as u32;
-                        let (r, g, b) = parse_hex_rgb(color_hex).unwrap_or((254, 240, 138));
-                        blend_rect_rgba(&mut rgba, rx, ry, rw, rh, r, g, b, opacity.clamp(0.1, 0.8));
-                    }
-                    EditLayer::RectOutline {
-                        x_pct,
-                        y_pct,
-                        w_pct,
-                        h_pct,
-                        color_hex,
-                        stroke_pt,
-                        ..
-                    } => {
-                        let rx = (*x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
-                        let ry = (*y_pct * h as f32).round().clamp(0.0, h as f32) as u32;
-                        let rw = (*w_pct * w as f32).round().max(1.0) as u32;
-                        let rh = (*h_pct * h as f32).round().max(1.0) as u32;
-                        let (r, g, b) = parse_hex_rgb(color_hex).unwrap_or((220, 38, 38));
-                        let thick = ((*stroke_pt / 72.0) * dpi as f32).round().max(2.0) as u32;
-                        stroke_rect_rgba(&mut rgba, rx, ry, rw, rh, thick, Rgba([r, g, b, 255]));
-                    }
-                    _ => {}
-                }
-            }
-
-            // Convert RGBA -> RGB (flattened on white)
-            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-            for px in rgba.pixels() {
-                let a = px[3] as f32 / 255.0;
-                let inv = 1.0 - a;
-                rgb.push((px[0] as f32 * a + 255.0 * inv).round() as u8);
-                rgb.push((px[1] as f32 * a + 255.0 * inv).round() as u8);
-                rgb.push((px[2] as f32 * a + 255.0 * inv).round() as u8);
-            }
-
+            apply_pixel_layers_to_rgba(&mut rgba, layers, eff_w_pt);
+            let rgb = flatten_rgba_to_rgb(&rgba);
             Ok((rgb, w, h, eff_w_pt, eff_h_pt))
         })
     }
@@ -873,11 +828,245 @@ fn locate_pdfium_library(extra_dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+fn render_doc_page_rgba(
+    doc: &PdfDocument<'_>,
+    page_index: u32,
+    rotation: u16,
+    target_width: u32,
+) -> Result<(RgbaImage, f32, f32)> {
+    let page = doc
+        .pages()
+        .get(page_index as u16)
+        .map_err(|e| SuperPdfError::Pdf(format!("PDFium 페이지 로드 실패: {e}")))?;
+
+    let (orig_w_pt, orig_h_pt) = (page.width().value.max(1.0), page.height().value.max(1.0));
+    let (eff_w_pt, eff_h_pt) = if rotation % 180 == 90 {
+        (orig_h_pt, orig_w_pt)
+    } else {
+        (orig_w_pt, orig_h_pt)
+    };
+
+    let render_cfg = PdfRenderConfig::new()
+        .set_target_width(target_width as i32)
+        .rotate(to_pdfium_rotation(rotation), true)
+        .render_form_data(true)
+        .render_annotations(true);
+
+    let bitmap = page
+        .render_with_config(&render_cfg)
+        .map_err(|e| SuperPdfError::Pdf(format!("PDFium 렌더링 실패: {e}")))?;
+    Ok((bitmap.as_image().into_rgba8(), eff_w_pt, eff_h_pt))
+}
+
+/// Applies pixel-level edit layers (`VisualMosaic`, `TrueRedaction`, `Highlight`, `RectOutline`)
+/// directly onto `rgba` in exact layer order.
+pub fn apply_pixel_layers_to_rgba(rgba: &mut RgbaImage, layers: &[EditLayer], eff_w_pt: f32) {
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let px_per_pt = w as f32 / eff_w_pt.max(1.0);
+    for layer in layers {
+        match layer {
+            EditLayer::VisualMosaic {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                block_px,
+                ..
+            } => {
+                let rx = (*x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
+                let ry = (*y_pct * h as f32).round().clamp(0.0, h as f32) as u32;
+                let rw = (*w_pct * w as f32).round().max(1.0) as u32;
+                let rh = (*h_pct * h as f32).round().max(1.0) as u32;
+                let min_block = if w < 320 { 2.0 } else { 4.0 };
+                let scaled_block =
+                    ((*block_px as f32) * (w as f32 / 800.0)).round().max(min_block) as u32;
+                apply_mosaic_rgba(rgba, rx, ry, rw, rh, scaled_block);
+            }
+            EditLayer::TrueRedaction {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                fill_hex,
+                ..
+            } => {
+                let rx = (*x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
+                let ry = (*y_pct * h as f32).round().clamp(0.0, h as f32) as u32;
+                let rw = (*w_pct * w as f32).round().max(1.0) as u32;
+                let rh = (*h_pct * h as f32).round().max(1.0) as u32;
+                let (r, g, b) = parse_hex_rgb(fill_hex).unwrap_or((15, 23, 42));
+                fill_rect_rgba(rgba, rx, ry, rw, rh, Rgba([r, g, b, 255]));
+            }
+            EditLayer::Highlight {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                color_hex,
+                opacity,
+                ..
+            } => {
+                let rx = (*x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
+                let ry = (*y_pct * h as f32).round().clamp(0.0, h as f32) as u32;
+                let rw = (*w_pct * w as f32).round().max(1.0) as u32;
+                let rh = (*h_pct * h as f32).round().max(1.0) as u32;
+                let (r, g, b) = parse_hex_rgb(color_hex).unwrap_or((254, 240, 138));
+                blend_rect_rgba(rgba, rx, ry, rw, rh, r, g, b, opacity.clamp(0.1, 0.85));
+            }
+            EditLayer::RectOutline {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                color_hex,
+                stroke_pt,
+                ..
+            } => {
+                let rx = (*x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
+                let ry = (*y_pct * h as f32).round().clamp(0.0, h as f32) as u32;
+                let rw = (*w_pct * w as f32).round().max(1.0) as u32;
+                let rh = (*h_pct * h as f32).round().max(1.0) as u32;
+                let (r, g, b) = parse_hex_rgb(color_hex).unwrap_or((220, 38, 38));
+                let thick = (*stroke_pt * px_per_pt).round().max(2.0) as u32;
+                stroke_rect_rgba(rgba, rx, ry, rw, rh, thick, Rgba([r, g, b, 255]));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Flattens an `RgbaImage` onto white, producing packed 24-bit RGB bytes.
+pub fn flatten_rgba_to_rgb(rgba: &RgbaImage) -> Vec<u8> {
+    let (w, h) = rgba.dimensions();
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for px in rgba.pixels() {
+        let a = px[3] as f32 / 255.0;
+        let inv = 1.0 - a;
+        rgb.push((px[0] as f32 * a + 255.0 * inv).round() as u8);
+        rgb.push((px[1] as f32 * a + 255.0 * inv).round() as u8);
+        rgb.push((px[2] as f32 * a + 255.0 * inv).round() as u8);
+    }
+    rgb
+}
+
+/// Crops a packed 24-bit RGB image using a normalized `[0..1]` rectangle.
+pub fn crop_rgb_image(rgb: &[u8], w: u32, h: u32, crop: NormalizedRect) -> (Vec<u8>, u32, u32) {
+    if w == 0 || h == 0 || rgb.len() < (w as usize) * (h as usize) * 3 {
+        return (rgb.to_vec(), w, h);
+    }
+    let x1 = (crop.x_pct.clamp(0.0, 1.0) * w as f32).floor() as u32;
+    let y1 = (crop.y_pct.clamp(0.0, 1.0) * h as f32).floor() as u32;
+    let x2 = ((crop.x_pct + crop.w_pct).clamp(0.0, 1.0) * w as f32).ceil() as u32;
+    let y2 = ((crop.y_pct + crop.h_pct).clamp(0.0, 1.0) * h as f32).ceil() as u32;
+
+    let cx = x1.min(w.saturating_sub(1));
+    let cy = y1.min(h.saturating_sub(1));
+    let cw = x2.saturating_sub(cx).max(1).min(w - cx);
+    let ch = y2.saturating_sub(cy).max(1).min(h - cy);
+
+    let mut out = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
+    let src_stride = (w as usize) * 3;
+    let row_bytes = (cw as usize) * 3;
+    for row in cy..(cy + ch) {
+        let start = (row as usize) * src_stride + (cx as usize) * 3;
+        out.extend_from_slice(&rgb[start..start + row_bytes]);
+    }
+    (out, cw, ch)
+}
+
+/// Encodes packed 24-bit RGB pixels into fast PNG bytes.
+pub fn encode_rgb_to_png(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
+    let mut png_bytes = Vec::with_capacity((w * h) as usize / 4);
+    let encoder = PngEncoder::new_with_quality(
+        &mut png_bytes,
+        CompressionType::Fast,
+        FilterType::NoFilter,
+    );
+    encoder
+        .write_image(rgb, w, h, ColorType::Rgb8.into())
+        .map_err(|e| SuperPdfError::Image(format!("PNG 인코딩 실패: {e}")))?;
+    Ok(png_bytes)
+}
+
+/// Applies real block-averaging mosaic directly onto a cached 24-bit top-down BGR BMP byte buffer
+/// (54-byte header + 4-byte-aligned top-down BGR rows) in sub-millisecond time for live viewer & thumbnails!
+pub fn apply_mosaic_to_bmp_bytes(
+    bmp_bytes: &[u8],
+    w: u32,
+    h: u32,
+    mosaics: &[(f32, f32, f32, f32, u8)],
+) -> Vec<u8> {
+    let mut out = bmp_bytes.to_vec();
+    if mosaics.is_empty() || w == 0 || h == 0 || out.len() < 54 {
+        return out;
+    }
+    let stride = (((w as usize) * 3) + 3) & !3;
+    if out.len() < 54 + stride * (h as usize) {
+        return out;
+    }
+    let min_block = if w < 320 { 2.0 } else { 4.0 };
+    for &(x_pct, y_pct, w_pct, h_pct, block_px) in mosaics {
+        let rx = (x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
+        let ry = (y_pct * h as f32).round().clamp(0.0, h as f32) as u32;
+        let rw = (w_pct * w as f32).round().max(1.0) as u32;
+        let rh = (h_pct * h as f32).round().max(1.0) as u32;
+        let x_end = rx.saturating_add(rw).min(w);
+        let y_end = ry.saturating_add(rh).min(h);
+        let step = ((block_px as f32) * (w as f32 / 800.0))
+            .round()
+            .max(min_block) as u32;
+        let step = step.max(2);
+
+        let mut by = ry;
+        while by < y_end {
+            let cur_h = by.saturating_add(step).min(y_end);
+            let mut bx = rx;
+            while bx < x_end {
+                let cur_w = bx.saturating_add(step).min(x_end);
+                let mut sb = 0u64;
+                let mut sg = 0u64;
+                let mut sr = 0u64;
+                let mut cnt = 0u64;
+                for y in by..cur_h {
+                    let row_off = 54 + (y as usize) * stride;
+                    for x in bx..cur_w {
+                        let off = row_off + (x as usize) * 3;
+                        sb += out[off] as u64;
+                        sg += out[off + 1] as u64;
+                        sr += out[off + 2] as u64;
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    let ab = (sb / cnt) as u8;
+                    let ag = (sg / cnt) as u8;
+                    let ar = (sr / cnt) as u8;
+                    for y in by..cur_h {
+                        let row_off = 54 + (y as usize) * stride;
+                        for x in bx..cur_w {
+                            let off = row_off + (x as usize) * 3;
+                            out[off] = ab;
+                            out[off + 1] = ag;
+                            out[off + 2] = ar;
+                        }
+                    }
+                }
+                bx = cur_w;
+            }
+            by = cur_h;
+        }
+    }
+    out
+}
+
 fn apply_mosaic_rgba(img: &mut RgbaImage, rx: u32, ry: u32, rw: u32, rh: u32, block: u32) {
     let (w, h) = img.dimensions();
-    let x_end = (rx + rw).min(w);
-    let y_end = (ry + rh).min(h);
-    let step = block.max(4);
+    let x_end = rx.saturating_add(rw).min(w);
+    let y_end = ry.saturating_add(rh).min(h);
+    let step = block.max(2);
 
     let mut by = ry;
     while by < y_end {
@@ -936,15 +1125,19 @@ fn blend_rect_rgba(
     alpha: f32,
 ) {
     let (w, h) = img.dimensions();
-    let x_end = (rx + rw).min(w);
-    let y_end = (ry + rh).min(h);
+    let x_end = rx.saturating_add(rw).min(w);
+    let y_end = ry.saturating_add(rh).min(h);
     let inv = 1.0 - alpha;
+    // Multiply-style highlight blend: identical to alpha blend on white paper while keeping black text crisp!
+    let fr = inv + alpha * (r as f32 / 255.0);
+    let fg = inv + alpha * (g as f32 / 255.0);
+    let fb = inv + alpha * (b as f32 / 255.0);
     for y in ry..y_end {
         for x in rx..x_end {
             let p = img.get_pixel(x, y);
-            let nr = (p[0] as f32 * inv + r as f32 * alpha).round() as u8;
-            let ng = (p[1] as f32 * inv + g as f32 * alpha).round() as u8;
-            let nb = (p[2] as f32 * inv + b as f32 * alpha).round() as u8;
+            let nr = (p[0] as f32 * fr).round().clamp(0.0, 255.0) as u8;
+            let ng = (p[1] as f32 * fg).round().clamp(0.0, 255.0) as u8;
+            let nb = (p[2] as f32 * fb).round().clamp(0.0, 255.0) as u8;
             img.put_pixel(x, y, Rgba([nr, ng, nb, 255]));
         }
     }

@@ -356,3 +356,16 @@ export interface PrintProgress {
   total: number;
   message: string;
 }
+
+export interface NormalizedRect {
+  xPct: number;
+  yPct: number;
+  wPct: number;
+  hPct: number;
+}
+
+export interface ClipboardCopyResult {
+  widthPx: number;
+  heightPx: number;
+  clipboardSeq: number;
+}

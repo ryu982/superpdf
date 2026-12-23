@@ -1,11 +1,14 @@
 use crate::convert::image_conv::build_rgb_flate_pdf_exact;
 use crate::error::{Result, SuperPdfError};
 use crate::model::{
-    CompressionPreset, CorporateFooter, DocumentTab, ExportOptions, ExportReport, PageNode,
-    PageRole, SourceDocument,
+    CompressionPreset, CorporateFooter, DocumentTab, ExportOptions, ExportReport, NormalizedRect,
+    PageNode, PageRole, SourceDocument,
 };
 use crate::overlay_pdf::{build_overlay_pdf_bytes, stamp_overlay_pdf_onto_single_page};
-use crate::render::PdfRenderer;
+use crate::render::{
+    apply_pixel_layers_to_rgba, crop_rgb_image, encode_rgb_to_png, flatten_rgba_to_rgb,
+    PdfRenderer,
+};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use lopdf::{Bookmark, Document, Object, ObjectId};
@@ -158,21 +161,68 @@ pub fn export_tab_to_pdf(
             SuperPdfError::NotFound(format!("원본 문서를 찾을 수 없습니다: {}", page_node.source_id))
         })?;
 
-        let needs_sanitization = page_node
+        let last_sanitize_idx = page_node
             .layers
             .iter()
-            .any(|l| l.requires_pixel_sanitization());
+            .rposition(|l| l.requires_pixel_sanitization());
 
-        if needs_sanitization && renderer.is_available() {
+        if let Some(cut) = last_sanitize_idx.filter(|_| renderer.is_available()) {
             // TRUE REDACTION / VISUAL MOSAIC:
             // Permanently rasterize ONLY this page with mosaic/blackout burned into raw pixels -> zero text/image residue!
-            let (rgb, px_w, px_h, eff_w_pt, eff_h_pt) = renderer.render_sanitized_rgb(
-                &src.pdf_backing_path,
-                page_node.source_page_index,
-                page_node.rotation,
-                eff_dpi,
-                &page_node.layers,
-            )?;
+            // If any vector overlays (stamps/text/evidence) were placed BEFORE the last mosaic/redaction,
+            // bake them onto the page first so the mosaic/redaction masks them as well.
+            let pre_layers = &page_node.layers[..=cut];
+            let post_layers = &page_node.layers[cut + 1..];
+            let has_pre_vector = pre_layers.iter().any(|l| l.is_vector_overlay());
+
+            let (rgb, px_w, px_h, eff_w_pt, eff_h_pt) = if has_pre_vector {
+                if !loaded_cache.contains_key(&src.id) {
+                    let doc = Document::load(&src.pdf_backing_path).map_err(|e| {
+                        SuperPdfError::Pdf(format!(
+                            "소스 PDF 로드 실패 ({}): {e}",
+                            src.original_name
+                        ))
+                    })?;
+                    loaded_cache.insert(src.id.clone(), doc);
+                }
+                let src_doc = loaded_cache.get(&src.id).unwrap();
+                let mut pre_doc = extract_single_page_doc(src_doc, page_node.source_page_index)?;
+                apply_page_rotation(&mut pre_doc, page_node.rotation)?;
+                let mut pre_node: PageNode = (*page_node).clone();
+                pre_node.layers = pre_layers
+                    .iter()
+                    .filter(|l| l.is_vector_overlay())
+                    .cloned()
+                    .collect();
+                apply_vector_overlays(&mut pre_doc, &pre_node, None, stamps_dir, true)?;
+                let mut pre_bytes = Vec::new();
+                pre_doc
+                    .save_to(&mut pre_bytes)
+                    .map_err(|e| SuperPdfError::Pdf(format!("사전 합성 PDF 생성 실패: {e}")))?;
+
+                let (orig_w, orig_h) = (page_node.width_pt, page_node.height_pt);
+                let eff_w_est = if page_node.rotation % 180 == 90 {
+                    orig_h
+                } else {
+                    orig_w
+                };
+                let target_w = ((eff_w_est / 72.0) * eff_dpi as f32)
+                    .round()
+                    .clamp(400.0, 4200.0) as u32;
+                let (mut rgba, ew, eh) =
+                    renderer.render_pdf_bytes_rgba(pre_bytes, 0, 0, target_w)?;
+                let (rw, rh) = rgba.dimensions();
+                apply_pixel_layers_to_rgba(&mut rgba, pre_layers, ew);
+                (flatten_rgba_to_rgb(&rgba), rw, rh, ew, eh)
+            } else {
+                renderer.render_sanitized_rgb(
+                    &src.pdf_backing_path,
+                    page_node.source_page_index,
+                    page_node.rotation,
+                    eff_dpi,
+                    pre_layers,
+                )?
+            };
 
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
             enc.write_all(&rgb)?;
@@ -194,12 +244,24 @@ pub fn export_tab_to_pdf(
             let mut sanitized_doc = Document::load_mem(&pdf_bytes)
                 .map_err(|e| SuperPdfError::Pdf(format!("영구삭제 페이지 조립 실패: {e}")))?;
 
+            let mut post_node: PageNode = (*page_node).clone();
+            post_node.layers = if has_pre_vector {
+                post_layers.to_vec()
+            } else {
+                page_node
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, l)| *i > cut || l.is_vector_overlay())
+                    .map(|(_, l)| l.clone())
+                    .collect()
+            };
             apply_vector_overlays(
                 &mut sanitized_doc,
-                page_node,
+                &post_node,
                 options.corporate_footer.as_ref(),
                 stamps_dir,
-                true,
+                !has_pre_vector,
             )?;
             single_page_docs.push(sanitized_doc);
             sanitized_pages += 1;
@@ -286,6 +348,161 @@ pub fn export_tab_to_pdf(
         metadata_stripped: options.strip_metadata,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+/// Renders a single `PageNode` with ALL visual edit layers composited in exact order
+/// (`VisualMosaic`, `TrueRedaction`, `Highlight`, `RectOutline`, `EvidenceStamp`, `ImageStamp`,
+/// `Stamp`, `TextInsert`, `StickyNote`), optionally cropped to `crop` in normalized `[0..1]` coords.
+/// Used for system clipboard copy (`Ctrl+C`), selection-tool area copy, and PNG export.
+pub fn render_composited_page_rgb(
+    page_node: &PageNode,
+    src_pdf_path: &Path,
+    target_width: u32,
+    crop: Option<NormalizedRect>,
+    renderer: &PdfRenderer,
+    stamps_dir: Option<&Path>,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let base_w = target_width.clamp(120, 3800);
+    // Boost full-page render resolution when cropping a small region so the cropped snippet stays crisp!
+    let effective_w = match crop {
+        Some(rect) => ((base_w as f32 / rect.w_pct.clamp(0.18, 1.0)).round() as u32)
+            .clamp(base_w, 3800),
+        None => base_w,
+    };
+
+    let has_vector_overlay = page_node.layers.iter().any(|l| l.is_vector_overlay());
+
+    let rgba = if !has_vector_overlay {
+        // Fast pure-RAM path: PDFium base render -> apply VisualMosaic/TrueRedaction/Highlight/RectOutline directly!
+        let (mut img, eff_w_pt, _) = renderer.render_page_rgba(
+            src_pdf_path,
+            page_node.source_page_index,
+            page_node.rotation,
+            effective_w,
+        )?;
+        if !page_node.layers.is_empty() {
+            apply_pixel_layers_to_rgba(&mut img, &page_node.layers, eff_w_pt);
+        }
+        img
+    } else {
+        // Full WYSIWYG vector + pixel compositing path (in-memory PDF -> PDFium, zero temp files on disk!)
+        let last_sanitize_idx = page_node
+            .layers
+            .iter()
+            .rposition(|l| l.requires_pixel_sanitization());
+
+        match last_sanitize_idx {
+            None => {
+                // Only vector overlays + highlights/outlines (no mosaic/redaction)
+                let src_doc = Document::load(src_pdf_path).map_err(|e| {
+                    SuperPdfError::Pdf(format!("소스 PDF 로드 실패: {e}"))
+                })?;
+                let mut single = extract_single_page_doc(&src_doc, page_node.source_page_index)?;
+                apply_page_rotation(&mut single, page_node.rotation)?;
+                apply_vector_overlays(&mut single, page_node, None, stamps_dir, false)?;
+                let mut pdf_bytes = Vec::new();
+                single
+                    .save_to(&mut pdf_bytes)
+                    .map_err(|e| SuperPdfError::Pdf(format!("합성 PDF 생성 실패: {e}")))?;
+                let (img, _, _) = renderer.render_pdf_bytes_rgba(pdf_bytes, 0, 0, effective_w)?;
+                img
+            }
+            Some(cut) => {
+                let pre_layers = &page_node.layers[..=cut];
+                let post_layers = &page_node.layers[cut + 1..];
+                let has_pre_vector = pre_layers.iter().any(|l| l.is_vector_overlay());
+
+                let (mut img, eff_w_pt, eff_h_pt) = if has_pre_vector {
+                    let src_doc = Document::load(src_pdf_path).map_err(|e| {
+                        SuperPdfError::Pdf(format!("소스 PDF 로드 실패: {e}"))
+                    })?;
+                    let mut pre_doc =
+                        extract_single_page_doc(&src_doc, page_node.source_page_index)?;
+                    apply_page_rotation(&mut pre_doc, page_node.rotation)?;
+                    let mut pre_node: PageNode = (*page_node).clone();
+                    pre_node.layers = pre_layers
+                        .iter()
+                        .filter(|l| l.is_vector_overlay())
+                        .cloned()
+                        .collect();
+                    apply_vector_overlays(&mut pre_doc, &pre_node, None, stamps_dir, true)?;
+                    let mut pre_bytes = Vec::new();
+                    pre_doc
+                        .save_to(&mut pre_bytes)
+                        .map_err(|e| SuperPdfError::Pdf(format!("사전 합성 PDF 생성 실패: {e}")))?;
+                    renderer.render_pdf_bytes_rgba(pre_bytes, 0, 0, effective_w)?
+                } else {
+                    renderer.render_page_rgba(
+                        src_pdf_path,
+                        page_node.source_page_index,
+                        page_node.rotation,
+                        effective_w,
+                    )?
+                };
+
+                apply_pixel_layers_to_rgba(&mut img, pre_layers, eff_w_pt);
+
+                let has_post_vector = post_layers.iter().any(|l| l.is_vector_overlay());
+                if has_post_vector {
+                    let (px_w, px_h) = img.dimensions();
+                    let pre_rgb = flatten_rgba_to_rgb(&img);
+                    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+                    enc.write_all(&pre_rgb)?;
+                    let comp_rgb = enc.finish()?;
+                    let base_pdf = build_rgb_flate_pdf_exact(
+                        &comp_rgb, px_w, px_h, eff_w_pt, eff_h_pt, 0.0, 0.0, eff_w_pt, eff_h_pt,
+                    );
+                    let mut post_doc = Document::load_mem(&base_pdf).map_err(|e| {
+                        SuperPdfError::Pdf(format!("후속 합성 PDF 조립 실패: {e}"))
+                    })?;
+                    let mut post_node: PageNode = (*page_node).clone();
+                    post_node.layers = post_layers.to_vec();
+                    apply_vector_overlays(&mut post_doc, &post_node, None, stamps_dir, false)?;
+                    let mut post_bytes = Vec::new();
+                    post_doc
+                        .save_to(&mut post_bytes)
+                        .map_err(|e| SuperPdfError::Pdf(format!("최종 합성 PDF 생성 실패: {e}")))?;
+                    let (final_img, _, _) =
+                        renderer.render_pdf_bytes_rgba(post_bytes, 0, 0, effective_w)?;
+                    final_img
+                } else {
+                    if !post_layers.is_empty() {
+                        apply_pixel_layers_to_rgba(&mut img, post_layers, eff_w_pt);
+                    }
+                    img
+                }
+            }
+        }
+    };
+
+    let (w, h) = rgba.dimensions();
+    let rgb = flatten_rgba_to_rgb(&rgba);
+    if let Some(rect) = crop {
+        Ok(crop_rgb_image(&rgb, w, h, rect))
+    } else {
+        Ok((rgb, w, h))
+    }
+}
+
+/// Renders a single `PageNode` with all edit layers composited into PNG bytes.
+pub fn render_composited_page_png(
+    page_node: &PageNode,
+    src_pdf_path: &Path,
+    target_width: u32,
+    crop: Option<NormalizedRect>,
+    renderer: &PdfRenderer,
+    stamps_dir: Option<&Path>,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let (rgb, w, h) = render_composited_page_rgb(
+        page_node,
+        src_pdf_path,
+        target_width,
+        crop,
+        renderer,
+        stamps_dir,
+    )?;
+    let png = encode_rgb_to_png(&rgb, w, h)?;
+    Ok((png, w, h))
 }
 
 /// Extracts all selectable text of a document tab via PDFium (with fallback to `lopdf::extract_text`).

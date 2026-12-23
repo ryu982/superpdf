@@ -31,6 +31,7 @@
   type ViewMode = 'single' | 'two_page' | 'three_page' | 'grid';
   type CursorTool =
     | 'hand'
+    | 'select_area'
     | 'highlight'
     | 'rect_outline'
     | 'evidence_stamp'
@@ -143,7 +144,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.18');
+  let appVersion = $state('0.3.19');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -200,7 +201,7 @@
   // Thumbnail drag-to-reorder, multi-page selection (Ctrl/Shift), right-click menu & move modal
   let draggingIdx = $state<number | null>(null);
   let dragOverIdx = $state<number | null>(null);
-  let copiedPageRef = $state<{ tabId: string; nodeId: string } | null>(null);
+  let copiedPageRef = $state<{ tabId: string; nodeId: string; clipboardSeq: number } | null>(null);
   let selectedPageNodeIds = $state<string[]>([]);
   let selectionAnchorIdx = $state<number | null>(null);
 
@@ -289,10 +290,23 @@
   let piiMatches = $state<PiiMatch[]>([]);
   let scanningPii = $state(false);
 
-  // Interactive drawing rectangle
+  // Interactive drawing rectangle & content area selection (선택 도구)
+  interface AreaSelection {
+    tabId: string;
+    nodeId: string;
+    pageIdx: number;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }
   let drawTargetNodeId = $state<string | null>(null);
+  let drawTargetPageIdx = $state<number>(0);
+  let drawTargetEl: HTMLElement | null = null;
   let drawStart = $state<{ x: number; y: number } | null>(null);
   let drawCurrent = $state<{ x: number; y: number } | null>(null);
+  let areaSelection = $state<AreaSelection | null>(null);
+  let copyingClipboard = $state(false);
 
   let extractedTextPreview = $state<string | null>(null);
 
@@ -360,6 +374,18 @@
     const raw = Math.max(displayWidthPx * 1.35, 800);
     // Quantize to 128px steps so live window resize doesn't trigger redundant PDFium re-renders
     return Math.min(4096, Math.ceil(raw / 128) * 128);
+  }
+
+  function pageMosaicKey(page: PageNode): string {
+    const parts: string[] = [];
+    for (const l of page.layers) {
+      if (l.kind === 'visual_mosaic') {
+        parts.push(
+          `${l.id}:${Math.round(l.x_pct * 1000)},${Math.round(l.y_pct * 1000)},${Math.round(l.w_pct * 1000)},${Math.round(l.h_pct * 1000)},${l.block_px}`,
+        );
+      }
+    }
+    return parts.join('|');
   }
 
   const spreadPairs = $derived.by(() => {
@@ -512,6 +538,7 @@
       selectionAnchorIdx = null;
       pageContextMenu = null;
       movePagesModal = null;
+      areaSelection = null;
     }
   });
 
@@ -1022,6 +1049,9 @@
     cursorTool = tool;
     if (tool !== 'hand') {
       evidenceMiniEditor = null;
+    }
+    if (tool !== 'select_area') {
+      areaSelection = null;
     }
     if (tool !== 'image_stamp' && tool !== 'stamp') {
       stampHover = null;
@@ -1645,17 +1675,55 @@
     if (next) applySnapshot(next);
   }
 
-  async function copyCurrentPageImageToClipboard() {
-    if (!activeTab || !activePage || !isTauri()) return;
+  async function copyAreaSelectionToClipboard() {
+    if (!areaSelection || !isTauri() || copyingClipboard) return;
+    const sel = areaSelection;
+    copyingClipboard = true;
     try {
-      const dataUrl = await api.renderPagePngBase64(activeTab.id, activePage.nodeId, 1240);
-      const res = await fetch(dataUrl);
-      const blob = await res.blob();
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-      notify(`${selectedPageIdx + 1}페이지 이미지를 클립보드에 복사했습니다.`);
+      const res = await api.copyPageImageToClipboard(sel.tabId, sel.nodeId, 1600, {
+        xPct: sel.x,
+        yPct: sel.y,
+        wPct: sel.w,
+        hPct: sel.h,
+      });
+      copiedPageRef = null;
+      notify(`선택 영역을 클립보드에 복사했습니다 (${res.widthPx}×${res.heightPx}px · 모자이크/편집 반영)`);
     } catch (e) {
-      notify(`이미지 클립보드 복사 실패: ${e}`, true);
+      notify(`선택 영역 복사 실패: ${e}`, true);
+    } finally {
+      copyingClipboard = false;
     }
+  }
+
+  async function copyWholePageToClipboard(rememberPageRef: boolean) {
+    if (!activeTab || !activePage || !isTauri() || copyingClipboard) return;
+    const tabId = activeTab.id;
+    const nodeId = activePage.nodeId;
+    const pageNum = selectedPageIdx + 1;
+    copyingClipboard = true;
+    try {
+      const res = await api.copyPageImageToClipboard(tabId, nodeId, 1800, null);
+      copiedPageRef = rememberPageRef
+        ? { tabId, nodeId, clipboardSeq: res.clipboardSeq }
+        : null;
+      notify(
+        rememberPageRef
+          ? `${pageNum}페이지를 복사했습니다 (${res.widthPx}×${res.heightPx}px · 모자이크/편집 반영)`
+          : `${pageNum}페이지 이미지를 클립보드에 복사했습니다 (${res.widthPx}×${res.heightPx}px · 모자이크/편집 반영)`,
+      );
+    } catch (e) {
+      notify(`클립보드 복사 실패: ${e}`, true);
+    } finally {
+      copyingClipboard = false;
+    }
+  }
+
+  async function copyCurrentPageImageToClipboard() {
+    if (areaSelection && activeTab && areaSelection.tabId === activeTab.id) {
+      await copyAreaSelectionToClipboard();
+      return;
+    }
+    await copyWholePageToClipboard(false);
   }
 
   async function pickAndIngestFiles(
@@ -2213,6 +2281,7 @@
   }
 
   function onPageMouseDown(e: MouseEvent, page: PageNode, pageIdx: number) {
+    if (e.button !== 0) return;
     selectedPageIdx = pageIdx;
     syncSingleSelectionToIndex(pageIdx);
     if (!activeTab || cursorTool === 'hand') return;
@@ -2243,7 +2312,14 @@
       void placeClickLayer(page.nodeId, pt.x, pt.y);
       return;
     }
+
+    e.preventDefault();
+    if (cursorTool === 'select_area') {
+      areaSelection = null;
+    }
     drawTargetNodeId = page.nodeId;
+    drawTargetPageIdx = pageIdx;
+    drawTargetEl = target;
     drawStart = pt;
     drawCurrent = pt;
   }
@@ -2260,13 +2336,16 @@
     drawCurrent = toNormalizedCoords(e, target);
   }
 
-  async function onPageMouseUp(page: PageNode) {
-    if (!drawStart || !drawCurrent || drawTargetNodeId !== page.nodeId || !activeTab) {
+  async function finishActiveDraw() {
+    if (!drawStart || !drawCurrent || !drawTargetNodeId || !activeTab) {
       drawStart = null;
       drawCurrent = null;
       drawTargetNodeId = null;
+      drawTargetEl = null;
       return;
     }
+    const targetNodeId = drawTargetNodeId;
+    const targetPageIdx = drawTargetPageIdx;
     const x = Math.min(drawStart.x, drawCurrent.x);
     const y = Math.min(drawStart.y, drawCurrent.y);
     const w = Math.abs(drawCurrent.x - drawStart.x);
@@ -2274,6 +2353,24 @@
     drawStart = null;
     drawCurrent = null;
     drawTargetNodeId = null;
+    drawTargetEl = null;
+
+    if (cursorTool === 'select_area') {
+      if (w < 0.008 || h < 0.008) {
+        areaSelection = null;
+        return;
+      }
+      areaSelection = {
+        tabId: activeTab.id,
+        nodeId: targetNodeId,
+        pageIdx: targetPageIdx,
+        x,
+        y,
+        w,
+        h,
+      };
+      return;
+    }
 
     if (w < 0.012 || h < 0.008) return;
 
@@ -2316,7 +2413,7 @@
       };
     }
 
-    const next = await api.addLayer(activeTab.id, page.nodeId, layer).catch((err) => {
+    const next = await api.addLayer(activeTab.id, targetNodeId, layer).catch((err) => {
       notify(String(err), true);
       return null;
     });
@@ -2584,6 +2681,10 @@
           evidenceMiniEditor = null;
           return;
         }
+        if (areaSelection) {
+          areaSelection = null;
+          return;
+        }
         showFileMenu = false;
         showPageOptionsMenu = false;
         showResetConfirm = false;
@@ -2660,10 +2761,13 @@
         e.preventDefault();
         setPageViewMode('three_page');
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && activeTab && activePage) {
-        if (!window.getSelection()?.toString()) {
+        if (!extractedTextPreview && !window.getSelection()?.toString()) {
           e.preventDefault();
-          copiedPageRef = { tabId: activeTab.id, nodeId: activePage.nodeId };
-          notify(`${selectedPageIdx + 1}페이지를 복사했습니다 (Ctrl+V로 붙여넣기)`);
+          if (areaSelection && areaSelection.tabId === activeTab.id) {
+            void copyAreaSelectionToClipboard();
+          } else {
+            void copyWholePageToClipboard(true);
+          }
         }
       } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         // Standalone Image File -> Navigate to NEXT image in the same folder!
@@ -2691,13 +2795,34 @@
       const tag = (document.activeElement as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
+      // Capture clipboard files synchronously BEFORE any await (clipboardData clears after event turn)
       const items = e.clipboardData ? Array.from(e.clipboardData.items) : [];
-      const fileItems = items.filter((it) => it.kind === 'file');
+      const files: File[] = [];
+      for (const it of items) {
+        if (it.kind === 'file') {
+          const f = it.getAsFile();
+          if (f) files.push(f);
+        }
+      }
 
-      if (fileItems.length > 0) {
-        for (const item of fileItems) {
-          const file = item.getAsFile();
-          if (!file) continue;
+      // If the Windows clipboard still holds our own whole-page Ctrl+C (unchanged sequence number),
+      // paste the lossless page node (preserving vector quality & all layers including mosaic!)
+      if (copiedPageRef && activeTab) {
+        const curSeq = await api.getClipboardSequenceNumber().catch(() => 0);
+        if (curSeq !== 0 && curSeq === copiedPageRef.clipboardSeq) {
+          const next = await api
+            .pasteCopiedPage(copiedPageRef.tabId, copiedPageRef.nodeId, activeTab.id, selectedPageIdx)
+            .catch((err) => {
+              notify(String(err), true);
+              return null;
+            });
+          if (next) applySnapshot(next);
+          return;
+        }
+      }
+
+      if (files.length > 0) {
+        for (const file of files) {
           const buf = await file.arrayBuffer();
           const bytes = new Uint8Array(buf);
           let binary = '';
@@ -2813,9 +2938,21 @@
       }
     };
 
+    const onWindowMouseMove = (e: MouseEvent) => {
+      if (!drawStart || !drawTargetEl) return;
+      drawCurrent = toNormalizedCoords(e, drawTargetEl);
+    };
+
+    const onWindowMouseUp = () => {
+      if (!drawStart) return;
+      void finishActiveDraw();
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('paste', onPaste);
     window.addEventListener('wheel', onWheel, { passive: false });
+    window.addEventListener('mousemove', onWindowMouseMove);
+    window.addEventListener('mouseup', onWindowMouseUp);
 
     return () => {
       unlistenDrag?.();
@@ -2828,6 +2965,8 @@
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('paste', onPaste);
       window.removeEventListener('wheel', onWheel);
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
     };
   });
 </script>
@@ -2848,7 +2987,6 @@
     style={`width: ${widthPx}px; aspect-ratio: ${effW} / ${effH};`}
     onmousedown={(e) => onPageMouseDown(e, page, idx)}
     onmousemove={(e) => onPageMouseMove(e, page)}
-    onmouseup={() => onPageMouseUp(page)}
     onmouseleave={() => {
       if (stampHover?.nodeId === page.nodeId) stampHover = null;
     }}
@@ -2856,7 +2994,7 @@
   >
     {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
       <img
-        src={pageRenderUrl(activeTab!.id, page.nodeId, computeRenderWidthPx(widthPx), page.rotation)}
+        src={pageRenderUrl(activeTab!.id, page.nodeId, computeRenderWidthPx(widthPx), page.rotation, pageMosaicKey(page))}
         alt={`${idx + 1}페이지 - ${page.sourceName}`}
         class="w-full h-full block pointer-events-none select-none"
         loading={idx === selectedPageIdx ? 'eager' : 'lazy'}
@@ -2942,7 +3080,11 @@
         ></div>
       {:else if layer.kind === 'visual_mosaic'}
         <div
-          class="absolute mosaic-fill border border-slate-500/40 pointer-events-none"
+          class={`absolute pointer-events-none ${
+            snapshot.capabilities.pdfiumAvailable && isTauri()
+              ? 'border border-slate-400/35'
+              : 'mosaic-fill border border-slate-500/40'
+          }`}
           style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%;`}
         ></div>
       {:else if layer.kind === 'true_redaction'}
@@ -3098,9 +3240,64 @@
 
     {#if drawStart && drawCurrent && drawTargetNodeId === page.nodeId}
       <div
-        class="absolute border-2 border-dashed border-ez-red bg-ez-red/15 pointer-events-none"
+        class={`absolute border-2 border-dashed pointer-events-none ${
+          cursorTool === 'select_area'
+            ? 'border-sky-500 bg-sky-500/15'
+            : 'border-ez-red bg-ez-red/15'
+        }`}
         style={`left:${Math.min(drawStart.x, drawCurrent.x) * 100}%; top:${Math.min(drawStart.y, drawCurrent.y) * 100}%; width:${Math.abs(drawCurrent.x - drawStart.x) * 100}%; height:${Math.abs(drawCurrent.y - drawStart.y) * 100}%;`}
       ></div>
+    {/if}
+
+    {#if areaSelection && areaSelection.tabId === activeTab?.id && areaSelection.nodeId === page.nodeId}
+      {@const sel = areaSelection}
+      {@const barAbove = sel.y + sel.h > 0.86 && sel.y > 0.12}
+      <div
+        class="absolute border-2 border-sky-500 pointer-events-none z-20"
+        style={`left:${sel.x * 100}%; top:${sel.y * 100}%; width:${sel.w * 100}%; height:${sel.h * 100}%; box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.22);`}
+      >
+        <span class="absolute -top-1 -left-1 w-2 h-2 bg-white border border-sky-600 rounded-[1px]"></span>
+        <span class="absolute -top-1 -right-1 w-2 h-2 bg-white border border-sky-600 rounded-[1px]"></span>
+        <span class="absolute -bottom-1 -left-1 w-2 h-2 bg-white border border-sky-600 rounded-[1px]"></span>
+        <span class="absolute -bottom-1 -right-1 w-2 h-2 bg-white border border-sky-600 rounded-[1px]"></span>
+      </div>
+      <div
+        class="absolute z-30 flex items-center gap-1 px-1.5 py-1 rounded-md bg-slate-900/95 text-white shadow-xl border border-white/20 text-[11px] whitespace-nowrap"
+        style={`left:${Math.min(Math.max(sel.x * 100, 1), 72)}%; ${
+          barAbove
+            ? `bottom:${(1 - sel.y) * 100}%; margin-bottom:6px;`
+            : sel.y + sel.h > 0.86
+              ? `top:${sel.y * 100}%; margin-top:6px;`
+              : `top:${(sel.y + sel.h) * 100}%; margin-top:6px;`
+        }`}
+        onmousedown={(e) => e.stopPropagation()}
+        role="toolbar"
+        tabindex="-1"
+      >
+        <button
+          type="button"
+          onclick={(e) => {
+            e.stopPropagation();
+            void copyAreaSelectionToClipboard();
+          }}
+          disabled={copyingClipboard}
+          class="px-2 py-0.5 rounded bg-sky-500 hover:bg-sky-400 text-white font-bold transition disabled:opacity-50"
+          title="선택한 영역을 모자이크·편집 내용과 함께 클립보드에 이미지로 복사 (Ctrl+C)"
+        >
+          📋 {copyingClipboard ? '복사 중...' : '복사 (Ctrl+C)'}
+        </button>
+        <button
+          type="button"
+          onclick={(e) => {
+            e.stopPropagation();
+            areaSelection = null;
+          }}
+          class="px-1.5 py-0.5 rounded hover:bg-white/15 text-slate-300 hover:text-white transition"
+          title="선택 해제 (ESC)"
+        >
+          ✕
+        </button>
+      </div>
     {/if}
   </div>
 {/snippet}
@@ -3410,6 +3607,17 @@
               <button onclick={() => selectCursorTool('hand')} class={`ribbon-btn ${cursorTool === 'hand' ? 'ribbon-btn-active' : ''}`}>
                 <svg class="ribbon-icon text-ez-red" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7 11.5V14m0-2.5v-6a1.5 1.5 0 113 0m-3 6a1.5 1.5 0 00-3 0v2a7.5 7.5 0 0015 0v-5a1.5 1.5 0 00-3 0m-6-3V11m0-5.5v-1a1.5 1.5 0 013 0v1m0 0V11m0-5.5a1.5 1.5 0 013 0v3m0 0V11"/></svg>
                 <span>손 도구</span>
+              </button>
+              <button
+                onclick={() => selectCursorTool('select_area')}
+                class={`ribbon-btn ${cursorTool === 'select_area' ? 'ribbon-btn-active' : ''}`}
+                title="페이지 컨텐츠 영역을 드래그해 선택한 뒤 Ctrl+C로 이미지 복사 (모자이크·편집 반영)"
+              >
+                <svg class="ribbon-icon text-sky-600" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2.5" d="M4 7V5a1 1 0 011-1h10a1 1 0 011 1v10a1 1 0 01-1 1h-2M4 11v4a1 1 0 001 1h4" />
+                  <path stroke-linecap="round" stroke-linejoin="round" fill="currentColor" stroke-width="1.2" d="M14 14l6 2.2-2.6 1-1.2 2.8L14 14z" />
+                </svg>
+                <span>선택 도구</span>
               </button>
               <button
                 onclick={() => {
@@ -3956,7 +4164,7 @@
                       >
                         {#if snapshot.capabilities.pdfiumAvailable && isTauri() && thumbnailsReady}
                           <img
-                            src={pageRenderUrl(activeTab.id, page.nodeId, 200, page.rotation)}
+                            src={pageRenderUrl(activeTab.id, page.nodeId, 200, page.rotation, pageMosaicKey(page))}
                             alt={`${idx + 1}페이지`}
                             class="w-full h-full block bg-white"
                             loading="lazy"
@@ -4273,6 +4481,49 @@
               </button>
               <span class="text-slate-400 hidden xl:inline">또는 페이지 원하는 위치를 클릭하세요</span>
             </div>
+          {:else if cursorTool === 'select_area'}
+            <div class="flex items-center gap-2.5 flex-wrap">
+              <span class="font-bold text-sky-300">⬚ 선택 도구:</span>
+              <span class="text-slate-200">
+                {#if areaSelection && areaSelection.tabId === activeTab?.id}
+                  선택된 영역을 <kbd class="px-1 py-0.5 rounded bg-white/15 font-mono text-[10px]">Ctrl+C</kbd>로 복사하세요 (모자이크·편집 반영)
+                {:else}
+                  페이지에서 복사할 컨텐츠 영역을 드래그해 선택하세요
+                {/if}
+              </span>
+              {#if areaSelection && areaSelection.tabId === activeTab?.id}
+                <button
+                  onclick={() => void copyAreaSelectionToClipboard()}
+                  disabled={copyingClipboard}
+                  class="px-2 py-0.5 rounded bg-sky-500 hover:bg-sky-400 text-white font-bold disabled:opacity-50"
+                >
+                  📋 선택 영역 복사 (Ctrl+C)
+                </button>
+                <button
+                  onclick={() => (areaSelection = null)}
+                  class="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-slate-200"
+                >
+                  선택 해제
+                </button>
+              {/if}
+            </div>
+          {:else if cursorTool === 'visual_mosaic'}
+            <div class="flex items-center gap-2.5 flex-wrap">
+              <span class="font-bold text-amber-300">▒ 모자이크:</span>
+              <div class="flex items-center gap-1.5">
+                <span class="text-slate-300">블록 크기</span>
+                <input type="range" min="6" max="28" step="1" bind:value={mosaicBlockPx} class="w-24 accent-ez-red" />
+                <span class="font-mono font-bold text-amber-300 w-9">{mosaicBlockPx}px</span>
+              </div>
+              <span class="text-slate-300">드래그 영역에 실제 모자이크를 적용합니다 (Ctrl+C · 영역 복사 자동 반영)</span>
+              <button
+                onclick={() => selectCursorTool('select_area')}
+                class="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-bold"
+                title="선택 도구로 전환해 모자이크된 영역 복사"
+              >
+                ⬚ 영역 선택 복사
+              </button>
+            </div>
           {:else}
             <span>
               활성 도구:
@@ -4285,11 +4536,9 @@
                       ? '강조 테두리 (페이지 위를 드래그하세요)'
                       : cursorTool === 'true_redaction'
                         ? '영구 가림 (드래그 영역을 저장 시 복원 불가하게 삭제)'
-                        : cursorTool === 'visual_mosaic'
-                          ? '모자이크 (페이지 위를 드래그하세요)'
-                          : cursorTool === 'sticky_note'
-                            ? '스티커 메모 (원하는 위치를 클릭하세요)'
-                            : '텍스트 추가 (원하는 위치를 클릭하세요)'}
+                        : cursorTool === 'sticky_note'
+                          ? '스티커 메모 (원하는 위치를 클릭하세요)'
+                          : '텍스트 추가 (원하는 위치를 클릭하세요)'}
               </strong>
             </span>
           {/if}
@@ -4387,7 +4636,7 @@
                 >
                   <div class={`relative w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${isSelected ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
                     {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
-                      <img src={pageRenderUrl(activeTab.id, p.nodeId, 320, p.rotation)} alt={`${idx + 1}페이지`} class="w-full h-full object-contain" loading="lazy" />
+                      <img src={pageRenderUrl(activeTab.id, p.nodeId, 320, p.rotation, pageMosaicKey(p))} alt={`${idx + 1}페이지`} class="w-full h-full object-contain" loading="lazy" />
                     {:else}
                       <div class="w-full h-full flex items-center justify-center text-xs text-slate-400">Page {idx + 1}</div>
                     {/if}

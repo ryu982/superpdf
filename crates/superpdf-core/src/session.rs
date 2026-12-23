@@ -5,10 +5,12 @@ use crate::history::{HistoryEntry, HistoryManager};
 use crate::model::{
     format_evidence_label, BookmarkItem, CompressionPreset, CorporateFooter, DocumentTab,
     DropTargetMode, EditLayer, EngineCapabilities, ExportOptions, ExportReport, FileFormat,
-    PageNode, PageRole, PiiMatch, RegisteredStamp, SearchHit, SiblingImageNav, SourceDocument,
-    WorkspaceSnapshot,
+    NormalizedRect, PageNode, PageRole, PiiMatch, RegisteredStamp, SearchHit, SiblingImageNav,
+    SourceDocument, WorkspaceSnapshot,
 };
-use crate::pdf_ops::{export_tab_to_pdf, extract_tab_text, inspect_pdf, parse_page_range_expr};
+use crate::pdf_ops::{
+    self, export_tab_to_pdf, extract_tab_text, inspect_pdf, parse_page_range_expr,
+};
 use crate::pii::scan_text_for_pii;
 use crate::render::PdfRenderer;
 use crate::stamps;
@@ -1896,6 +1898,63 @@ impl WorkspaceSession {
         }
     }
 
+    /// Snapshots the inputs needed to render a composited page (with mosaic/stamps/overlays)
+    /// outside the session mutex.
+    pub fn page_render_inputs(
+        &self,
+        tab_id: &str,
+        node_id: &str,
+    ) -> Result<(PageNode, PathBuf, PathBuf, Arc<PdfRenderer>)> {
+        let node = self
+            .get_page_node(tab_id, node_id)
+            .ok_or_else(|| SuperPdfError::NotFound("페이지를 찾을 수 없습니다.".into()))?
+            .clone();
+        let pdf_path = self
+            .resolve_source_pdf(&node.source_id)
+            .ok_or_else(|| SuperPdfError::NotFound("원본 PDF 경로를 찾을 수 없습니다.".into()))?
+            .to_path_buf();
+        Ok((node, pdf_path, self.stamps_dir.clone(), self.renderer()))
+    }
+
+    /// Renders a single page (or normalized crop region) with all edits (mosaic, redaction, stamps,
+    /// highlights, evidence numbers) burned into RGB pixels.
+    pub fn render_composited_page_rgb(
+        &self,
+        tab_id: &str,
+        node_id: &str,
+        width_px: u32,
+        crop: Option<NormalizedRect>,
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        let (node, pdf_path, stamps_dir, renderer) = self.page_render_inputs(tab_id, node_id)?;
+        pdf_ops::render_composited_page_rgb(
+            &node,
+            &pdf_path,
+            width_px,
+            crop,
+            &renderer,
+            Some(&stamps_dir),
+        )
+    }
+
+    /// Renders a single page (or normalized crop region) with all edits burned into PNG bytes.
+    pub fn render_composited_page_png(
+        &self,
+        tab_id: &str,
+        node_id: &str,
+        width_px: u32,
+        crop: Option<NormalizedRect>,
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        let (node, pdf_path, stamps_dir, renderer) = self.page_render_inputs(tab_id, node_id)?;
+        pdf_ops::render_composited_page_png(
+            &node,
+            &pdf_path,
+            width_px,
+            crop,
+            &renderer,
+            Some(&stamps_dir),
+        )
+    }
+
     pub fn export_tab_pages_as_pngs(
         &self,
         tab_id: &str,
@@ -1916,11 +1975,13 @@ impl WorkspaceSession {
                 .sources
                 .get(&p.source_id)
                 .ok_or_else(|| SuperPdfError::NotFound(p.source_id.clone()))?;
-            let png = self.renderer.render_page_png(
+            let (png, _, _) = pdf_ops::render_composited_page_png(
+                p,
                 &src.pdf_backing_path,
-                p.source_page_index,
-                p.rotation,
                 width_px,
+                None,
+                &self.renderer,
+                Some(&self.stamps_dir),
             )?;
             let out_file = output_dir.join(format!("{stem}_p{:03}.png", idx + 1));
             std::fs::write(&out_file, png)?;
