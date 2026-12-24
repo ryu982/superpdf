@@ -645,6 +645,71 @@ pub fn try_forward_to_existing_instance(_paths: &[PathBuf]) -> bool {
     false
 }
 
+/// Makes this process the one that later launches hand their files to. Fails while another process has
+/// that role, even one still starting up. Must be called on the main thread, which then keeps the role.
+#[cfg(target_os = "windows")]
+pub fn claim_main_instance(wait_ms: u32) -> bool {
+    hold_mutex(
+        &single_instance_pipe_name().replace(r"\\.\pipe\", r"Local\"),
+        wait_ms,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn claim_main_instance(_wait_ms: u32) -> bool {
+    true
+}
+
+/// Takes the named mutex for the calling thread; Windows frees it when that thread or process ends,
+/// however it ends. `false` while someone else holds it.
+#[cfg(target_os = "windows")]
+fn hold_mutex(name: &str, wait_ms: u32) -> bool {
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut core::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let mutex = unsafe { CreateMutexW(std::ptr::null_mut(), 0, to_wide(name).as_ptr()) };
+    if mutex == 0 {
+        // It belongs to a copy run as administrator, which cannot be handed files either
+        return true;
+    }
+    let held = matches!(
+        unsafe { WaitForSingleObject(mutex, wait_ms) },
+        WAIT_OBJECT_0 | WAIT_ABANDONED
+    );
+    if !held {
+        unsafe { CloseHandle(mutex) };
+    }
+    held
+}
+
+/// Hands `paths` to the main instance. Returns `false` when this process has to be the main instance.
+///
+/// Explorer starts one process per selected file, all at once. Any that came before the first one was
+/// listening, or while it was taking another file, used to open a whole window of its own.
+pub fn forward_to_main_instance(paths: &[PathBuf]) -> bool {
+    const GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    loop {
+        if try_forward_to_existing_instance(paths) {
+            return true;
+        }
+        if claim_main_instance(15) || start.elapsed() > GIVE_UP_AFTER {
+            return false;
+        }
+    }
+}
+
 /// Quick non-intrusive probe to check if another SuperPDF instance is already listening on its Named Pipe.
 /// Used when launching with `--tray` so a redundant startup launch exits silently without popping up the window.
 #[cfg(target_os = "windows")]
@@ -1596,6 +1661,26 @@ pub fn show_hwnd_maximized(_hwnd: isize) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn main_instance_role_passes_on_only_when_its_holder_ends() {
+        let name = format!(r"Local\SuperPDF_Test_{}", std::process::id());
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let name = name.clone();
+            move || {
+                held_tx.send(hold_mutex(&name, 0)).unwrap();
+                let _ = end_rx.recv();
+            }
+        });
+        assert!(held_rx.recv().unwrap());
+        assert!(!hold_mutex(&name, 20), "two processes would both open a window");
+        drop(end_tx);
+        holder.join().unwrap();
+        assert!(hold_mutex(&name, 1000), "files would wait for a program that is gone");
+    }
 
     #[test]
     fn test_saved_window_state_roundtrip_and_validation() {

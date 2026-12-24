@@ -8,6 +8,8 @@
   import SettingsModal, { DEFAULT_SHORTCUTS, type AppSettings } from './lib/SettingsModal.svelte';
   import StampModal from './lib/StampModal.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
+  import { PictureLoader } from './lib/pictures';
+  import { rowAt, rowsToMount } from './lib/windowing';
   import type {
     BookmarkItem,
     CompressionPreset,
@@ -113,7 +115,8 @@
     }
   });
 
-  let snapshot = $state<WorkspaceSnapshot>({
+  // Always replaced as a whole, never edited in place
+  let snapshot = $state.raw<WorkspaceSnapshot>({
     tabs: [],
     activeTabId: null,
     canUndo: false,
@@ -127,6 +130,7 @@
       platform: 'windows',
     },
     lastStatus: null,
+    converting: 0,
   });
 
   // ezPDF 3.0 Ribbon & Layout State
@@ -145,7 +149,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.21');
+  let appVersion = $state('0.3.22');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -172,9 +176,16 @@
   const MIN_TOOLBAR_ICON_PX = 14;
   const MAX_TOOLBAR_ICON_PX = 36;
   let zoomPct = $state(100);
+  let windowWidthPx = $state(1360);
   let viewportWidthPx = $state(1040);
+  let viewportHeightPx = $state(800);
+  let viewportScrollTop = $state(0);
   let viewportEl = $state<HTMLDivElement | null>(null);
+  let gridWidthPx = $state(1024);
   let navPaneScrollEl = $state<HTMLDivElement | null>(null);
+  let navPaneHeightPx = $state(800);
+  let navPaneScrollTop = $state(0);
+  let thumbListEl = $state<HTMLDivElement | null>(null);
   let nextThumbScrollAlign: 'center' | 'nearest' = 'center';
   let thumbAlignResetRaf: number | null = null;
   let lastThumbScrollAt = 0;
@@ -400,29 +411,6 @@
     return parts.join('|');
   }
 
-  const spreadPairs = $derived.by(() => {
-    if (!activeTab) return [] as Array<Array<{ page: PageNode; idx: number }>>;
-    const rows: Array<Array<{ page: PageNode; idx: number }>> = [];
-    for (let i = 0; i < activeTab.pages.length; i += 2) {
-      const row = [{ page: activeTab.pages[i], idx: i }];
-      if (activeTab.pages[i + 1]) row.push({ page: activeTab.pages[i + 1], idx: i + 1 });
-      rows.push(row);
-    }
-    return rows;
-  });
-
-  const tripleRows = $derived.by(() => {
-    if (!activeTab) return [] as Array<Array<{ page: PageNode; idx: number }>>;
-    const rows: Array<Array<{ page: PageNode; idx: number }>> = [];
-    for (let i = 0; i < activeTab.pages.length; i += 3) {
-      const row = [{ page: activeTab.pages[i], idx: i }];
-      if (activeTab.pages[i + 1]) row.push({ page: activeTab.pages[i + 1], idx: i + 1 });
-      if (activeTab.pages[i + 2]) row.push({ page: activeTab.pages[i + 2], idx: i + 2 });
-      rows.push(row);
-    }
-    return rows;
-  });
-
   const pagesPerSpread = $derived(
     viewMode === 'three_page' ? 3 : viewMode === 'two_page' ? 2 : 1,
   );
@@ -445,6 +433,127 @@
     }
     return list;
   });
+
+  function pageHeightPx(page: PageNode, widthPx: number): number {
+    const sideways = page.rotation % 180 === 90;
+    const w = sideways ? page.heightPt : page.widthPt;
+    const h = sideways ? page.widthPt : page.heightPt;
+    return (widthPx * h) / Math.max(1, w);
+  }
+
+  // Thumbnail list. A row is 12 padding + image + 4 + 15 page number, then 6 gap + 19 split button + 6 gap.
+  const THUMB_WIDTH_PX = 128;
+  const THUMB_OWN_PX = 31;
+  const THUMB_BELOW_PX = 31;
+  const thumbTops = $derived.by(() => {
+    const tops = [0];
+    for (const p of activeTab?.pages ?? []) {
+      tops.push(
+        tops[tops.length - 1] + pageHeightPx(p, THUMB_WIDTH_PX) + THUMB_OWN_PX + THUMB_BELOW_PX,
+      );
+    }
+    return tops;
+  });
+  const thumbFirst = $derived(rowAt(thumbTops, navPaneScrollTop - navPaneHeightPx));
+  const thumbLast = $derived(rowAt(thumbTops, navPaneScrollTop + 2 * navPaneHeightPx));
+  const thumbRows = $derived.by(() => {
+    const pages = activeTab?.pages ?? [];
+    return rowsToMount(thumbTops, thumbFirst, thumbLast, [selectedPageIdx, draggingIdx]).map(
+      (idx) => ({ page: pages[idx], idx }),
+    );
+  });
+
+  // Continuous view and grid: all pages in one scroll area, `stackCols` pages to a row
+  const STACK_GAP_PX = 20;
+  const GRID_LABEL_PX = 28;
+  const stackCols = $derived(
+    viewMode === 'grid' ? (windowWidthPx >= 1024 ? 4 : 3) : pagesPerSpread,
+  );
+  const stackPageWidthPx = $derived(
+    viewMode === 'grid'
+      ? (gridWidthPx - STACK_GAP_PX * (stackCols - 1)) / stackCols
+      : viewMode === 'three_page'
+        ? threePageWidthPx
+        : viewMode === 'two_page'
+          ? twoPageWidthPx
+          : singlePageWidthPx,
+  );
+  const stackTops = $derived.by(() => {
+    const pages = activeTab?.pages ?? [];
+    const tops = [0];
+    for (let i = 0; i < pages.length; i += stackCols) {
+      const rowHeight =
+        viewMode === 'grid'
+          ? stackPageWidthPx * 1.414 + GRID_LABEL_PX
+          : Math.max(
+              ...pages.slice(i, i + stackCols).map((p) => pageHeightPx(p, stackPageWidthPx)),
+            );
+      tops.push(tops[tops.length - 1] + rowHeight + STACK_GAP_PX);
+    }
+    return tops;
+  });
+  const stackFirst = $derived(rowAt(stackTops, viewportScrollTop - viewportHeightPx));
+  const stackLast = $derived(rowAt(stackTops, viewportScrollTop + 2 * viewportHeightPx));
+  const stackRows = $derived.by(() => {
+    const pages = activeTab?.pages ?? [];
+    const heldPageIdx = drawStart ? drawTargetPageIdx : draggingIdx;
+    const heldRow = heldPageIdx === null ? null : Math.floor(heldPageIdx / stackCols);
+    return rowsToMount(stackTops, stackFirst, stackLast, [heldRow]).map((row) => ({
+      top: stackTops[row],
+      pages: pages
+        .slice(row * stackCols, (row + 1) * stackCols)
+        .map((page, i) => ({ page, idx: row * stackCols + i })),
+    }));
+  });
+
+  function pageImageUrl(tabId: string, page: PageNode, widthPx: number): string {
+    return pageRenderUrl(
+      tabId,
+      page.nodeId,
+      computeRenderWidthPx(widthPx),
+      page.rotation,
+      pageMosaicKey(page),
+    );
+  }
+
+  const pagePictures = new PictureLoader(2);
+  const thumbPictures = new PictureLoader(4, true);
+  let aheadTimer: ReturnType<typeof setTimeout> | undefined;
+  let aheadImages: HTMLImageElement[] = [];
+
+  /** Once the pages and thumbnails on screen are in, fetches what may be opened next (the following pages, then the
+      first ones of the tabs on either side) so that a page turn or tab switch shows at once. */
+  function fetchAhead() {
+    clearTimeout(aheadTimer);
+    aheadTimer = setTimeout(async () => {
+      if (!activeTab || viewMode === 'grid' || isHiddenInTray) return;
+      const at = snapshot.tabs.indexOf(activeTab);
+      const nextSpread = currentSpreadStart + pagesPerSpread;
+      const urls = [
+        { tab: activeTab, from: nextSpread },
+        { tab: snapshot.tabs[at + 1], from: 0 },
+        { tab: snapshot.tabs[at - 1], from: 0 },
+      ].flatMap(({ tab, from }) =>
+        (tab?.pages.slice(from, from + pagesPerSpread) ?? []).map((page) =>
+          pageImageUrl(tab.id, page, stackPageWidthPx),
+        ),
+      );
+      const images: HTMLImageElement[] = [];
+      aheadImages = images;
+      // One at a time: whatever the reader does next waits for one page at most
+      for (const url of urls) {
+        // Also after the first one: the reader may have moved on to another tab meanwhile
+        if (thumbPictures.busy) return fetchAhead();
+        const img = new Image();
+        images.push(img);
+        await new Promise((done) => {
+          img.onload = img.onerror = done;
+          img.src = url;
+        });
+        if (aheadImages !== images) return;
+      }
+    }, 100);
+  }
 
   const canStepPrev = $derived(
     Boolean(activeTab && activeTab.pages.length > 0 && currentSpreadStart > 0),
@@ -733,11 +842,16 @@
 
   function applySnapshot(next: WorkspaceSnapshot, customToast?: string) {
     const prevTabId = snapshot.activeTabId;
+    if (switchingToTabId && next.tabs.some((t) => t.id === switchingToTabId)) {
+      next = { ...next, activeTabId: switchingToTabId };
+    }
     snapshot = next;
     const tab = snapshot.tabs.find((t) => t.id === snapshot.activeTabId) ?? snapshot.tabs[0];
     if (tab && tab.pages.length > 0) {
       if (next.activeTabId !== prevTabId) {
         selectedPageIdx = 0;
+        navPaneScrollTop = 0;
+        viewportScrollTop = 0;
         void resetPagedViewportScroll();
       } else {
         selectedPageIdx = Math.min(selectedPageIdx, tab.pages.length - 1);
@@ -750,6 +864,23 @@
     } else if (next.lastStatus) {
       notify(next.lastStatus);
     }
+  }
+
+  // Set until the backend knows about a tab switch: snapshots taken before that still name the old tab
+  let switchingToTabId: string | null = null;
+
+  /** Shows the tab at once; the backend only has to remember it. */
+  async function activateTab(tabId: string) {
+    if (tabId === snapshot.activeTabId) return;
+    switchingToTabId = tabId;
+    applySnapshot({ ...snapshot, lastStatus: null });
+    const known = await api.setActiveTab(tabId).then(
+      () => true,
+      () => false,
+    );
+    if (switchingToTabId !== tabId) return;
+    switchingToTabId = null;
+    if (!known) applySnapshot(await api.getSnapshot());
   }
 
   async function syncBackendSettings() {
@@ -842,21 +973,24 @@
     }
   }
 
+  // The mounted rows follow `viewportScrollTop`, so after a jump it must be right before the next paint
+  function scrollViewportTo(top: number) {
+    if (!viewportEl) return;
+    viewportEl.scrollTop = top;
+    viewportScrollTop = viewportEl.scrollTop;
+  }
+
   async function resetPagedViewportScroll() {
     await tick();
-    if (!viewportEl) return;
-    viewportEl.scrollTop = 0;
+    scrollViewportTo(0);
   }
 
   async function scrollToPageInContinuous(targetIdx: number) {
     programmaticScrollUntil = performance.now() + 260;
     await tick();
-    if (!viewportEl) return;
-    const targetEl = viewportEl.querySelector<HTMLElement>(`[data-page-index="${targetIdx}"]`);
-    if (!targetEl) return;
-    const vpRect = viewportEl.getBoundingClientRect();
-    const elRect = targetEl.getBoundingClientRect();
-    viewportEl.scrollTop += elRect.top - vpRect.top - 20;
+    const rowTop = stackTops[Math.floor(targetIdx / stackCols)];
+    // The viewport has 24px of padding; leave 20px of it above the page
+    if (rowTop !== undefined) scrollViewportTo(24 + rowTop - 20);
   }
 
   function setPageViewMode(mode: 'single' | 'two_page' | 'three_page') {
@@ -905,56 +1039,43 @@
     align: 'center' | 'nearest' = 'center',
     forceInstant = false,
   ) {
-    if (!showNavPane || navPaneTab !== 'pages' || !navPaneScrollEl || !activeTab) return;
+    if (!showNavPane || navPaneTab !== 'pages' || !navPaneScrollEl || !thumbListEl || !activeTab) {
+      return;
+    }
     if (targetIdx < 0 || targetIdx >= activeTab.pages.length) return;
 
     const container = navPaneScrollEl;
-    const targetEl = container.querySelector<HTMLElement>(`[data-thumb-index="${targetIdx}"]`);
-    if (!targetEl) return;
-
-    const cRect = container.getBoundingClientRect();
-    if (cRect.height <= 0) return;
-    const tRect = targetEl.getBoundingClientRect();
-    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+    navPaneScrollTop = container.scrollTop;
+    const viewHeight = container.clientHeight;
+    if (viewHeight <= 0) return;
+    const maxScroll = Math.max(0, container.scrollHeight - viewHeight);
     if (maxScroll <= 1) return;
+
+    const listTop =
+      container.scrollTop +
+      thumbListEl.getBoundingClientRect().top -
+      container.getBoundingClientRect().top;
+    const topOf = (idx: number) => listTop + thumbTops[idx];
+    const bottomOf = (idx: number) => listTop + thumbTops[idx + 1] - THUMB_BELOW_PX;
 
     let desiredTop = container.scrollTop;
     const pad = 10;
 
     if (align === 'nearest') {
-      if (tRect.top >= cRect.top + pad && tRect.bottom <= cRect.bottom - pad) {
-        return;
-      }
-      const elTopInScroll = container.scrollTop + (tRect.top - cRect.top);
-      const elBottomInScroll = container.scrollTop + (tRect.bottom - cRect.top);
-      if (tRect.top < cRect.top + pad) {
-        desiredTop = elTopInScroll - pad;
+      if (topOf(targetIdx) < container.scrollTop + pad) {
+        desiredTop = topOf(targetIdx) - pad;
+      } else if (bottomOf(targetIdx) > container.scrollTop + viewHeight - pad) {
+        desiredTop = bottomOf(targetIdx) - viewHeight + pad;
       } else {
-        desiredTop = elBottomInScroll - container.clientHeight + pad;
+        return;
       }
     } else {
       const spreadSize = viewMode === 'grid' ? 1 : pagesPerSpread;
       const spreadStart = Math.floor(targetIdx / spreadSize) * spreadSize;
       const spreadEnd = Math.min(activeTab.pages.length - 1, spreadStart + spreadSize - 1);
-      const firstEl =
-        spreadStart === targetIdx
-          ? targetEl
-          : container.querySelector<HTMLElement>(`[data-thumb-index="${spreadStart}"]`) ?? targetEl;
-      const lastEl =
-        spreadEnd === spreadStart
-          ? firstEl
-          : container.querySelector<HTMLElement>(`[data-thumb-index="${spreadEnd}"]`) ?? firstEl;
-
-      const fRect = firstEl.getBoundingClientRect();
-      const lRect = lastEl.getBoundingClientRect();
-      const groupTopInScroll = container.scrollTop + (fRect.top - cRect.top);
-      const groupBottomInScroll = container.scrollTop + (lRect.bottom - cRect.top);
-      const groupHeight = groupBottomInScroll - groupTopInScroll;
-
-      desiredTop = groupTopInScroll + groupHeight / 2 - container.clientHeight / 2;
-      const targetTopInScroll = container.scrollTop + (tRect.top - cRect.top);
-      if (desiredTop > targetTopInScroll - pad) {
-        desiredTop = targetTopInScroll - pad;
+      desiredTop = (topOf(spreadStart) + bottomOf(spreadEnd)) / 2 - viewHeight / 2;
+      if (desiredTop > topOf(targetIdx) - pad) {
+        desiredTop = topOf(targetIdx) - pad;
       }
     }
 
@@ -964,10 +1085,11 @@
 
     const now = performance.now();
     const rapidScroll = now - lastThumbScrollAt < 160;
-    const largeJump = delta > container.clientHeight * 1.6;
+    const largeJump = delta > viewHeight * 1.6;
     const behavior: ScrollBehavior = forceInstant || rapidScroll || largeJump ? 'auto' : 'smooth';
     lastThumbScrollAt = now;
     container.scrollTo({ top: desiredTop, behavior });
+    navPaneScrollTop = container.scrollTop;
   }
 
   function stepSpread(dir: -1 | 1): boolean {
@@ -987,6 +1109,7 @@
   }
 
   function onViewportScroll() {
+    if (viewportEl) viewportScrollTop = viewportEl.scrollTop;
     if (!settings.continuousScroll || viewMode === 'grid' || !viewportEl || !activeTab) return;
     if (performance.now() < programmaticScrollUntil) return;
     if (scrollSyncRaf !== null) return;
@@ -1518,13 +1641,27 @@
     if (next) applySnapshot(next);
   }
 
+  let imageStepsLeft = 0;
+  let steppingImage = false;
+
+  // Keys pressed while a photo is still opening add up to one jump, so a held arrow key never lags behind
   async function handleNavigateSiblingImage(delta: number) {
     if (!activeTab || !activeTab.siblingImageNav) return;
-    const next = await api.navigateSiblingImage(activeTab.id, delta).catch((e) => {
-      notify(String(e), true);
-      return null;
-    });
-    if (next) applySnapshot(next);
+    imageStepsLeft += delta;
+    if (steppingImage) return;
+    steppingImage = true;
+    const tabId = activeTab.id;
+    while (imageStepsLeft !== 0 && activeTab?.id === tabId) {
+      const steps = imageStepsLeft;
+      imageStepsLeft = 0;
+      const next = await api.navigateSiblingImage(tabId, steps).catch((e) => {
+        notify(String(e), true);
+        return null;
+      });
+      if (next) applySnapshot(next);
+    }
+    imageStepsLeft = 0;
+    steppingImage = false;
   }
 
   async function handleDeleteCurrentImageFile() {
@@ -1558,6 +1695,7 @@
   }
 
   function clearTransientMemoryState() {
+    aheadImages = [];
     searchHits = [];
     piiMatches = [];
     bookmarks = [];
@@ -1745,8 +1883,7 @@
     if (snapshot.tabs.length < 2) return;
     const cur = snapshot.tabs.findIndex((t) => t.id === activeTab?.id);
     const nextIdx = (cur + delta + snapshot.tabs.length) % snapshot.tabs.length;
-    const next = await api.setActiveTab(snapshot.tabs[nextIdx].id).catch(() => null);
-    if (next) applySnapshot(next);
+    await activateTab(snapshot.tabs[nextIdx].id);
   }
 
   function resolveCtrlTabIndex(e: KeyboardEvent): number | null {
@@ -1765,9 +1902,7 @@
 
   async function switchToTabIndex(tabIdx: number) {
     const target = snapshot.tabs[tabIdx];
-    if (!target || target.id === activeTab?.id) return;
-    const next = await api.setActiveTab(target.id).catch(() => null);
-    if (next) applySnapshot(next);
+    if (target) await activateTab(target.id);
   }
 
   async function setActivePageRole(role: PageRole) {
@@ -1920,7 +2055,7 @@
     if (!report) return false;
 
     const latest = await api.getSnapshot().catch(() => null);
-    if (latest) snapshot = latest;
+    if (latest) applySnapshot(latest);
 
     const kb = (report.fileSizeBytes / 1024).toFixed(1);
     const savedName = savePath.split(/[\\/]/).pop() ?? tab.title;
@@ -2318,25 +2453,33 @@
     }
   }
 
+  let searchRun = 0;
+
   async function runSearch(direction: 'first' | 'next' | 'prev' = 'first') {
     if (!activeTab || !searchQuery.trim()) {
       searchHits = [];
       return;
     }
     if (direction === 'first' || searchHits.length === 0) {
-      const hits = await api.searchTabText(activeTab.id, searchQuery.trim()).catch((e) => {
+      const tabId = activeTab.id;
+      const query = searchQuery.trim();
+      const run = ++searchRun;
+      notify(`"${query}" 검색 중...`);
+      const hits = await api.searchTabText(tabId, query).catch((e) => {
         notify(String(e), true);
-        return [] as SearchHit[];
+        return null;
       });
+      // The user may have moved to another tab or started another search meanwhile
+      if (!hits || run !== searchRun || activeTab?.id !== tabId) return;
       searchHits = hits;
       searchHitCursor = 0;
       if (hits.length > 0) {
         jumpToPage(hits[0].pageNumber);
         showNavPane = true;
         navPaneTab = 'search';
-        notify(`"${searchQuery.trim()}" 검색 결과: ${hits.length}개 페이지 일치`);
+        notify(`"${query}" 검색 결과: ${hits.length}개 페이지 일치`);
       } else {
-        notify(`"${searchQuery.trim()}" 검색 결과가 없습니다.`);
+        notify(`"${query}" 검색 결과가 없습니다.`);
       }
       return;
     }
@@ -2350,11 +2493,16 @@
 
   async function handleScanPii() {
     if (!activeTab) return;
+    const tabId = activeTab.id;
     scanningPii = true;
     showNavPane = true;
     navPaneTab = 'pii';
     try {
-      const found = await api.scanTabPii(activeTab.id);
+      const found = await api.scanTabPii(tabId);
+      if (activeTab?.id !== tabId) {
+        notify('탐색 중 다른 탭으로 이동해 결과를 표시하지 않았습니다. 해당 탭에서 다시 탐색하세요.');
+        return;
+      }
       piiMatches = found.map((m) => ({
         ...m,
         maskPreview: settings.partialMasking
@@ -2718,11 +2866,15 @@
         });
 
       // Listen for instant warm single-instance file opens from Explorer double-click!
-      listen<WorkspaceSnapshot>('superpdf://snapshot-updated', (event) => {
-        isHiddenInTray = false;
-        applySnapshot(event.payload);
-      }).then((fn) => {
+      listen<void>('superpdf://snapshot-updated', async () => {
+        applySnapshot(await api.getSnapshot());
+      }).then(async (fn) => {
         unlistenSnapshot = fn;
+        // A file may have arrived after the first snapshot but before this listener was in place
+        const now = await api.getSnapshot();
+        if (now.tabs.length !== snapshot.tabs.length || now.converting !== snapshot.converting) {
+          applySnapshot(now);
+        }
       });
 
       // Listen for window X / Alt+F4 / Tray Quit requests when modified documents exist
@@ -3233,6 +3385,8 @@
   });
 </script>
 
+<svelte:window bind:innerWidth={windowWidthPx} />
+
 {#snippet pageSurface(page: PageNode, idx: number, widthPx: number)}
   {@const effW = page.rotation % 180 === 90 ? page.heightPt : page.widthPt}
   {@const effH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt}
@@ -3256,14 +3410,14 @@
   >
     {#if snapshot.capabilities.pdfiumAvailable && isTauri() && !isHiddenInTray}
       <img
-        src={pageRenderUrl(activeTab!.id, page.nodeId, computeRenderWidthPx(widthPx), page.rotation, pageMosaicKey(page))}
+        use:pagePictures.show={pageImageUrl(activeTab!.id, page, widthPx)}
         alt={`${idx + 1}페이지 - ${page.sourceName}`}
         class="w-full h-full block pointer-events-none select-none"
-        loading={idx === selectedPageIdx ? 'eager' : 'lazy'}
         decoding={idx === selectedPageIdx ? 'sync' : 'async'}
         fetchpriority={idx === selectedPageIdx ? 'high' : 'auto'}
         onload={(e) => {
           if (idx === selectedPageIdx) handleMainPageImageReady(e.currentTarget as HTMLImageElement);
+          fetchAhead();
         }}
         onerror={() => {
           if (idx === selectedPageIdx) signalUiReady();
@@ -3616,7 +3770,7 @@
               ? 'bg-white border-ez-line border-b-white text-slate-900 font-semibold shadow-sm'
               : 'bg-slate-200/60 border-transparent text-slate-600 hover:bg-slate-200'
           }`}
-          onclick={() => api.setActiveTab(tab.id).then((s) => applySnapshot(s))}
+          onclick={() => activateTab(tab.id)}
           onauxclick={(e) => {
             if (e.button === 1) {
               e.preventDefault();
@@ -3625,7 +3779,7 @@
           }}
           role="tab"
           tabindex="0"
-          onkeydown={(e) => e.key === 'Enter' && api.setActiveTab(tab.id).then((s) => applySnapshot(s))}
+          onkeydown={(e) => e.key === 'Enter' && activateTab(tab.id)}
           title={`${tab.title}${tab.dirty && tab.pages.length > 0 ? ' (수정됨 · 저장 필요)' : ''} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
         >
           <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.dirty && tab.pages.length > 0 ? 'bg-amber-500' : tab.siblingImageNav ? 'bg-emerald-500' : 'bg-ez-red'}`}></span>
@@ -4350,7 +4504,12 @@
         </div>
 
         <!-- Pane Content -->
-        <div bind:this={navPaneScrollEl} class="flex-1 overflow-y-auto thin-scroll p-2.5 bg-[#FCFCFD]">
+        <div
+          bind:this={navPaneScrollEl}
+          bind:clientHeight={navPaneHeightPx}
+          onscroll={(e) => (navPaneScrollTop = e.currentTarget.scrollTop)}
+          class="flex-1 overflow-y-auto thin-scroll p-2.5 bg-[#FCFCFD]"
+        >
           {#if navPaneTab === 'pages'}
             {#if activeTab && activeTab.pages.length > 0}
               {#if effectiveSelectedNodeIds.length > 1}
@@ -4389,112 +4548,122 @@
                 </div>
               {/if}
               <div class="flex flex-col items-center gap-1.5">
-                {#each activeTab.pages as page, idx (page.nodeId)}
-                  {@const evLayers = pageEvidenceLayers(page)}
-                  {@const isSelected = effectiveSelectedNodeIds.includes(page.nodeId)}
-                  {@const isCurrentView = idx === selectedPageIdx}
-                  {@const thW = page.rotation % 180 === 90 ? page.heightPt : page.widthPt}
-                  {@const thH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt}
-                  <div
-                    data-thumb-index={idx}
-                    draggable="true"
-                    ondragstart={(e) => onThumbDragStart(e, idx)}
-                    ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
-                    ondragleave={() => { if (dragOverIdx === idx) dragOverIdx = null; }}
-                    ondrop={(e) => onThumbDrop(e, idx)}
-                    onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
-                    onclick={(e) => handleThumbnailClick(e, page, idx, viewMode === 'grid', true)}
-                    oncontextmenu={(e) => handleThumbnailContextMenu(e, page, idx, true)}
-                    role="button"
-                    tabindex="0"
-                    onkeydown={(e) => e.key === 'Enter' && jumpToPage(idx + 1)}
-                    title="클릭: 이동 · Ctrl+클릭: 개별 다중 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 메뉴"
-                    class={`group w-full flex flex-col items-center py-1.5 px-2 rounded cursor-grab active:cursor-grabbing select-none transition ${
-                      isSelected && effectiveSelectedNodeIds.length > 1
-                        ? 'bg-ez-soft/85 ring-1 ring-ez-softBorder'
-                        : ''
-                    } ${
-                      dragOverIdx === idx && draggingIdx !== null && draggingIdx !== idx
-                        ? idx < draggingIdx ? 'drag-insert-top' : 'drag-insert-bottom'
-                        : ''
-                    }`}
-                  >
-                    <div class="relative">
+                <div
+                  bind:this={thumbListEl}
+                  class="relative w-full shrink-0"
+                  style={`height: ${thumbTops[thumbTops.length - 1] - THUMB_BELOW_PX}px;`}
+                >
+                  {#each thumbRows as { page, idx } (page.nodeId)}
+                    {@const evLayers = pageEvidenceLayers(page)}
+                    {@const isSelected = effectiveSelectedNodeIds.includes(page.nodeId)}
+                    {@const isCurrentView = idx === selectedPageIdx}
+                    {@const thW = page.rotation % 180 === 90 ? page.heightPt : page.widthPt}
+                    {@const thH = page.rotation % 180 === 90 ? page.widthPt : page.heightPt}
+                    <div
+                      class="absolute inset-x-0 flex flex-col items-center gap-1.5"
+                      style={`top: ${thumbTops[idx]}px;`}
+                    >
                       <div
-                        class={`w-[128px] bg-white overflow-hidden transition shadow-sm ${
-                          isSelected
-                            ? 'border-2 border-ez-red shadow-md'
-                            : isCurrentView
-                              ? 'border-2 border-slate-500 shadow-sm'
-                              : 'border border-slate-300 group-hover:border-slate-400'
+                        data-thumb-index={idx}
+                        draggable="true"
+                        ondragstart={(e) => onThumbDragStart(e, idx)}
+                        ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
+                        ondragleave={() => { if (dragOverIdx === idx) dragOverIdx = null; }}
+                        ondrop={(e) => onThumbDrop(e, idx)}
+                        onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+                        onclick={(e) => handleThumbnailClick(e, page, idx, viewMode === 'grid', true)}
+                        oncontextmenu={(e) => handleThumbnailContextMenu(e, page, idx, true)}
+                        role="button"
+                        tabindex="0"
+                        onkeydown={(e) => e.key === 'Enter' && jumpToPage(idx + 1)}
+                        title="클릭: 이동 · Ctrl+클릭: 개별 다중 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 메뉴"
+                        class={`group w-full flex flex-col items-center py-1.5 px-2 rounded cursor-grab active:cursor-grabbing select-none transition ${
+                          isSelected && effectiveSelectedNodeIds.length > 1
+                            ? 'bg-ez-soft/85 ring-1 ring-ez-softBorder'
+                            : ''
+                        } ${
+                          dragOverIdx === idx && draggingIdx !== null && draggingIdx !== idx
+                            ? idx < draggingIdx ? 'drag-insert-top' : 'drag-insert-bottom'
+                            : ''
                         }`}
-                        style={`aspect-ratio: ${thW} / ${thH};`}
                       >
-                        {#if snapshot.capabilities.pdfiumAvailable && isTauri() && thumbnailsReady && !isHiddenInTray}
-                          <img
-                            src={pageRenderUrl(activeTab.id, page.nodeId, 200, page.rotation, pageMosaicKey(page))}
-                            alt={`${idx + 1}페이지`}
-                            class="w-full h-full block bg-white"
-                            loading="lazy"
-                            decoding="async"
-                            fetchpriority="low"
-                          />
-                        {:else}
-                          <div class="w-full h-full flex items-center justify-center text-slate-400">{idx + 1}</div>
-                        {/if}
-                      </div>
+                        <div class="relative">
+                          <div
+                            class={`w-[128px] bg-white overflow-hidden transition shadow-sm ${
+                              isSelected
+                                ? 'border-2 border-ez-red shadow-md'
+                                : isCurrentView
+                                  ? 'border-2 border-slate-500 shadow-sm'
+                                  : 'border border-slate-300 group-hover:border-slate-400'
+                            }`}
+                            style={`aspect-ratio: ${thW} / ${thH};`}
+                          >
+                            {#if snapshot.capabilities.pdfiumAvailable && isTauri() && thumbnailsReady && !isHiddenInTray}
+                              <img
+                                use:thumbPictures.show={pageRenderUrl(activeTab.id, page.nodeId, 200, page.rotation, pageMosaicKey(page))}
+                                alt={`${idx + 1}페이지`}
+                                class="w-full h-full block bg-white"
+                                decoding="async"
+                                fetchpriority="low"
+                              />
+                            {:else}
+                              <div class="w-full h-full flex items-center justify-center text-slate-400">{idx + 1}</div>
+                            {/if}
+                          </div>
 
-                      <span class="absolute top-1 left-1 px-1 rounded bg-black/65 text-white text-[9px] font-bold">{formatShortName(page.sourceFormat)}</span>
-                      {#if isSelected && effectiveSelectedNodeIds.length > 1}
-                        <span class="absolute top-1 right-1 w-4 h-4 rounded-full bg-ez-red text-white text-[10px] font-black flex items-center justify-center shadow group-hover:hidden">✓</span>
-                      {/if}
-                      {#if page.role === 'brief' && evLayers.length === 0}
-                        <span class="absolute bottom-1 left-1 px-1.5 rounded bg-sky-700/90 text-white text-[9px] font-bold">서면</span>
-                      {:else if evLayers.length > 0}
-                        <div class="absolute bottom-1 left-1 flex flex-wrap gap-0.5 max-w-[120px]">
-                          {#if page.role === 'brief'}
-                            <span class="px-1 rounded bg-sky-700/90 text-white text-[9px] font-bold">서면</span>
+                          <span class="absolute top-1 left-1 px-1 rounded bg-black/65 text-white text-[9px] font-bold">{formatShortName(page.sourceFormat)}</span>
+                          {#if isSelected && effectiveSelectedNodeIds.length > 1}
+                            <span class="absolute top-1 right-1 w-4 h-4 rounded-full bg-ez-red text-white text-[10px] font-black flex items-center justify-center shadow group-hover:hidden">✓</span>
                           {/if}
-                          {#each evLayers as evLayer (evLayer.id)}
-                            <button
-                              type="button"
-                              draggable="false"
-                              onmousedown={(e) => e.stopPropagation()}
-                              onclick={(e) => {
-                                e.stopPropagation();
-                                markLeftPaneInteraction();
-                                jumpToPage(idx + 1);
-                                openEvidenceMiniPopup(page.nodeId, idx, evLayer, e.currentTarget as HTMLElement, true);
-                              }}
-                              class={`px-1.5 py-0.5 rounded bg-rose-700/95 hover:bg-ez-red text-white text-[9px] font-bold leading-tight shadow-sm cursor-pointer hover:ring-2 hover:ring-amber-300/90 transition ${
-                                evidenceMiniEditor?.layerId === evLayer.id ? 'ring-2 ring-amber-300' : ''
-                              }`}
-                              title={`${evidenceShortText(evLayer.prefix, evLayer.number, evLayer.sub_number)} — 클릭하여 구분(노/사/증)·번호 수정`}
-                            >
-                              {evidenceShortText(evLayer.prefix, evLayer.number, evLayer.sub_number)}
-                            </button>
-                          {/each}
+                          {#if page.role === 'brief' && evLayers.length === 0}
+                            <span class="absolute bottom-1 left-1 px-1.5 rounded bg-sky-700/90 text-white text-[9px] font-bold">서면</span>
+                          {:else if evLayers.length > 0}
+                            <div class="absolute bottom-1 left-1 flex flex-wrap gap-0.5 max-w-[120px]">
+                              {#if page.role === 'brief'}
+                                <span class="px-1 rounded bg-sky-700/90 text-white text-[9px] font-bold">서면</span>
+                              {/if}
+                              {#each evLayers as evLayer (evLayer.id)}
+                                <button
+                                  type="button"
+                                  draggable="false"
+                                  onmousedown={(e) => e.stopPropagation()}
+                                  onclick={(e) => {
+                                    e.stopPropagation();
+                                    markLeftPaneInteraction();
+                                    jumpToPage(idx + 1);
+                                    openEvidenceMiniPopup(page.nodeId, idx, evLayer, e.currentTarget as HTMLElement, true);
+                                  }}
+                                  class={`px-1.5 py-0.5 rounded bg-rose-700/95 hover:bg-ez-red text-white text-[9px] font-bold leading-tight shadow-sm cursor-pointer hover:ring-2 hover:ring-amber-300/90 transition ${
+                                    evidenceMiniEditor?.layerId === evLayer.id ? 'ring-2 ring-amber-300' : ''
+                                  }`}
+                                  title={`${evidenceShortText(evLayer.prefix, evLayer.number, evLayer.sub_number)} — 클릭하여 구분(노/사/증)·번호 수정`}
+                                >
+                                  {evidenceShortText(evLayer.prefix, evLayer.number, evLayer.sub_number)}
+                                </button>
+                              {/each}
+                            </div>
+                          {/if}
+
+                          <div class="absolute top-1 right-1 hidden group-hover:flex gap-0.5">
+                            <button onclick={(e) => { e.stopPropagation(); void handleRotate(page.nodeId, 90); }} class="w-5 h-5 rounded bg-white/95 border border-slate-300 text-[10px] hover:bg-ez-soft" title="90° 회전">↻</button>
+                            <button onclick={(e) => { e.stopPropagation(); void handleDelete(page.nodeId); }} class="w-5 h-5 rounded bg-white/95 border border-slate-300 text-[10px] hover:bg-rose-100 hover:text-rose-700" title="삭제">✕</button>
+                          </div>
                         </div>
-                      {/if}
 
-                      <div class="absolute top-1 right-1 hidden group-hover:flex gap-0.5">
-                        <button onclick={(e) => { e.stopPropagation(); void handleRotate(page.nodeId, 90); }} class="w-5 h-5 rounded bg-white/95 border border-slate-300 text-[10px] hover:bg-ez-soft" title="90° 회전">↻</button>
-                        <button onclick={(e) => { e.stopPropagation(); void handleDelete(page.nodeId); }} class="w-5 h-5 rounded bg-white/95 border border-slate-300 text-[10px] hover:bg-rose-100 hover:text-rose-700" title="삭제">✕</button>
+                        <div class="mt-1 flex items-center gap-1.5">
+                          <span class={`px-2 py-0.5 rounded-sm text-[11px] font-bold tabular-nums leading-none ${isSelected ? 'bg-ez-red text-white' : 'text-slate-600'}`}>{idx + 1}</span>
+                          {#if page.layers.length > 0}
+                            <span class="text-[10px] text-ez-red font-semibold">· 편집 {page.layers.length}</span>
+                          {/if}
+                        </div>
                       </div>
-                    </div>
 
-                    <div class="mt-1 flex items-center gap-1.5">
-                      <span class={`px-2 py-0.5 rounded-sm text-[11px] font-bold tabular-nums leading-none ${isSelected ? 'bg-ez-red text-white' : 'text-slate-600'}`}>{idx + 1}</span>
-                      {#if page.layers.length > 0}
-                        <span class="text-[10px] text-ez-red font-semibold">· 편집 {page.layers.length}</span>
+                      {#if idx < activeTab.pages.length - 1}
+                        <button onclick={() => handleSplitAfter(idx)} class="text-[10px] px-2 py-0.5 rounded-full text-slate-400 hover:text-ez-red hover:bg-ez-soft transition">✂ 여기서 분할</button>
                       {/if}
                     </div>
-                  </div>
-
-                  {#if idx < activeTab.pages.length - 1}
-                    <button onclick={() => handleSplitAfter(idx)} class="text-[10px] px-2 py-0.5 rounded-full text-slate-400 hover:text-ez-red hover:bg-ez-soft transition">✂ 여기서 분할</button>
-                  {/if}
-                {/each}
+                  {/each}
+                </div>
 
                 <button
                   onclick={() => pickAndIngestFiles('merge_end')}
@@ -4835,6 +5004,7 @@
       <!-- Scrollable Viewport -->
       <div
         bind:this={viewportEl}
+        bind:clientHeight={viewportHeightPx}
         onscroll={onViewportScroll}
         class="flex-1 overflow-auto thin-scroll p-6 flex flex-col gap-5 relative"
       >
@@ -4885,66 +5055,69 @@
                 </div>
               {/if}
             </div>
-            <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-5">
-              {#each activeTab.pages as p, idx (p.nodeId)}
-                {@const isSelected = effectiveSelectedNodeIds.includes(p.nodeId)}
+            <div
+              bind:clientWidth={gridWidthPx}
+              class="relative"
+              style={`height: ${stackTops[stackTops.length - 1] - STACK_GAP_PX}px;`}
+            >
+              {#each stackRows as row (row.pages[0].page.nodeId)}
                 <div
-                  draggable="true"
-                  ondragstart={(e) => onThumbDragStart(e, idx)}
-                  ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
-                  ondrop={(e) => onThumbDrop(e, idx)}
-                  onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
-                  onclick={(e) => handleThumbnailClick(e, p, idx, true)}
-                  ondblclick={() => jumpToPage(idx + 1)}
-                  oncontextmenu={(e) => handleThumbnailContextMenu(e, p, idx)}
-                  role="button"
-                  tabindex="0"
-                  onkeydown={(e) => { if (e.key === 'Enter') jumpToPage(idx + 1); }}
-                  class="flex flex-col items-center cursor-pointer group select-none"
+                  class="absolute inset-x-0 grid grid-cols-3 lg:grid-cols-4 gap-5"
+                  style={`top: ${row.top}px;`}
                 >
-                  <div class={`relative w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${isSelected ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
-                    {#if snapshot.capabilities.pdfiumAvailable && isTauri() && !isHiddenInTray}
-                      <img src={pageRenderUrl(activeTab.id, p.nodeId, 320, p.rotation, pageMosaicKey(p))} alt={`${idx + 1}페이지`} class="w-full h-full object-contain" loading="lazy" />
-                    {:else}
-                      <div class="w-full h-full flex items-center justify-center text-xs text-slate-400">Page {idx + 1}</div>
-                    {/if}
-                    {#if isSelected && effectiveSelectedNodeIds.length > 1}
-                      <span class="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-ez-red text-white text-xs font-black flex items-center justify-center shadow">✓</span>
-                    {/if}
-                  </div>
-                  <div class="mt-2 flex items-center gap-1.5 text-xs text-slate-200">
-                    <span class={`px-2 py-0.5 rounded-sm font-bold ${isSelected ? 'bg-ez-red text-white' : 'bg-white/10'}`}>{idx + 1}</span>
-                    <span class="truncate max-w-[140px] opacity-80">{p.sourceName}</span>
-                  </div>
+                  {#each row.pages as { page: p, idx } (p.nodeId)}
+                    {@const isSelected = effectiveSelectedNodeIds.includes(p.nodeId)}
+                    <div
+                      draggable="true"
+                      ondragstart={(e) => onThumbDragStart(e, idx)}
+                      ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
+                      ondrop={(e) => onThumbDrop(e, idx)}
+                      onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+                      onclick={(e) => handleThumbnailClick(e, p, idx, true)}
+                      ondblclick={() => jumpToPage(idx + 1)}
+                      oncontextmenu={(e) => handleThumbnailContextMenu(e, p, idx)}
+                      role="button"
+                      tabindex="0"
+                      onkeydown={(e) => { if (e.key === 'Enter') jumpToPage(idx + 1); }}
+                      class="flex flex-col items-center cursor-pointer group select-none"
+                    >
+                      <div class={`relative w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${isSelected ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
+                        {#if snapshot.capabilities.pdfiumAvailable && isTauri() && !isHiddenInTray}
+                          <img use:thumbPictures.show={pageRenderUrl(activeTab.id, p.nodeId, 320, p.rotation, pageMosaicKey(p))} alt={`${idx + 1}페이지`} class="w-full h-full object-contain" />
+                        {:else}
+                          <div class="w-full h-full flex items-center justify-center text-xs text-slate-400">Page {idx + 1}</div>
+                        {/if}
+                        {#if isSelected && effectiveSelectedNodeIds.length > 1}
+                          <span class="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-ez-red text-white text-xs font-black flex items-center justify-center shadow">✓</span>
+                        {/if}
+                      </div>
+                      <div class="mt-2 flex items-center gap-1.5 text-xs text-slate-200">
+                        <span class={`px-2 py-0.5 rounded-sm font-bold ${isSelected ? 'bg-ez-red text-white' : 'bg-white/10'}`}>{idx + 1}</span>
+                        <span class="truncate max-w-[140px] opacity-80">{p.sourceName}</span>
+                      </div>
+                    </div>
+                  {/each}
                 </div>
               {/each}
             </div>
           </div>
 
         {:else if settings.continuousScroll}
-          {#if viewMode === 'two_page'}
-            {#each spreadPairs as row (row[0].page.nodeId)}
-              <div class="mx-auto flex items-start justify-center gap-4 shrink-0">
-                {#each row as item (item.page.nodeId)}
-                  {@render pageSurface(item.page, item.idx, twoPageWidthPx)}
+          <div
+            class="relative mx-auto shrink-0"
+            style={`width: ${stackPageWidthPx * stackCols + (stackCols - 1) * (stackCols === 3 ? 12 : 16)}px; height: ${stackTops[stackTops.length - 1] - STACK_GAP_PX}px;`}
+          >
+            {#each stackRows as row (row.pages[0].page.nodeId)}
+              <div
+                class={`absolute inset-x-0 flex items-start justify-center ${stackCols === 3 ? 'gap-3' : 'gap-4'}`}
+                style={`top: ${row.top}px;`}
+              >
+                {#each row.pages as item (item.page.nodeId)}
+                  {@render pageSurface(item.page, item.idx, stackPageWidthPx)}
                 {/each}
               </div>
             {/each}
-          {:else if viewMode === 'three_page'}
-            {#each tripleRows as row (row[0].page.nodeId)}
-              <div class="mx-auto flex items-start justify-center gap-3 shrink-0">
-                {#each row as item (item.page.nodeId)}
-                  {@render pageSurface(item.page, item.idx, threePageWidthPx)}
-                {/each}
-              </div>
-            {/each}
-          {:else}
-            {#each activeTab.pages as p, idx (p.nodeId)}
-              <div class="mx-auto shrink-0">
-                {@render pageSurface(p, idx, singlePageWidthPx)}
-              </div>
-            {/each}
-          {/if}
+          </div>
 
         {:else if viewMode === 'two_page'}
           <div class="m-auto flex items-start justify-center gap-4 shrink-0">
@@ -4972,6 +5145,15 @@
           <div class="bg-white rounded-lg px-5 py-3.5 shadow-2xl flex items-center gap-3 text-xs font-bold text-slate-800">
             <div class="w-4 h-4 rounded-full border-2 border-ez-red border-t-transparent animate-spin"></div>
             <span>{busyMessage}</span>
+          </div>
+        </div>
+      {/if}
+
+      {#if snapshot.converting > 0}
+        <div role="status" class="absolute top-3 inset-x-0 z-40 flex justify-center pointer-events-none">
+          <div class="bg-white rounded-lg px-4 py-2.5 shadow-xl flex items-center gap-3 text-xs font-bold text-slate-800">
+            <div class="w-4 h-4 rounded-full border-2 border-ez-red border-t-transparent animate-spin"></div>
+            <span>한글·Word 문서 {snapshot.converting}개 변환 중...</span>
           </div>
         </div>
       {/if}

@@ -106,7 +106,7 @@ pub struct RegisteredStamp {
     pub default_size_mm: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EditLayer {
     TextInsert {
@@ -288,7 +288,7 @@ pub fn format_evidence_label(prefix: &str, number: u32, sub_number: Option<&str>
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageNode {
     pub node_id: String,
@@ -422,6 +422,8 @@ pub struct WorkspaceSnapshot {
     pub can_redo: bool,
     pub capabilities: EngineCapabilities,
     pub last_status: Option<String>,
+    /// Hancom and Word documents still being converted.
+    pub converting: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

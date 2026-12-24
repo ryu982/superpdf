@@ -15,7 +15,7 @@ use crate::pii::scan_text_for_pii;
 use crate::render::PdfRenderer;
 use crate::stamps;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -25,6 +25,85 @@ pub struct PreparedFile {
     pub conv: crate::convert::ConversionResult,
     pub page_count: u32,
     pub dims: Vec<(f32, f32)>,
+    /// Place of a standalone image among the images in its folder.
+    pub sibling_nav: Option<SiblingImageNav>,
+}
+
+/// Private copy of a source PDF, made before the original file is overwritten.
+pub struct SourceBackup {
+    source_id: String,
+    original: PathBuf,
+    copy: PathBuf,
+}
+
+impl SourceBackup {
+    pub fn create(&self) -> Result<()> {
+        if let Some(dir) = self.copy.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::copy(&self.original, &self.copy)?;
+        Ok(())
+    }
+}
+
+/// The standalone image a quick-viewer tab shows, taken out of the session so that listing its folder
+/// and converting the next image do not hold the session lock.
+pub struct ViewerImage {
+    path: PathBuf,
+    name: String,
+    cache_dir: PathBuf,
+    prefer_native_com: bool,
+    image_margin_mm: f32,
+    renderer: Arc<PdfRenderer>,
+}
+
+impl ViewerImage {
+    /// Converts the image `delta` places away in the same folder (natural order, wrapping around).
+    pub fn step(&self, delta: i32) -> Result<Option<PreparedFile>> {
+        let siblings = list_sibling_images(&self.path);
+        if siblings.len() <= 1 {
+            return Ok(None);
+        }
+        let next = (self.index_in(&siblings) as i64 + delta as i64)
+            .rem_euclid(siblings.len() as i64) as usize;
+        self.prepare(&siblings, next).map(Some)
+    }
+
+    /// Deletes the image with `delete_fn`, then converts the one that takes its place, if any is left.
+    pub fn delete_and_step<F>(&self, delete_fn: F) -> Result<Option<PreparedFile>>
+    where
+        F: FnOnce(&Path) -> std::result::Result<(), String>,
+    {
+        let mut siblings = list_sibling_images(&self.path);
+        let deleted = self.index_in(&siblings);
+        delete_fn(&self.path)
+            .map_err(|msg| SuperPdfError::Image(format!("이미지 삭제 실패: {msg}")))?;
+        if siblings.len() <= 1 {
+            return Ok(None);
+        }
+        siblings.remove(deleted);
+        let next = deleted.min(siblings.len() - 1);
+        self.prepare(&siblings, next).map(Some)
+    }
+
+    fn index_in(&self, siblings: &[PathBuf]) -> usize {
+        siblings
+            .iter()
+            .position(|p| paths_equal_ci(p, &self.path))
+            .unwrap_or(0)
+    }
+
+    fn prepare(&self, siblings: &[PathBuf], index: usize) -> Result<PreparedFile> {
+        let mut file = prepare_file(
+            &siblings[index],
+            &self.cache_dir,
+            self.prefer_native_com,
+            self.image_margin_mm,
+            &self.renderer,
+        )?;
+        file.sibling_nav = sibling_nav(siblings, &siblings[index]);
+        Ok(file)
+    }
 }
 
 /// Snapshot of everything needed to export selected pages to PDF / HWP / HWPX / DOCX
@@ -306,48 +385,53 @@ pub fn prepare_ingest_files(
     image_margin_mm: f32,
     renderer: &PdfRenderer,
 ) -> Result<Vec<PreparedFile>> {
-    let inspect_fast = |pdf_path: &Path| -> Result<(u32, Vec<(f32, f32)>)> {
-        if renderer.is_available() {
-            if let Ok(res) = renderer.inspect_pdf(pdf_path) {
-                if res.0 > 0 {
-                    return Ok(res);
-                }
-            }
-        }
-        inspect_pdf(pdf_path)
+    let prepare = |path: &PathBuf| {
+        prepare_file(
+            path,
+            cache_dir,
+            prefer_native_com,
+            image_margin_mm,
+            renderer,
+        )
     };
 
-    if paths.len() == 1 {
-        let path = &paths[0];
-        let conv = ingest_and_convert(path, cache_dir, prefer_native_com, image_margin_mm)?;
-        let (page_count, dims) = inspect_fast(&conv.pdf_path)?;
-        return Ok(vec![PreparedFile {
-            orig_path: path.clone(),
-            conv,
-            page_count,
-            dims,
-        }]);
+    if let [path] = paths {
+        let mut file = prepare(path)?;
+        // Ignore ephemeral pasted clipboard files inside cache dir
+        if file.conv.format == FileFormat::Image && !path.starts_with(cache_dir) {
+            file.sibling_nav = sibling_nav(&list_sibling_images(path), path);
+        }
+        return Ok(vec![file]);
     }
 
-    let converted: Vec<Result<PreparedFile>> = paths
-        .par_iter()
-        .map(|path| {
-            let conv = ingest_and_convert(path, cache_dir, prefer_native_com, image_margin_mm)?;
-            let (page_count, dims) = inspect_fast(&conv.pdf_path)?;
-            Ok(PreparedFile {
-                orig_path: path.clone(),
-                conv,
-                page_count,
-                dims,
-            })
-        })
-        .collect();
+    let converted: Vec<Result<PreparedFile>> = paths.par_iter().map(prepare).collect();
+    converted.into_iter().collect()
+}
 
-    let mut prepared = Vec::with_capacity(paths.len());
-    for item in converted {
-        prepared.push(item?);
-    }
-    Ok(prepared)
+fn prepare_file(
+    path: &Path,
+    cache_dir: &Path,
+    prefer_native_com: bool,
+    image_margin_mm: f32,
+    renderer: &PdfRenderer,
+) -> Result<PreparedFile> {
+    let conv = ingest_and_convert(path, cache_dir, prefer_native_com, image_margin_mm)?;
+    let inspected = if renderer.is_available() {
+        renderer.inspect_pdf(&conv.pdf_path).ok()
+    } else {
+        None
+    };
+    let (page_count, dims) = match inspected {
+        Some(res) if res.0 > 0 => res,
+        _ => inspect_pdf(&conv.pdf_path)?,
+    };
+    Ok(PreparedFile {
+        orig_path: path.to_path_buf(),
+        conv,
+        page_count,
+        dims,
+        sibling_nav: None,
+    })
 }
 
 pub struct WorkspaceSession {
@@ -362,6 +446,7 @@ pub struct WorkspaceSession {
     renderer: Arc<PdfRenderer>,
     capabilities: EngineCapabilities,
     last_status: Option<String>,
+    converting: usize,
 }
 
 impl WorkspaceSession {
@@ -405,7 +490,40 @@ impl WorkspaceSession {
             renderer,
             capabilities,
             last_status: None,
+            converting: 0,
         }
+    }
+
+    /// Copy of one tab and its sources that shares the renderer. Searching, scanning or writing a large
+    /// document runs on the copy, so the live session is locked only for as long as this clone takes.
+    pub fn detach_tab(&self, tab_id: &str) -> Result<WorkspaceSession> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?
+            .clone();
+        let used: HashSet<&str> = tab.pages.iter().map(|p| p.source_id.as_str()).collect();
+        let sources = self
+            .sources
+            .iter()
+            .filter(|(id, _)| used.contains(id.as_str()))
+            .map(|(id, src)| (id.clone(), src.clone()))
+            .collect();
+        Ok(Self {
+            cache_dir: self.cache_dir.clone(),
+            stamps_dir: self.stamps_dir.clone(),
+            prefer_native_com: self.prefer_native_com,
+            image_margin_mm: self.image_margin_mm,
+            sources,
+            active_tab_id: Some(tab.id.clone()),
+            tabs: vec![tab],
+            history: HistoryManager::default(),
+            renderer: Arc::clone(&self.renderer),
+            capabilities: self.capabilities.clone(),
+            last_status: None,
+            converting: 0,
+        })
     }
 
     pub fn ingest_params(&self) -> (PathBuf, bool, f32, Arc<PdfRenderer>) {
@@ -485,6 +603,27 @@ impl WorkspaceSession {
             can_redo: self.history.can_redo(),
             capabilities: self.capabilities.clone(),
             last_status: self.last_status.clone(),
+            converting: self.converting,
+        }
+    }
+
+    /// Counts documents about to be converted by Hancom or Word, so that the window can say so.
+    pub fn begin_converting(&mut self, count: usize) {
+        self.converting += count;
+        self.last_status = None;
+    }
+
+    /// Opens a converted document (`None`: it failed) in a tab of its own. While others are still being
+    /// converted the tab in view stays, so the window does not jump from one to the next.
+    pub fn finish_converting(&mut self, prepared: Option<Vec<PreparedFile>>) {
+        self.converting -= 1;
+        self.last_status = None;
+        let in_view = self.active_tab_id.clone().filter(|_| self.converting > 0);
+        if let Some(prepared) = prepared {
+            let _ = self.commit_prepared_files(prepared, DropTargetMode::NewTab);
+        }
+        if in_view.is_some() {
+            self.active_tab_id = in_view;
         }
     }
 
@@ -579,64 +718,23 @@ impl WorkspaceSession {
         let mut first_orig_info: Option<(PathBuf, FileFormat)> = None;
         let mut total_ms = 0u64;
 
-        for PreparedFile {
-            orig_path,
-            conv,
-            page_count,
-            dims,
-        } in prepared
-        {
+        let mut sibling_nav: Option<SiblingImageNav> = None;
+
+        for mut file in prepared {
             if first_orig_info.is_none() {
-                first_orig_info = Some((orig_path.clone(), conv.format));
+                first_orig_info = Some((file.orig_path.clone(), file.conv.format));
+                sibling_nav = file.sibling_nav.take();
             }
-            let file_name = orig_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("문서")
-                .to_string();
             if first_title.is_none() {
-                let stem = orig_path
+                let stem = file
+                    .orig_path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("새 문서");
                 first_title = Some(format!("{stem}.pdf"));
             }
-            total_ms = total_ms.max(conv.elapsed_ms);
-
-            let source_id = Uuid::new_v4().to_string();
-            let tier_label = conv.tier.display_label().to_string();
-            let src_doc = SourceDocument {
-                id: source_id.clone(),
-                original_path: orig_path,
-                original_name: file_name.clone(),
-                format: conv.format,
-                conversion_tier: conv.tier,
-                conversion_label: tier_label.clone(),
-                pdf_backing_path: conv.pdf_path,
-                content_hash: conv.content_hash,
-                page_count,
-                conversion_ms: conv.elapsed_ms,
-                notice: conv.notice,
-            };
-            self.sources.insert(source_id.clone(), src_doc);
-
-            for idx in 0..page_count {
-                let (w_pt, h_pt) = dims.get(idx as usize).copied().unwrap_or((595.28, 841.89));
-                new_nodes.push(PageNode {
-                    node_id: Uuid::new_v4().to_string(),
-                    source_id: source_id.clone(),
-                    source_name: file_name.clone(),
-                    source_format: conv.format,
-                    conversion_tier: conv.tier,
-                    conversion_label: tier_label.clone(),
-                    source_page_index: idx,
-                    rotation: 0,
-                    width_pt: w_pt,
-                    height_pt: h_pt,
-                    role: PageRole::General,
-                    layers: Vec::new(),
-                });
-            }
+            total_ms = total_ms.max(file.conv.elapsed_ms);
+            new_nodes.extend(self.add_source(file));
         }
 
         // Opening a single existing disk file into a fresh tab starts clean (`dirty = false`).
@@ -716,13 +814,73 @@ impl WorkspaceSession {
             }
         };
 
-        self.refresh_tab_sibling_nav(&target_tab_id);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == target_tab_id) {
+            // Arrow keys step through the folder only while the tab shows one standalone image
+            tab.sibling_image_nav = sibling_nav.filter(|_| tab.pages.len() == 1);
+            if tab.sibling_image_nav.is_some() {
+                tab.title = tab.pages[0].source_name.clone();
+            }
+        }
 
         self.last_status = Some(format!(
             "{}개 파일 ({added_count}페이지) 변환·추가 완료 ({total_ms}ms)",
             file_count
         ));
         Ok(self.snapshot())
+    }
+
+    /// Registers a converted file and returns new page nodes for all of its pages.
+    fn add_source(&mut self, file: PreparedFile) -> Vec<PageNode> {
+        let PreparedFile {
+            orig_path,
+            conv,
+            page_count,
+            dims,
+            ..
+        } = file;
+        let file_name = orig_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("문서")
+            .to_string();
+        let source_id = Uuid::new_v4().to_string();
+        let tier_label = conv.tier.display_label().to_string();
+        let nodes = (0..page_count)
+            .map(|idx| {
+                let (w_pt, h_pt) = dims.get(idx as usize).copied().unwrap_or((595.28, 841.89));
+                PageNode {
+                    node_id: Uuid::new_v4().to_string(),
+                    source_id: source_id.clone(),
+                    source_name: file_name.clone(),
+                    source_format: conv.format,
+                    conversion_tier: conv.tier,
+                    conversion_label: tier_label.clone(),
+                    source_page_index: idx,
+                    rotation: 0,
+                    width_pt: w_pt,
+                    height_pt: h_pt,
+                    role: PageRole::General,
+                    layers: Vec::new(),
+                }
+            })
+            .collect();
+        self.sources.insert(
+            source_id.clone(),
+            SourceDocument {
+                id: source_id,
+                original_path: orig_path,
+                original_name: file_name,
+                format: conv.format,
+                conversion_tier: conv.tier,
+                conversion_label: tier_label,
+                pdf_backing_path: conv.pdf_path,
+                content_hash: conv.content_hash,
+                page_count,
+                conversion_ms: conv.elapsed_ms,
+                notice: conv.notice,
+            },
+        );
+        nodes
     }
 
     /// Ingests raw file/image bytes pasted from clipboard (`Ctrl+V`).
@@ -741,12 +899,12 @@ impl WorkspaceSession {
         self.ingest_files(&[tmp_file], target_mode)
     }
 
-    pub fn set_active_tab(&mut self, tab_id: &str) -> Result<WorkspaceSnapshot> {
+    pub fn set_active_tab(&mut self, tab_id: &str) -> Result<()> {
         if !self.tabs.iter().any(|t| t.id == tab_id) {
             return Err(SuperPdfError::NotFound(tab_id.into()));
         }
         self.active_tab_id = Some(tab_id.to_string());
-        Ok(self.snapshot())
+        Ok(())
     }
 
     pub fn close_tab(&mut self, tab_id: &str) -> Result<WorkspaceSnapshot> {
@@ -763,20 +921,36 @@ impl WorkspaceSession {
                 .map(|t| t.id.clone());
         }
         // Release cached PDFium file handles & prune unused source metadata for closed tabs
-        for p in &removed_tab.pages {
-            let still_used = self
-                .tabs
-                .iter()
-                .any(|t| t.pages.iter().any(|node| node.source_id == p.source_id));
-            if !still_used {
-                if let Some(src) = self.sources.get(&p.source_id) {
-                    self.renderer.evict_document(&src.pdf_backing_path);
-                }
-            }
+        let open: HashSet<&str> = self
+            .tabs
+            .iter()
+            .flat_map(|t| &t.pages)
+            .map(|p| p.source_id.as_str())
+            .collect();
+        let closed: HashSet<PathBuf> = removed_tab
+            .pages
+            .iter()
+            .filter(|p| !open.contains(p.source_id.as_str()))
+            .filter_map(|p| self.sources.get(&p.source_id))
+            .map(|src| src.pdf_backing_path.clone())
+            .collect();
+        if !closed.is_empty() {
+            self.evict_in_background(closed);
         }
         self.prune_unused_sources();
         self.last_status = Some("탭을 닫았습니다.".into());
         Ok(self.snapshot())
+    }
+
+    /// Dropping a document waits for the page PDFium is drawing at that moment, so callers holding the
+    /// session lock leave it to another thread.
+    fn evict_in_background(&self, paths: impl IntoIterator<Item = PathBuf> + Send + 'static) {
+        let renderer = Arc::clone(&self.renderer);
+        std::thread::spawn(move || {
+            for path in paths {
+                renderer.evict_document(&path);
+            }
+        });
     }
 
     pub fn rename_tab(&mut self, tab_id: &str, new_title: &str) -> Result<WorkspaceSnapshot> {
@@ -1566,7 +1740,8 @@ impl WorkspaceSession {
         self.history.clear();
         self.sources.clear();
         self.sources.shrink_to_fit();
-        self.renderer.clear_caches();
+        let renderer = Arc::clone(&self.renderer);
+        std::thread::spawn(move || renderer.clear_caches());
         self.last_status = Some("새 문서를 시작했습니다.".into());
         self.snapshot()
     }
@@ -1599,8 +1774,8 @@ impl WorkspaceSession {
             }
             retain
         });
-        for p in evicted_paths {
-            self.renderer.evict_document(&p);
+        if !evicted_paths.is_empty() {
+            self.evict_in_background(evicted_paths);
         }
         if self.sources.is_empty() {
             self.sources.shrink_to_fit();
@@ -1620,49 +1795,88 @@ impl WorkspaceSession {
         }
     }
 
-    pub fn export_tab(&mut self, tab_id: &str, options: &ExportOptions) -> Result<ExportReport> {
-        // If overwriting an open source PDF directly in-place, first snapshot its original backing PDF
-        // into `cache_dir` so in-memory layers, rotations, future zoom renders, repeated Ctrl+S saves,
-        // and Ctrl+Z undo never double-bake overlays onto an already-saved file!
-        for src in self.sources.values_mut() {
-            if paths_equal_ci(&src.pdf_backing_path, &options.output_path)
-                && src.pdf_backing_path.is_file()
-            {
-                std::fs::create_dir_all(&self.cache_dir)?;
-                let backup = self
+    /// Open documents that read straight from `output_path`. Before that file is overwritten they move to
+    /// a private copy of the original, so in-memory layers, rotations, future zoom renders, repeated Ctrl+S
+    /// saves, and Ctrl+Z undo never double-bake overlays onto an already-saved file!
+    pub fn source_backups_for(&self, output_path: &Path) -> Vec<SourceBackup> {
+        self.sources
+            .values()
+            .filter(|src| {
+                paths_equal_ci(&src.pdf_backing_path, output_path) && src.pdf_backing_path.is_file()
+            })
+            .map(|src| SourceBackup {
+                source_id: src.id.clone(),
+                original: src.pdf_backing_path.clone(),
+                copy: self
                     .cache_dir
-                    .join(format!("orig_backing_{}_{}.pdf", src.id, Uuid::new_v4()));
-                std::fs::copy(&src.pdf_backing_path, &backup)?;
-                self.renderer.evict_document(&src.pdf_backing_path);
-                src.pdf_backing_path = backup;
+                    .join(format!("orig_backing_{}_{}.pdf", src.id, Uuid::new_v4())),
+            })
+            .collect()
+    }
+
+    /// Points the session at copies already written with `SourceBackup::create`.
+    pub fn use_source_backups(&mut self, backups: Vec<SourceBackup>) {
+        for backup in backups {
+            if let Some(src) = self.sources.get_mut(&backup.source_id) {
+                src.pdf_backing_path = backup.copy;
             }
         }
+    }
 
-        let report = {
-            let tab = self
-                .tabs
-                .iter()
-                .find(|t| t.id == tab_id)
-                .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
-            export_tab_to_pdf(
-                tab,
-                &self.sources,
-                options,
-                &self.renderer,
-                Some(&self.stamps_dir),
-            )?
-        };
+    fn back_up_sources(&mut self, output_path: &Path) -> Result<()> {
+        let backups = self.source_backups_for(output_path);
+        for backup in &backups {
+            backup.create()?;
+        }
+        self.use_source_backups(backups);
+        Ok(())
+    }
 
+    /// Convenience synchronous save. The app runs the same steps without holding the session lock.
+    pub fn export_tab(&mut self, tab_id: &str, options: &ExportOptions) -> Result<ExportReport> {
+        self.back_up_sources(&options.output_path)?;
+        let saved = self.detach_tab(tab_id)?;
+        let report = saved.write_active_tab(options)?;
+        self.finish_export(&saved, options, &report);
+        Ok(report)
+    }
+
+    pub fn write_active_tab(&self, options: &ExportOptions) -> Result<ExportReport> {
+        let id = self.active_tab_id.as_deref().unwrap_or_default();
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| SuperPdfError::NotFound(id.into()))?;
+        export_tab_to_pdf(
+            tab,
+            &self.sources,
+            options,
+            &self.renderer,
+            Some(&self.stamps_dir),
+        )
+    }
+
+    /// Records that `saved` (the detached copy of a tab) is on disk. A tab edited while the file was
+    /// being written stays marked as unsaved.
+    pub fn finish_export(
+        &mut self,
+        saved: &WorkspaceSession,
+        options: &ExportOptions,
+        report: &ExportReport,
+    ) {
         let saved_name = options
             .output_path
             .file_name()
             .and_then(|s| s.to_str())
             .map(|s| s.to_string());
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.dirty = false;
-            tab.save_path = Some(options.output_path.clone());
-            if let Some(ref name) = saved_name {
-                tab.title = name.clone();
+        for saved_tab in &saved.tabs {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == saved_tab.id) {
+                tab.dirty = tab.pages != saved_tab.pages;
+                tab.save_path = Some(options.output_path.clone());
+                if let Some(ref name) = saved_name {
+                    tab.title = name.clone();
+                }
             }
         }
         self.last_status = Some(format!(
@@ -1670,7 +1884,6 @@ impl WorkspaceSession {
             saved_name.as_deref().unwrap_or("문서.pdf"),
             report.page_count
         ));
-        Ok(report)
     }
 
     /// Prepares a `SelectedExportJob` for ONLY the selected `node_ids` (in exact document order)
@@ -1695,21 +1908,7 @@ impl WorkspaceSession {
         }
 
         if format == ExportDocFormat::Pdf {
-            for src in self.sources.values_mut() {
-                if paths_equal_ci(&src.pdf_backing_path, &output_path)
-                    && src.pdf_backing_path.is_file()
-                {
-                    std::fs::create_dir_all(&self.cache_dir)?;
-                    let backup = self.cache_dir.join(format!(
-                        "orig_backing_{}_{}.pdf",
-                        src.id,
-                        Uuid::new_v4()
-                    ));
-                    std::fs::copy(&src.pdf_backing_path, &backup)?;
-                    self.renderer.evict_document(&src.pdf_backing_path);
-                    src.pdf_backing_path = backup;
-                }
-            }
+            self.back_up_sources(&output_path)?;
         }
 
         let tab = self
@@ -1996,122 +2195,71 @@ impl WorkspaceSession {
         Ok(items)
     }
 
-    /// Quick Image Viewer: when the tab displays a single standalone image file from disk,
-    /// navigates to the next (`delta > 0`) or previous (`delta < 0`) image in the same folder using natural sort order.
+    /// The image a quick-viewer tab shows: a single standalone image file from disk.
+    pub fn viewer_image(&self, tab_id: &str) -> Option<ViewerImage> {
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        let [page] = tab.pages.as_slice() else {
+            return None;
+        };
+        let src = self.sources.get(&page.source_id)?;
+        if page.source_format != FileFormat::Image || src.original_path.starts_with(&self.cache_dir)
+        {
+            return None;
+        }
+        Some(ViewerImage {
+            path: src.original_path.clone(),
+            name: src.original_name.clone(),
+            cache_dir: self.cache_dir.clone(),
+            prefer_native_com: self.prefer_native_com,
+            image_margin_mm: self.image_margin_mm,
+            renderer: Arc::clone(&self.renderer),
+        })
+    }
+
+    /// Shows `next` in place of `shown`, unless the tab moved on while `next` was being converted.
+    pub fn show_next_image(
+        &mut self,
+        tab_id: &str,
+        shown: &ViewerImage,
+        next: Option<PreparedFile>,
+    ) -> WorkspaceSnapshot {
+        let still_shown = self
+            .viewer_image(tab_id)
+            .is_some_and(|now| now.path == shown.path);
+        if let Some(mut file) = next.filter(|_| still_shown) {
+            let nav = file.sibling_nav.take();
+            let pages = self.add_source(file);
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.title = pages[0].source_name.clone();
+                if let Some(nav) = &nav {
+                    self.last_status = Some(format!(
+                        "{} ({}/{})",
+                        tab.title,
+                        nav.current_index + 1,
+                        nav.total_count
+                    ));
+                }
+                tab.pages = pages;
+                tab.dirty = false;
+                tab.save_path = None;
+                tab.sibling_image_nav = nav;
+            }
+        }
+        self.snapshot()
+    }
+
+    /// Quick Image Viewer: navigates to the next (`delta > 0`) or previous (`delta < 0`) image in the same
+    /// folder using natural sort order.
     pub fn navigate_sibling_image(
         &mut self,
         tab_id: &str,
         delta: i32,
     ) -> Result<WorkspaceSnapshot> {
-        let Some((orig_path, folder_name)) = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| {
-                if t.pages.len() == 1 && t.pages[0].source_format == FileFormat::Image {
-                    self.sources.get(&t.pages[0].source_id).map(|s| {
-                        let folder = s
-                            .original_path
-                            .parent()
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        (s.original_path.clone(), folder)
-                    })
-                } else {
-                    None
-                }
-            })
-        else {
+        let Some(shown) = self.viewer_image(tab_id) else {
             return Ok(self.snapshot());
         };
-
-        let siblings = list_sibling_images(&orig_path);
-        if siblings.len() <= 1 {
-            return Ok(self.snapshot());
-        }
-
-        let cur_idx = siblings
-            .iter()
-            .position(|p| paths_equal_ci(p, &orig_path))
-            .unwrap_or(0);
-        let total = siblings.len() as isize;
-        let next_idx = ((cur_idx as isize + delta as isize).rem_euclid(total)) as usize;
-        let next_path = siblings[next_idx].clone();
-
-        let conv = ingest_and_convert(
-            &next_path,
-            &self.cache_dir,
-            self.prefer_native_com,
-            self.image_margin_mm,
-        )?;
-        let (page_count, dims) = if self.renderer.is_available() {
-            self.renderer
-                .inspect_pdf(&conv.pdf_path)
-                .or_else(|_| inspect_pdf(&conv.pdf_path))?
-        } else {
-            inspect_pdf(&conv.pdf_path)?
-        };
-        let file_name = next_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("image")
-            .to_string();
-
-        let source_id = Uuid::new_v4().to_string();
-        let tier_label = conv.tier.display_label().to_string();
-        self.sources.insert(
-            source_id.clone(),
-            SourceDocument {
-                id: source_id.clone(),
-                original_path: next_path,
-                original_name: file_name.clone(),
-                format: conv.format,
-                conversion_tier: conv.tier,
-                conversion_label: tier_label.clone(),
-                pdf_backing_path: conv.pdf_path,
-                content_hash: conv.content_hash,
-                page_count,
-                conversion_ms: conv.elapsed_ms,
-                notice: conv.notice,
-            },
-        );
-
-        let (w_pt, h_pt) = dims.first().copied().unwrap_or((595.28, 841.89));
-        let new_node = PageNode {
-            node_id: Uuid::new_v4().to_string(),
-            source_id,
-            source_name: file_name.clone(),
-            source_format: conv.format,
-            conversion_tier: conv.tier,
-            conversion_label: tier_label,
-            source_page_index: 0,
-            rotation: 0,
-            width_pt: w_pt,
-            height_pt: h_pt,
-            role: PageRole::General,
-            layers: Vec::new(),
-        };
-
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.title = file_name.clone();
-            tab.pages = vec![new_node];
-            tab.dirty = false;
-            tab.save_path = None;
-            tab.sibling_image_nav = Some(SiblingImageNav {
-                current_index: next_idx,
-                total_count: siblings.len(),
-                folder_name,
-            });
-        }
-
-        self.last_status = Some(format!(
-            "{file_name} ({}/{})",
-            next_idx + 1,
-            siblings.len()
-        ));
-        Ok(self.snapshot())
+        let next = shown.step(delta)?;
+        Ok(self.show_next_image(tab_id, &shown, next))
     }
 
     /// Resolves the original image file path on disk for a given tab/page node when the source is an Image.
@@ -2139,191 +2287,40 @@ impl WorkspaceSession {
     where
         F: FnOnce(&Path) -> std::result::Result<(), String>,
     {
-        let Some((orig_path, orig_name, folder_name)) = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| {
-                if t.pages.len() == 1 && t.pages[0].source_format == FileFormat::Image {
-                    let src = self.sources.get(&t.pages[0].source_id)?;
-                    if src.original_path.starts_with(&self.cache_dir) || !src.original_path.is_file() {
-                        return None;
-                    }
-                    let folder = src
-                        .original_path
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    Some((src.original_path.clone(), src.original_name.clone(), folder))
-                } else {
-                    None
-                }
+        let shown = self.deletable_viewer_image(tab_id)?;
+        let next = shown.delete_and_step(delete_fn)?;
+        Ok(self.finish_image_delete(tab_id, &shown, next))
+    }
+
+    pub fn deletable_viewer_image(&self, tab_id: &str) -> Result<ViewerImage> {
+        self.viewer_image(tab_id)
+            .filter(|shown| shown.path.is_file())
+            .ok_or_else(|| {
+                SuperPdfError::NotFound("삭제할 원본 이미지 파일을 찾을 수 없습니다.".into())
             })
-        else {
-            return Err(SuperPdfError::NotFound(
-                "삭제할 원본 이미지 파일을 찾을 수 없습니다.".into(),
-            ));
+    }
+
+    /// Moves the tab on after its image `shown` was deleted, closing it when the folder has none left.
+    pub fn finish_image_delete(
+        &mut self,
+        tab_id: &str,
+        shown: &ViewerImage,
+        next: Option<PreparedFile>,
+    ) -> WorkspaceSnapshot {
+        let place = match next.as_ref().and_then(|f| f.sibling_nav.as_ref()) {
+            Some(nav) => format!("{}/{}", nav.current_index + 1, nav.total_count),
+            None => "폴더에 남은 이미지가 없습니다".into(),
         };
-
-        let siblings = list_sibling_images(&orig_path);
-        let cur_idx = siblings
-            .iter()
-            .position(|p| paths_equal_ci(p, &orig_path))
-            .unwrap_or(0);
-        let next_path = if siblings.len() > 1 {
-            if cur_idx + 1 < siblings.len() {
-                Some(siblings[cur_idx + 1].clone())
-            } else {
-                Some(siblings[cur_idx - 1].clone())
-            }
+        if next.is_some() {
+            self.show_next_image(tab_id, shown, next);
         } else {
-            None
-        };
-
-        delete_fn(&orig_path)
-            .map_err(|msg| SuperPdfError::Image(format!("이미지 삭제 실패: {msg}")))?;
-
-        if let Some(next_p) = next_path {
-            let conv = ingest_and_convert(
-                &next_p,
-                &self.cache_dir,
-                self.prefer_native_com,
-                self.image_margin_mm,
-            )?;
-            let (page_count, dims) = if self.renderer.is_available() {
-                self.renderer
-                    .inspect_pdf(&conv.pdf_path)
-                    .or_else(|_| inspect_pdf(&conv.pdf_path))?
-            } else {
-                inspect_pdf(&conv.pdf_path)?
-            };
-            let file_name = next_p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("image")
-                .to_string();
-            let remaining = list_sibling_images(&next_p);
-            let new_idx = remaining
-                .iter()
-                .position(|p| paths_equal_ci(p, &next_p))
-                .unwrap_or(0);
-
-            let source_id = Uuid::new_v4().to_string();
-            let tier_label = conv.tier.display_label().to_string();
-            self.sources.insert(
-                source_id.clone(),
-                SourceDocument {
-                    id: source_id.clone(),
-                    original_path: next_p,
-                    original_name: file_name.clone(),
-                    format: conv.format,
-                    conversion_tier: conv.tier,
-                    conversion_label: tier_label.clone(),
-                    pdf_backing_path: conv.pdf_path,
-                    content_hash: conv.content_hash,
-                    page_count,
-                    conversion_ms: conv.elapsed_ms,
-                    notice: conv.notice,
-                },
-            );
-
-            let (w_pt, h_pt) = dims.first().copied().unwrap_or((595.28, 841.89));
-            let new_node = PageNode {
-                node_id: Uuid::new_v4().to_string(),
-                source_id,
-                source_name: file_name.clone(),
-                source_format: conv.format,
-                conversion_tier: conv.tier,
-                conversion_label: tier_label,
-                source_page_index: 0,
-                rotation: 0,
-                width_pt: w_pt,
-                height_pt: h_pt,
-                role: PageRole::General,
-                layers: Vec::new(),
-            };
-
-            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                tab.title = file_name.clone();
-                tab.pages = vec![new_node];
-                tab.dirty = false;
-                tab.save_path = None;
-                tab.sibling_image_nav = Some(SiblingImageNav {
-                    current_index: new_idx,
-                    total_count: remaining.len().max(1),
-                    folder_name,
-                });
-            }
-
-            self.last_status = Some(format!(
-                "🗑 {orig_name} 휴지통으로 삭제됨 ({}/{})",
-                new_idx + 1,
-                remaining.len().max(1)
-            ));
-            Ok(self.snapshot())
-        } else {
-            // No more sibling images left in this folder -> close the tab cleanly
             self.tabs.retain(|t| t.id != tab_id);
             if self.active_tab_id.as_deref() == Some(tab_id) {
                 self.active_tab_id = self.tabs.first().map(|t| t.id.clone());
             }
-            self.last_status = Some(format!(
-                "🗑 {orig_name} 휴지통으로 삭제됨 (폴더에 남은 이미지가 없습니다)"
-            ));
-            Ok(self.snapshot())
         }
-    }
-
-    fn refresh_tab_sibling_nav(&mut self, tab_id: &str) {
-        let nav = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| {
-                if t.pages.len() == 1 && t.pages[0].source_format == FileFormat::Image {
-                    let src = self.sources.get(&t.pages[0].source_id)?;
-                    // Ignore ephemeral pasted clipboard files inside cache dir
-                    if src.original_path.starts_with(&self.cache_dir) {
-                        return None;
-                    }
-                    let siblings = list_sibling_images(&src.original_path);
-                    if siblings.is_empty() {
-                        return None;
-                    }
-                    let cur_idx = siblings
-                        .iter()
-                        .position(|p| paths_equal_ci(p, &src.original_path))
-                        .unwrap_or(0);
-                    let folder_name = src
-                        .original_path
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    Some((
-                        src.original_name.clone(),
-                        SiblingImageNav {
-                            current_index: cur_idx,
-                            total_count: siblings.len(),
-                            folder_name,
-                        },
-                    ))
-                } else {
-                    None
-                }
-            });
-
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            if let Some((orig_name, info)) = nav {
-                tab.title = orig_name;
-                tab.sibling_image_nav = Some(info);
-            } else {
-                tab.sibling_image_nav = None;
-            }
-        }
+        self.last_status = Some(format!("🗑 {} 휴지통으로 삭제됨 ({place})", shown.name));
+        self.snapshot()
     }
 
     /// Snapshots the inputs needed to render a composited page (with mosaic/stamps/overlays)
@@ -2472,8 +2469,15 @@ fn list_sibling_images(path: &Path) -> Vec<PathBuf> {
     };
     let mut files: Vec<PathBuf> = entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && is_supported_image_ext(p))
+        .map(|e| (e.path(), e.file_type()))
+        // The listing already carries the file type; asking again per file is slow in large or network folders
+        .filter(|(p, kind)| {
+            is_supported_image_ext(p)
+                && kind
+                    .as_ref()
+                    .is_ok_and(|k| k.is_file() || (k.is_symlink() && p.is_file()))
+        })
+        .map(|(p, _)| p)
         .collect();
     files.sort_by(|a, b| {
         let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -2481,6 +2485,26 @@ fn list_sibling_images(path: &Path) -> Vec<PathBuf> {
         natural_cmp(na, nb)
     });
     files
+}
+
+/// Place of `path` among the images of its folder.
+fn sibling_nav(siblings: &[PathBuf], path: &Path) -> Option<SiblingImageNav> {
+    if siblings.is_empty() {
+        return None;
+    }
+    Some(SiblingImageNav {
+        current_index: siblings
+            .iter()
+            .position(|p| paths_equal_ci(p, path))
+            .unwrap_or(0),
+        total_count: siblings.len(),
+        folder_name: path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string(),
+    })
 }
 
 fn paths_equal_ci(a: &Path, b: &Path) -> bool {

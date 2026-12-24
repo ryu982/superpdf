@@ -165,6 +165,7 @@ export interface WorkspaceSnapshot {
   canRedo: boolean;
   capabilities: EngineCapabilities;
   lastStatus: string | null;
+  converting: number;
 }
 
 export interface PiiMatch {

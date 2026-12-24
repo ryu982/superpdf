@@ -16,6 +16,11 @@ body,
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55), 0 1px 4px rgba(0, 0, 0, 0.35);
 }
 
+/* A page picture still waiting for its turn (lib/pictures.ts) shows blank paper, not its alt text */
+img:not([src]) {
+  color: transparent;
+}
+
 .ribbon-btn {
   display: flex;
   flex-direction: column;

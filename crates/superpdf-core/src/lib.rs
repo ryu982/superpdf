@@ -13,7 +13,7 @@ pub mod stamps;
 pub use error::{Result, SuperPdfError};
 pub use image_meta::{inspect_image_detailed, ImageDetailedInfo, ImageExifInfo, ImageGpsInfo};
 pub use model::*;
-pub use render::{PdfRenderer, RenderedBmp};
+pub use render::{MosaicRect, PageTile, PdfRenderer, RenderedBmp};
 pub use session::{
     prepare_ingest_files, run_selected_pages_export, PreparedFile, SelectedExportJob,
     WorkspaceSession,
@@ -926,6 +926,49 @@ mod tests {
     }
 
     #[test]
+    fn test_edit_made_while_a_save_is_running_stays_unsaved() {
+        let dir = tempdir().unwrap();
+        let png = dir.path().join("p.png");
+        make_sample_png(&png);
+        let pdf = dir.path().join("p.pdf");
+        convert::image_conv::convert_image_to_pdf(&png, &pdf).unwrap();
+
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        session.set_prefer_native_com(false);
+        let snap = session.ingest_files(&[pdf.clone()], DropTargetMode::NewTab).unwrap();
+        let tab_id = snap.active_tab_id.unwrap();
+        let page = [snap.tabs[0].pages[0].node_id.clone()];
+        session.rotate_pages(&tab_id, &page, 90).unwrap();
+
+        // Same steps as the app: back up, copy the tab, write without the lock, then report back
+        let options = ExportOptions {
+            output_path: pdf.clone(),
+            strip_metadata: false,
+            normalize_a4: false,
+            compression: CompressionPreset::Original,
+            redact_dpi: 200,
+            include_brief: true,
+            corporate_footer: None,
+        };
+        let backups = session.source_backups_for(&pdf);
+        assert_eq!(backups.len(), 1);
+        backups[0].create().unwrap();
+        session.use_source_backups(backups);
+        assert_ne!(session.resolve_source_pdf(&snap.tabs[0].pages[0].source_id), Some(pdf.as_path()));
+
+        let saved = session.detach_tab(&tab_id).unwrap();
+        let report = saved.write_active_tab(&options).unwrap();
+        session.rotate_pages(&tab_id, &page, 90).unwrap();
+        session.finish_export(&saved, &options, &report);
+        assert!(session.has_unsaved_changes(), "the second rotation is not in the file");
+
+        let saved = session.detach_tab(&tab_id).unwrap();
+        let report = saved.write_active_tab(&options).unwrap();
+        session.finish_export(&saved, &options, &report);
+        assert!(!session.has_unsaved_changes());
+    }
+
+    #[test]
     fn test_move_pages_contiguous_non_contiguous_and_undo() {
         let dir = tempdir().unwrap();
         let png = dir.path().join("p.png");
@@ -1026,24 +1069,22 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Live viewer BMP mosaic helper actually pixelates the center seam (purple-ish average!)
+        // 1. The live viewer image actually has the center seam pixelated
         let pdf_path = session
             .resolve_source_pdf(&snap.tabs[0].pages[0].source_id)
             .unwrap()
             .to_path_buf();
-        let raw_bmp = session
-            .renderer()
-            .render_page_bmp(&pdf_path, 0, 0, 800)
-            .unwrap();
-        let mosaiced_bmp = render::apply_mosaic_to_bmp_bytes(
-            &raw_bmp.bytes,
-            raw_bmp.width,
-            raw_bmp.height,
-            &[(0.30, 0.35, 0.40, 0.30, 20)],
-        );
+        let viewer_image = |mosaics: &[MosaicRect]| {
+            let tile = session
+                .renderer()
+                .render_page_tile(&pdf_path, 0, 0, 800, mosaics)
+                .unwrap();
+            image::load_from_memory(&tile.bytes).unwrap().to_rgb8()
+        };
         assert_ne!(
-            *raw_bmp.bytes, mosaiced_bmp,
-            "Live viewer BMP with mosaic must differ from raw un-mosaiced BMP"
+            viewer_image(&[]),
+            viewer_image(&[(0.30, 0.35, 0.40, 0.30, 20)]),
+            "Live viewer image with mosaic must differ from the un-mosaiced one"
         );
 
         // 2. Full-page composited PNG copy (Ctrl+C) reflects mosaic cleanly
@@ -1129,13 +1170,13 @@ mod tests {
 
         if session.capabilities().pdfium_available {
             let pdf_path = session.resolve_source_pdf(&source_id).unwrap().to_path_buf();
-            let _ = session.renderer().render_page_bmp(&pdf_path, 0, 0, 600).unwrap();
-            assert!(session.renderer().cached_bmp_bytes() > 0);
+            let _ = session.renderer().render_page_tile(&pdf_path, 0, 0, 600, &[]).unwrap();
+            assert!(session.renderer().cached_tile_bytes() > 0);
         }
 
-        // Trim while tab is still open: clears BMP tile cache while preserving open tab
+        // Trim while tab is still open: clears the tile cache while preserving open tab
         session.trim_memory();
-        assert_eq!(session.renderer().cached_bmp_bytes(), 0);
+        assert_eq!(session.renderer().cached_tile_bytes(), 0);
         assert_eq!(session.source_count(), 1);
 
         // Close last tab and trim for tray idle: clears sources + undo history + caches completely
@@ -1143,7 +1184,42 @@ mod tests {
         assert!(session.is_empty());
         session.trim_memory();
         assert_eq!(session.source_count(), 0);
-        assert_eq!(session.renderer().cached_bmp_bytes(), 0);
+        assert_eq!(session.renderer().cached_tile_bytes(), 0);
+    }
+
+    #[test]
+    fn page_pictures_outlive_a_closed_file_but_not_a_changed_one() {
+        let dir = tempdir().unwrap();
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        if !session.capabilities().pdfium_available {
+            return;
+        }
+        let png = dir.path().join("a.png");
+        make_sample_png(&png);
+        let snap = session.ingest_files(&[png], DropTargetMode::NewTab).unwrap();
+        let source = session.resolve_source_pdf(&snap.tabs[0].pages[0].source_id).unwrap();
+        let file = |i: usize| dir.path().join(format!("{i}.pdf"));
+        for i in 0..10 {
+            std::fs::copy(source, file(i)).unwrap();
+        }
+        let renderer = session.renderer();
+        let draw = |i: usize, width: u32| {
+            renderer.render_page_tile(&file(i), 0, 0, width, &[]).unwrap();
+        };
+        let is_kept = |width: u32| renderer.lookup_cached_tile(&file(0), 0, 0, width, &[]).is_some();
+
+        // More files than PDFium keeps open, then the first one again
+        (0..10).for_each(|i| draw(i, 200));
+        draw(0, 300);
+        assert!(is_kept(200) && is_kept(300));
+
+        let mut changed = std::fs::read(file(0)).unwrap();
+        changed.extend_from_slice(b"\n%changed\n");
+        std::fs::write(file(0), changed).unwrap();
+        draw(0, 400);
+        assert!(!is_kept(200) && !is_kept(300) && is_kept(400));
     }
 
     #[test]
@@ -1259,6 +1335,38 @@ mod tests {
                 assert!(z.by_name("BinData/image2.png").is_ok());
             }
         }
+    }
+
+    #[test]
+    fn converted_documents_leave_the_view_alone_until_the_last_one() {
+        let dir = tempdir().unwrap();
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        let documents: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(format!("{name}.png"));
+                make_sample_png(&path);
+                let (cache, com, margin, renderer) = session.ingest_params();
+                prepare_ingest_files(&[path], &cache, com, margin, &renderer).unwrap()
+            })
+            .collect();
+        let in_view = |session: &WorkspaceSession| {
+            let snap = session.snapshot();
+            let tab = snap.tabs.iter().find(|t| Some(&t.id) == snap.active_tab_id.as_ref());
+            (tab.map(|t| t.title.clone()).unwrap_or_default(), snap.tabs.len(), snap.converting)
+        };
+
+        session.begin_converting(4);
+        let mut documents = documents.into_iter();
+        session.finish_converting(documents.next());
+        assert_eq!(in_view(&session), ("a.png".into(), 1, 3));
+        session.finish_converting(documents.next());
+        assert_eq!(in_view(&session), ("a.png".into(), 2, 2));
+        session.finish_converting(None);
+        assert_eq!(in_view(&session), ("a.png".into(), 2, 1));
+        assert_eq!(session.snapshot().last_status, None, "no success message for a failed one");
+        session.finish_converting(documents.next());
+        assert_eq!(in_view(&session), ("c.png".into(), 3, 0));
     }
 
     #[test]

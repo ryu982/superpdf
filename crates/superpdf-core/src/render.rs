@@ -1,10 +1,12 @@
 use crate::error::{Result, SuperPdfError};
 use crate::model::{EditLayer, NormalizedRect};
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
 use lru::LruCache;
 use parking_lot::Mutex;
 use pdfium_render::prelude::*;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufReader, Cursor};
 use std::num::NonZeroUsize;
@@ -12,10 +14,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 const MAX_OPEN_DOCS: usize = 8;
-const MAX_BMP_CACHE_ENTRIES: usize = 80;
-const MAX_BMP_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MB budget (lean RAM while keeping smooth 400% zoom)
+const MAX_TILE_CACHE_ENTRIES: usize = 512;
+/// Up to about 4 MB per full-width page: the page in view and the next one of a dozen open tabs, plus thumbnails.
+const MAX_TILE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const TILE_JPEG_QUALITY: u8 = 90;
 const MAX_PNG_CACHE_ENTRIES: usize = 16;
 const MAX_RENDER_WIDTH_PX: u32 = 4096;
+
+/// Viewer mosaic: `(x, y, w, h)` as fractions of the page, plus the block size in px.
+pub type MosaicRect = (f32, f32, f32, f32, u8);
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct RenderCacheKey {
@@ -23,6 +30,35 @@ struct RenderCacheKey {
     page_index: u32,
     rotation: u16,
     target_width: u32,
+    mosaics: Vec<[u32; 5]>,
+}
+
+impl RenderCacheKey {
+    fn new(
+        pdf_path: &Path,
+        page_index: u32,
+        rotation: u16,
+        target_width: u32,
+        mosaics: &[MosaicRect],
+    ) -> Self {
+        Self {
+            pdf_path: pdf_path.to_path_buf(),
+            page_index,
+            rotation: rotation % 360,
+            target_width: target_width.clamp(120, MAX_RENDER_WIDTH_PX),
+            mosaics: mosaics
+                .iter()
+                .map(|m| [m.0.to_bits(), m.1.to_bits(), m.2.to_bits(), m.3.to_bits(), m.4 as u32])
+                .collect(),
+        }
+    }
+}
+
+/// A rendered page compressed for the web view.
+#[derive(Debug, Clone)]
+pub struct PageTile {
+    pub mime: &'static str,
+    pub bytes: Arc<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,28 +107,32 @@ fn global_engine_lock() -> &'static Mutex<Option<PdfiumEngine>> {
     GLOBAL_PDFIUM.get_or_init(|| Mutex::new(None))
 }
 
-struct BmpTileCache {
-    lru: LruCache<RenderCacheKey, RenderedBmp>,
+struct TileCache {
+    lru: LruCache<RenderCacheKey, PageTile>,
     total_bytes: usize,
     max_bytes: usize,
+    /// Size and time of each file when its tiles were drawn.
+    drawn_from: HashMap<PathBuf, (u64, u128)>,
 }
 
-impl BmpTileCache {
+impl TileCache {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             lru: LruCache::new(NonZeroUsize::new(max_entries.max(1)).unwrap()),
             total_bytes: 0,
             max_bytes,
+            drawn_from: HashMap::new(),
         }
     }
 
-    fn get(&mut self, key: &RenderCacheKey) -> Option<RenderedBmp> {
+    fn get(&mut self, key: &RenderCacheKey) -> Option<PageTile> {
         self.lru.get(key).cloned()
     }
 
-    fn put(&mut self, key: RenderCacheKey, val: RenderedBmp) {
+    fn put(&mut self, key: RenderCacheKey, val: PageTile) {
         let entry_size = val.bytes.len();
-        if let Some(old) = self.lru.put(key, val) {
+        // `push`, as `put` keeps quiet about a tile it drops to make room
+        if let Some((_, old)) = self.lru.push(key, val) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
         }
         self.total_bytes = self.total_bytes.saturating_add(entry_size);
@@ -119,6 +159,12 @@ impl BmpTileCache {
         }
     }
 
+    fn drop_outdated(&mut self, pdf_path: &Path, file: (u64, u128)) {
+        if self.drawn_from.insert(pdf_path.to_path_buf(), file) != Some(file) {
+            self.remove_path(pdf_path);
+        }
+    }
+
     fn clear(&mut self) {
         self.lru.clear();
         self.total_bytes = 0;
@@ -132,12 +178,12 @@ impl BmpTileCache {
 /// Thread-safe PDFium wrapper with:
 /// - Process-wide singleton `pdfium.dll` binding (zero duplicate DLL init, optional lazy init for `--tray` boot)
 /// - Persistent LRU cache of open `PdfDocument<'static>` handles (zero re-parse across pages/thumbnails/bookmarks)
-/// - Zero-copy 24-bit top-down BGR BMP rendering (~0.15ms encode vs ~100ms PNG) + byte-budgeted LRU tile cache
+/// - Byte-budgeted LRU cache of compressed viewer tiles (PNG, or JPEG for scans and photos)
 /// - Fast PNG encoding for export/clipboard
 pub struct PdfRenderer {
     dll_path: Option<PathBuf>,
     search_dirs: Vec<PathBuf>,
-    bmp_cache: Mutex<BmpTileCache>,
+    tile_cache: Mutex<TileCache>,
     png_cache: Mutex<LruCache<RenderCacheKey, Vec<u8>>>,
 }
 
@@ -163,7 +209,7 @@ impl PdfRenderer {
         Self {
             dll_path,
             search_dirs: extra_search_dirs.to_vec(),
-            bmp_cache: Mutex::new(BmpTileCache::new(MAX_BMP_CACHE_ENTRIES, MAX_BMP_CACHE_BYTES)),
+            tile_cache: Mutex::new(TileCache::new(MAX_TILE_CACHE_ENTRIES, MAX_TILE_CACHE_BYTES)),
             png_cache: Mutex::new(LruCache::new(NonZeroUsize::new(MAX_PNG_CACHE_ENTRIES).unwrap())),
         }
     }
@@ -190,22 +236,23 @@ impl PdfRenderer {
     }
 
     pub fn is_available(&self) -> bool {
-        global_engine_lock().lock().is_some() || self.dll_path.is_some()
+        // Path first: the engine lock is held for as long as a page takes to draw
+        self.dll_path.is_some() || global_engine_lock().lock().is_some()
     }
 
     pub fn dll_path(&self) -> Option<&Path> {
         self.dll_path.as_deref()
     }
 
-    /// Current BMP tile cache size in bytes (useful for diagnostics & memory tests).
-    pub fn cached_bmp_bytes(&self) -> usize {
-        self.bmp_cache.lock().total_bytes()
+    /// Current viewer tile cache size in bytes (useful for diagnostics & memory tests).
+    pub fn cached_tile_bytes(&self) -> usize {
+        self.tile_cache.lock().total_bytes()
     }
 
-    /// Purges all rendered BMP/PNG tiles AND closes all cached PDFium document handles
+    /// Purges all rendered tiles AND closes all cached PDFium document handles
     /// to reclaim maximum memory (e.g. when minimized to system tray or idle).
     pub fn clear_caches(&self) {
-        self.bmp_cache.lock().clear();
+        self.tile_cache.lock().clear();
         self.png_cache.lock().clear();
         let mut guard = global_engine_lock().lock();
         if let Some(engine) = guard.as_mut() {
@@ -230,7 +277,7 @@ impl PdfRenderer {
                 }
             }
         }
-        self.bmp_cache.lock().remove_path(pdf_path);
+        self.tile_cache.lock().remove_path(pdf_path);
         {
             let mut png = self.png_cache.lock();
             let keys: Vec<RenderCacheKey> = png
@@ -269,26 +316,42 @@ impl PdfRenderer {
         })
     }
 
-    /// Lock-free (wrt PDFium) cache probe for an already-rendered BMP tile.
-    pub fn lookup_cached_bmp(
+    /// Lock-free (wrt PDFium) cache probe for an already-rendered viewer tile.
+    pub fn lookup_cached_tile(
         &self,
         pdf_path: &Path,
         page_index: u32,
         rotation: u16,
         target_width: u32,
-    ) -> Option<RenderedBmp> {
-        let clamped_width = target_width.clamp(120, MAX_RENDER_WIDTH_PX);
-        let key = RenderCacheKey {
-            pdf_path: pdf_path.to_path_buf(),
-            page_index,
-            rotation: rotation % 360,
-            target_width: clamped_width,
-        };
-        self.bmp_cache.lock().get(&key)
+        mosaics: &[MosaicRect],
+    ) -> Option<PageTile> {
+        let key = RenderCacheKey::new(pdf_path, page_index, rotation, target_width, mosaics);
+        self.tile_cache.lock().get(&key)
     }
 
-    /// Renders a PDF page directly to a zero-compression 24-bit top-down BGR BMP (`~0.15ms` pack time),
-    /// backed by a byte-budgeted LRU cache and persistent PDFium document handle cache.
+    /// Renders a page for the viewer (mosaics burned in) and compresses it.
+    /// Compression runs after the PDFium lock is released, so another page can be drawn meanwhile.
+    pub fn render_page_tile(
+        &self,
+        pdf_path: &Path,
+        page_index: u32,
+        rotation: u16,
+        target_width: u32,
+        mosaics: &[MosaicRect],
+    ) -> Result<PageTile> {
+        let key = RenderCacheKey::new(pdf_path, page_index, rotation, target_width, mosaics);
+        if let Some(hit) = self.tile_cache.lock().get(&key) {
+            return Ok(hit);
+        }
+        let (mut rgb, w, h) =
+            self.render_page_rgb(pdf_path, page_index, rotation, key.target_width)?;
+        apply_mosaic_rgb(&mut rgb, w, h, mosaics);
+        let tile = encode_tile(&rgb, w, h)?;
+        self.tile_cache.lock().put(key, tile.clone());
+        Ok(tile)
+    }
+
+    /// Renders a PDF page to an uncompressed 24-bit top-down BGR BMP for the native Win32 instant preview.
     pub fn render_page_bmp(
         &self,
         pdf_path: &Path,
@@ -297,55 +360,22 @@ impl PdfRenderer {
         target_width: u32,
     ) -> Result<RenderedBmp> {
         let clamped_width = target_width.clamp(120, MAX_RENDER_WIDTH_PX);
-        let key = RenderCacheKey {
-            pdf_path: pdf_path.to_path_buf(),
-            page_index,
-            rotation: rotation % 360,
-            target_width: clamped_width,
-        };
-
-        if let Some(hit) = self.bmp_cache.lock().get(&key) {
-            return Ok(hit);
-        }
-
-        let bmp = self.with_doc(pdf_path, |doc| {
+        self.with_doc(pdf_path, |doc| {
             let page = doc
                 .pages()
                 .get(page_index as u16)
                 .map_err(|e| SuperPdfError::Pdf(format!("PDFium 페이지 로드 실패: {e}")))?;
-
-            let is_thumbnail = clamped_width <= 320;
-            let mut render_cfg = PdfRenderConfig::new()
-                .set_target_width(clamped_width as i32)
-                .set_format(PdfBitmapFormat::BGR)
-                .set_reverse_byte_order(false)
-                .rotate(to_pdfium_rotation(rotation), true)
-                .render_annotations(true);
-
-            if is_thumbnail {
-                render_cfg = render_cfg
-                    .set_image_smoothing(false)
-                    .render_form_data(false);
-            } else {
-                render_cfg = render_cfg.render_form_data(true);
-            }
-
             let bitmap = page
-                .render_with_config(&render_cfg)
+                .render_with_config(&viewer_render_config(rotation, clamped_width))
                 .map_err(|e| SuperPdfError::Pdf(format!("PDFium 렌더링 실패: {e}")))?;
             let w = bitmap.width().max(1) as u32;
             let h = bitmap.height().max(1) as u32;
-            let raw = bitmap.as_raw_bytes();
-            let bmp_bytes = pack_top_down_bgr24_bmp(w, h, &raw);
             Ok(RenderedBmp {
                 width: w,
                 height: h,
-                bytes: Arc::new(bmp_bytes),
+                bytes: Arc::new(pack_top_down_bgr24_bmp(w, h, &bitmap.as_raw_bytes())),
             })
-        })?;
-
-        self.bmp_cache.lock().put(key, bmp.clone());
-        Ok(bmp)
+        })
     }
 
     /// Renders a PDF page to fast-encoded RGB PNG bytes at `target_width` px (for PNG export / clipboard copy).
@@ -356,29 +386,14 @@ impl PdfRenderer {
         rotation: u16,
         target_width: u32,
     ) -> Result<Vec<u8>> {
-        let clamped_width = target_width.clamp(120, MAX_RENDER_WIDTH_PX);
-        let key = RenderCacheKey {
-            pdf_path: pdf_path.to_path_buf(),
-            page_index,
-            rotation: rotation % 360,
-            target_width: clamped_width,
-        };
+        let key = RenderCacheKey::new(pdf_path, page_index, rotation, target_width, &[]);
 
         if let Some(hit) = self.png_cache.lock().get(&key).cloned() {
             return Ok(hit);
         }
 
-        let (rgb, w, h) = self.render_page_rgb(pdf_path, page_index, rotation, clamped_width)?;
-        let mut png_bytes = Vec::with_capacity((w * h) as usize / 4);
-        let encoder = PngEncoder::new_with_quality(
-            &mut png_bytes,
-            CompressionType::Fast,
-            FilterType::NoFilter,
-        );
-        encoder
-            .write_image(&rgb, w, h, ColorType::Rgb8.into())
-            .map_err(|e| SuperPdfError::Image(format!("PNG 인코딩 실패: {e}")))?;
-
+        let (rgb, w, h) = self.render_page_rgb(pdf_path, page_index, rotation, key.target_width)?;
+        let png_bytes = encode_rgb_to_png(&rgb, w, h)?;
         self.png_cache.lock().put(key, png_bytes.clone());
         Ok(png_bytes)
     }
@@ -647,13 +662,8 @@ impl PdfRenderer {
                 .get(page_index as u16)
                 .map_err(|e| SuperPdfError::Pdf(format!("PDFium 페이지 로드 실패: {e}")))?;
 
-            let render_cfg = PdfRenderConfig::new()
-                .set_target_width(target_width as i32)
-                .set_format(PdfBitmapFormat::BGR)
-                .set_reverse_byte_order(true) // RGB24 directly!
-                .rotate(to_pdfium_rotation(rotation), true)
-                .render_form_data(true)
-                .render_annotations(true);
+            let render_cfg =
+                viewer_render_config(rotation, target_width).set_reverse_byte_order(true); // RGB24 directly!
 
             let bitmap = page
                 .render_with_config(&render_cfg)
@@ -697,6 +707,9 @@ impl PdfRenderer {
         if needs_reload {
             // Drop stale entry first so Windows releases any previous handle before reopening
             engine.open_docs.pop(&key);
+            self.tile_cache
+                .lock()
+                .drop_outdated(pdf_path, (file_len, mtime_ns));
             let file = open_shared_read_file(pdf_path)?;
             let reader = BufReader::with_capacity(64 * 1024, file);
             let doc = engine
@@ -759,7 +772,7 @@ fn paths_match(a: &Path, b: &Path) -> bool {
 }
 
 /// Packs PDFium's top-down BGR24 buffer directly into a valid 24-bit top-down Windows BMP (`biHeight < 0`).
-/// Zero color conversion, zero compression — runs in ~0.15ms even for a full page.
+/// Zero color conversion, zero compression.
 fn pack_top_down_bgr24_bmp(width: u32, height: u32, raw_bgr: &[u8]) -> Vec<u8> {
     let bmp_stride = ((width as usize) * 3 + 3) & !3;
     let pixel_bytes = bmp_stride * (height as usize);
@@ -812,6 +825,19 @@ fn pack_top_down_bgr24_bmp(width: u32, height: u32, raw_bgr: &[u8]) -> Vec<u8> {
     }
 
     out
+}
+
+/// Render settings shared by every viewer image; thumbnails trade smoothing and form fields for speed.
+fn viewer_render_config(rotation: u16, width: u32) -> PdfRenderConfig {
+    let is_thumbnail = width <= 320;
+    PdfRenderConfig::new()
+        .set_target_width(width as i32)
+        .set_format(PdfBitmapFormat::BGR)
+        .set_reverse_byte_order(false)
+        .rotate(to_pdfium_rotation(rotation), true)
+        .render_annotations(true)
+        .set_image_smoothing(!is_thumbnail)
+        .render_form_data(!is_thumbnail)
 }
 
 fn to_pdfium_rotation(deg: u16) -> PdfPageRenderRotation {
@@ -1028,33 +1054,110 @@ pub fn crop_rgb_image(rgb: &[u8], w: u32, h: u32, crop: NormalizedRect) -> (Vec<
 /// Encodes packed 24-bit RGB pixels into fast PNG bytes.
 pub fn encode_rgb_to_png(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     let mut png_bytes = Vec::with_capacity((w * h) as usize / 4);
-    let encoder = PngEncoder::new_with_quality(
-        &mut png_bytes,
-        CompressionType::Fast,
-        FilterType::NoFilter,
-    );
+    // `Up` is both faster and several times smaller than no filter on document pages
+    let encoder =
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::Up);
     encoder
         .write_image(rgb, w, h, ColorType::Rgb8.into())
         .map_err(|e| SuperPdfError::Image(format!("PNG 인코딩 실패: {e}")))?;
     Ok(png_bytes)
 }
 
-/// Applies real block-averaging mosaic directly onto a cached 24-bit top-down BGR BMP byte buffer
-/// (54-byte header + 4-byte-aligned top-down BGR rows) in sub-millisecond time for live viewer & thumbnails!
-pub fn apply_mosaic_to_bmp_bytes(
-    bmp_bytes: &[u8],
-    w: u32,
-    h: u32,
-    mosaics: &[(f32, f32, f32, f32, u8)],
-) -> Vec<u8> {
-    let mut out = bmp_bytes.to_vec();
-    if mosaics.is_empty() || w == 0 || h == 0 || out.len() < 54 {
-        return out;
+/// WebView2 copies every image byte on the app's UI thread, so a raw 41 MB page froze the window for
+/// over 100 ms each time it was shown. Flat pages (text, line art) stay lossless as PNG; scans and
+/// photos barely shrink that way, so they go out as high-quality JPEG.
+fn encode_tile(rgb: &[u8], w: u32, h: u32) -> Result<PageTile> {
+    let (mime, mut bytes) = if h <= u16::MAX as u32 && looks_photographic(rgb, w as usize) {
+        ("image/jpeg", encode_rgb_to_jpeg(rgb, w as usize, h as usize)?)
+    } else {
+        ("image/png", encode_rgb_to_png(rgb, w, h)?)
+    };
+    // It stays in the cache, and growing may have left it with twice the room it needs
+    bytes.shrink_to_fit();
+    Ok(PageTile {
+        mime,
+        bytes: Arc::new(bytes),
+    })
+}
+
+/// Scans and photos: more than a quarter of the pixels differ from their left neighbour (every 16th row sampled).
+fn looks_photographic(rgb: &[u8], width: usize) -> bool {
+    let (mut changed, mut total) = (0usize, 0usize);
+    for row in rgb.chunks_exact(width * 3).step_by(16) {
+        for x in (3..row.len()).step_by(3) {
+            changed += (row[x..x + 3] != row[x - 3..x]) as usize;
+            total += 1;
+        }
     }
-    let stride = (((w as usize) * 3) + 3) & !3;
-    if out.len() < 54 + stride * (h as usize) {
-        return out;
+    changed * 4 > total
+}
+
+/// Encodes horizontal strips on separate threads and joins them with restart markers into one ordinary
+/// baseline JPEG; on a single thread this would take longer than drawing the page. Uses its own threads
+/// because the rayon pool may be tied up converting Office files.
+fn encode_rgb_to_jpeg(rgb: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let blocks_per_row = width.div_ceil(8);
+    // The restart interval is a 16-bit block count, which caps the strip height
+    let rows_per_strip = height
+        .div_ceil(8)
+        .div_ceil(threads)
+        .min(u16::MAX as usize / blocks_per_row);
+    let strips = std::thread::scope(|scope| {
+        let jobs: Vec<_> = rgb
+            .chunks(rows_per_strip * 8 * width * 3)
+            .map(|strip| {
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    JpegEncoder::new_with_quality(&mut out, TILE_JPEG_QUALITY)
+                        .encode(
+                            strip,
+                            width as u32,
+                            (strip.len() / (width * 3)) as u32,
+                            ColorType::Rgb8.into(),
+                        )
+                        .map(|_| out)
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|job| job.join().expect("JPEG strip thread panicked"))
+            .collect::<image::ImageResult<Vec<Vec<u8>>>>()
+    })
+    .map_err(|e| SuperPdfError::Image(format!("JPEG 인코딩 실패: {e}")))?;
+
+    // Every strip carries the same headers (only the height differs): keep the first set
+    let first = &strips[0];
+    let segment_end =
+        |at: usize| at + 2 + u16::from_be_bytes([first[at + 2], first[at + 3]]) as usize;
+    let (mut sos, mut sof) = (2, 0);
+    while first[sos + 1] != 0xDA {
+        if first[sos + 1] == 0xC0 {
+            sof = sos;
+        }
+        sos = segment_end(sos);
     }
+    let scan_start = segment_end(sos);
+
+    let mut jpeg = Vec::with_capacity(strips.iter().map(Vec::len).sum());
+    jpeg.extend_from_slice(&first[..sos]);
+    jpeg[sof + 5..sof + 7].copy_from_slice(&(height as u16).to_be_bytes());
+    jpeg.extend_from_slice(&[0xFF, 0xDD, 0, 4]);
+    jpeg.extend_from_slice(&((rows_per_strip * blocks_per_row) as u16).to_be_bytes());
+    jpeg.extend_from_slice(&first[sos..scan_start]);
+    for (i, strip) in strips.iter().enumerate() {
+        if i > 0 {
+            jpeg.extend_from_slice(&[0xFF, 0xD0 + ((i - 1) % 8) as u8]);
+        }
+        jpeg.extend_from_slice(&strip[scan_start..strip.len() - 2]);
+    }
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    Ok(jpeg)
+}
+
+/// Applies real block-averaging mosaics directly onto packed 24-bit RGB rows for the live viewer & thumbnails.
+fn apply_mosaic_rgb(rgb: &mut [u8], w: u32, h: u32, mosaics: &[MosaicRect]) {
+    let stride = (w as usize) * 3;
     let min_block = if w < 320 { 2.0 } else { 4.0 };
     for &(x_pct, y_pct, w_pct, h_pct, block_px) in mosaics {
         let rx = (x_pct * w as f32).round().clamp(0.0, w as f32) as u32;
@@ -1074,31 +1177,25 @@ pub fn apply_mosaic_to_bmp_bytes(
             let mut bx = rx;
             while bx < x_end {
                 let cur_w = bx.saturating_add(step).min(x_end);
-                let mut sb = 0u64;
-                let mut sg = 0u64;
-                let mut sr = 0u64;
+                let mut sum = [0u64; 3];
                 let mut cnt = 0u64;
                 for y in by..cur_h {
-                    let row_off = 54 + (y as usize) * stride;
+                    let row_off = (y as usize) * stride;
                     for x in bx..cur_w {
                         let off = row_off + (x as usize) * 3;
-                        sb += out[off] as u64;
-                        sg += out[off + 1] as u64;
-                        sr += out[off + 2] as u64;
+                        for c in 0..3 {
+                            sum[c] += rgb[off + c] as u64;
+                        }
                         cnt += 1;
                     }
                 }
                 if cnt > 0 {
-                    let ab = (sb / cnt) as u8;
-                    let ag = (sg / cnt) as u8;
-                    let ar = (sr / cnt) as u8;
+                    let avg = sum.map(|s| (s / cnt) as u8);
                     for y in by..cur_h {
-                        let row_off = 54 + (y as usize) * stride;
+                        let row_off = (y as usize) * stride;
                         for x in bx..cur_w {
                             let off = row_off + (x as usize) * 3;
-                            out[off] = ab;
-                            out[off + 1] = ag;
-                            out[off + 2] = ar;
+                            rgb[off..off + 3].copy_from_slice(&avg);
                         }
                     }
                 }
@@ -1107,7 +1204,6 @@ pub fn apply_mosaic_to_bmp_bytes(
             by = cur_h;
         }
     }
-    out
 }
 
 fn apply_mosaic_rgba(img: &mut RgbaImage, rx: u32, ry: u32, rw: u32, rh: u32, block: u32) {
@@ -1225,4 +1321,56 @@ pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
     let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
     Some((r, g, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Noise on a gradient, sized so the last strip and last column are partial 8x8 blocks.
+    fn noisy_page(w: usize, h: usize) -> Vec<u8> {
+        let mut seed = 7u32;
+        (0..w * h * 3)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ((i / 3 % w) * 180 / w) as u8 + (seed >> 28) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn photo_tile_is_one_valid_jpeg_across_strip_joins() {
+        let (w, h) = (1003usize, 1501usize);
+        let rgb = noisy_page(w, h);
+        let tile = encode_tile(&rgb, w as u32, h as u32).unwrap();
+        assert_eq!(tile.mime, "image/jpeg");
+        let back = image::load_from_memory(&tile.bytes).unwrap().to_rgb8();
+        assert_eq!(back.dimensions(), (w as u32, h as u32));
+        for (y, (a, b)) in rgb.chunks(w * 3).zip(back.chunks(w * 3)).enumerate() {
+            let err: u32 = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u32).sum();
+            assert!(err / (w as u32 * 3) < 8, "row {y} was decoded wrongly");
+        }
+    }
+
+    #[test]
+    fn tile_cache_counts_only_what_it_still_holds() {
+        let mut cache = TileCache::new(10, 1000);
+        for page in 0..100 {
+            let tile = PageTile { mime: "image/png", bytes: Arc::new(vec![0; 50]) };
+            cache.put(RenderCacheKey::new(Path::new("a.pdf"), page, 0, 200, &[]), tile);
+        }
+        assert_eq!((cache.lru.len(), cache.total_bytes()), (10, 500));
+    }
+
+    #[test]
+    fn text_tile_is_lossless_png() {
+        let (w, h) = (400usize, 300usize);
+        let mut rgb = vec![255u8; w * h * 3];
+        for y in (20..280).step_by(20) {
+            rgb[(y * w + 40) * 3..(y * w + 300) * 3].fill(0);
+        }
+        let tile = encode_tile(&rgb, w as u32, h as u32).unwrap();
+        assert_eq!(tile.mime, "image/png");
+        assert_eq!(image::load_from_memory(&tile.bytes).unwrap().to_rgb8().into_raw(), rgb);
+    }
 }
