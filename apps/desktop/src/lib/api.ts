@@ -6,6 +6,7 @@ import type {
   ExportOptions,
   ExportReport,
   ImageDetailedInfo,
+  MemoryTrimReport,
   NormalizedRect,
   PageRole,
   PiiMatch,
@@ -228,6 +229,11 @@ export const api = {
       insertAt: insertAt ?? null,
     }),
 
+  hideToTray: () => invoke<void>('hide_to_tray'),
+  isAutostartTrayEnabled: () => invoke<boolean>('is_autostart_tray_enabled'),
+  setAutostartTrayEnabled: (enabled: boolean) =>
+    invoke<boolean>('set_autostart_tray_enabled', { enabled }),
+  trimMemoryNow: () => invoke<MemoryTrimReport>('trim_memory_now'),
   quitApp: () => invoke<void>('quit_app'),
 
   isDefaultViewerRegistered: () => invoke<boolean>('is_default_viewer_registered'),

@@ -11,13 +11,15 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use superpdf_core::{
     inspect_image_detailed, prepare_ingest_files, BookmarkItem, DropTargetMode, EditLayer,
     ExportOptions, ExportReport, ImageDetailedInfo, NormalizedRect, PageRole, PdfRenderer,
     PiiMatch, RegisteredStamp, SearchHit, WorkspaceSession, WorkspaceSnapshot,
 };
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, UriSchemeResponder};
 
 static EMBEDDED_PDFIUM_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pdfium.dll.zlib"));
@@ -198,6 +200,92 @@ pub struct AppState {
     pub staged_update: Mutex<Option<updater::StagedUpdate>>,
     pub render_worker: Arc<PriorityRenderWorker>,
     pub main_hwnd: AtomicIsize,
+    pub hidden_in_tray: AtomicBool,
+    pub has_shown_once: AtomicBool,
+    pub tray_autostart_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryTrimReport {
+    trimmed_processes: usize,
+    before_mb: f64,
+    after_mb: f64,
+}
+
+fn trim_app_memory_internal(app: &tauri::AppHandle) -> MemoryTrimReport {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.session.lock().trim_memory();
+    }
+    let (trimmed, before_b, after_b) = win_platform::trim_process_tree_working_set();
+    MemoryTrimReport {
+        trimmed_processes: trimmed,
+        before_mb: (before_b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+        after_mb: (after_b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+    }
+}
+
+fn show_main_window_from_tray(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    state.hidden_in_tray.store(false, Ordering::SeqCst);
+    let hwnd = state.main_hwnd.load(Ordering::SeqCst);
+    let first_show = !state.has_shown_once.swap(true, Ordering::SeqCst);
+
+    if let Some(win) = app.get_webview_window("main") {
+        if first_show {
+            let base_dir = app
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| resolve_local_data_dir());
+            if let Some(st) = win_platform::load_saved_window_state(&base_dir) {
+                win_platform::apply_saved_window_bounds(hwnd, st);
+                if st.maximized {
+                    win_platform::show_hwnd_maximized(hwnd);
+                } else {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                }
+            } else {
+                let _ = win.unminimize();
+                let _ = win.show();
+            }
+        } else {
+            let _ = win.unminimize();
+            let _ = win.show();
+        }
+        let _ = win.set_focus();
+    }
+    win_platform::bring_hwnd_to_foreground(hwnd);
+    let _ = app.emit("superpdf://restored-from-tray", ());
+}
+
+fn hide_main_window_to_tray(app: &tauri::AppHandle) {
+    // Save current window bounds BEFORE hiding while the window rect is still valid!
+    persist_main_window_state(app);
+    if let Some(state) = app.try_state::<AppState>() {
+        state.hidden_in_tray.store(true, Ordering::SeqCst);
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    let _ = app.emit("superpdf://hidden-to-tray", ());
+
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        // Immediate cache & working-set trim
+        let _ = trim_app_memory_internal(&app_clone);
+        // Second pass after WebView2 drops unmounted image textures & runs idle GC
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        if app_clone
+            .try_state::<AppState>()
+            .map(|st| st.hidden_in_tray.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            let _ = trim_app_memory_internal(&app_clone);
+        }
+    });
 }
 
 fn apply_silent_staged_update_on_exit(app: &tauri::AppHandle) {
@@ -243,7 +331,11 @@ fn get_snapshot(state: State<'_, AppState>) -> WorkspaceSnapshot {
 
 #[tauri::command]
 fn notify_ui_ready(app: tauri::AppHandle, state: State<'_, AppState>) {
+    if state.hidden_in_tray.load(Ordering::SeqCst) {
+        return;
+    }
     let hwnd = state.main_hwnd.load(Ordering::SeqCst);
+    state.has_shown_once.store(true, Ordering::SeqCst);
     if instant_preview::is_active() {
         instant_preview::handoff_to_tauri_window(hwnd);
     } else if let Some(win) = app.get_webview_window("main") {
@@ -360,12 +452,27 @@ fn set_active_tab(state: State<'_, AppState>, tab_id: String) -> Result<Workspac
 }
 
 #[tauri::command]
-fn close_tab(state: State<'_, AppState>, tab_id: String) -> Result<WorkspaceSnapshot, String> {
-    state
-        .session
-        .lock()
-        .close_tab(&tab_id)
-        .map_err(|e| e.to_string())
+fn close_tab(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    let (snap, now_empty) = {
+        let mut guard = state.session.lock();
+        let snap = guard.close_tab(&tab_id).map_err(|e| e.to_string())?;
+        let empty = guard.is_empty();
+        if empty {
+            guard.trim_memory();
+        }
+        (snap, empty)
+    };
+    if now_empty {
+        let app_clone = app.clone();
+        std::thread::spawn(move || {
+            let _ = trim_app_memory_internal(&app_clone);
+        });
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -871,6 +978,37 @@ fn persist_main_window_state(app: &tauri::AppHandle) {
         .app_local_data_dir()
         .unwrap_or_else(|_| resolve_local_data_dir());
     win_platform::save_window_state_for_hwnd(hwnd, &base_dir);
+}
+
+#[tauri::command]
+fn hide_to_tray(app: tauri::AppHandle) {
+    hide_main_window_to_tray(&app);
+}
+
+#[tauri::command]
+fn is_autostart_tray_enabled() -> bool {
+    win_platform::is_autostart_tray_enabled()
+}
+
+#[tauri::command]
+fn set_autostart_tray_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let actual = win_platform::set_autostart_tray_enabled(enabled)?;
+    if let Some(item) = state.tray_autostart_item.lock().as_ref() {
+        let _ = item.set_checked(actual);
+    }
+    let _ = app.emit("superpdf://autostart-changed", actual);
+    Ok(actual)
+}
+
+#[tauri::command]
+async fn trim_memory_now(app: tauri::AppHandle) -> Result<MemoryTrimReport, String> {
+    tauri::async_runtime::spawn_blocking(move || trim_app_memory_internal(&app))
+        .await
+        .map_err(|e| format!("메모리 정리 작업 오류: {e}"))
 }
 
 #[tauri::command]
@@ -1388,6 +1526,7 @@ pub fn run() {
     // 1. Parse CLI arguments at T=0ms (before Tauri / WebView2 / PDFium even start!)
     let mut allow_new_window = false;
     let mut is_update_relaunch = false;
+    let mut start_in_tray = false;
     let mut cli_files: Vec<PathBuf> = Vec::new();
     for arg in std::env::args_os().skip(1) {
         if arg == "--new-window" {
@@ -1398,11 +1537,17 @@ pub fn run() {
             is_update_relaunch = true;
             continue;
         }
+        if arg == "--tray" {
+            start_in_tray = true;
+            continue;
+        }
         let p = PathBuf::from(&arg);
         if p.is_file() {
             cli_files.push(p);
         }
     }
+
+    let boot_hidden_in_tray = start_in_tray && cli_files.is_empty();
 
     // 1.5. If a native update applier is ALREADY running right now (e.g. user clicked SuperPDF
     //      immediately after closing it while WebView2 was still tearing down), hand off to the
@@ -1412,9 +1557,16 @@ pub fn run() {
     }
 
     // 2. Ultra-fast (< 0.5ms) Win32 Named Pipe Single-Instance handoff:
-    //    If SuperPDF is already running, open files in a new tab in ~40-80ms and exit immediately!
-    if !allow_new_window && win_platform::try_forward_to_existing_instance(&cli_files) {
-        return;
+    //    - If launched with `--tray` and an instance is already running, exit silently without popping it up.
+    //    - Otherwise forward files/focus to the running instance (waking from system tray in ~40ms!).
+    if !allow_new_window {
+        if boot_hidden_in_tray {
+            if win_platform::is_existing_instance_running() {
+                return;
+            }
+        } else if win_platform::try_forward_to_existing_instance(&cli_files) {
+            return;
+        }
     }
 
     // 2.5. Zero-click submarine patch on restart:
@@ -1468,7 +1620,12 @@ pub fn run() {
                 }
             }
 
-            let renderer = Arc::new(PdfRenderer::new(&search_dirs));
+            let renderer = if boot_hidden_in_tray {
+                // Lazy PDFium binding on `--tray` boot: avoids loading 16MB pdfium.dll until a document opens!
+                Arc::new(PdfRenderer::new_lazy(&search_dirs))
+            } else {
+                Arc::new(PdfRenderer::new(&search_dirs))
+            };
             let cache_dir = std::env::temp_dir().join("superpdf_cache");
             let stamps_dir = early_base_dir.join("stamps");
 
@@ -1581,7 +1738,105 @@ pub fn run() {
                 staged_update: Mutex::new(None),
                 render_worker,
                 main_hwnd: AtomicIsize::new(main_hwnd),
+                hidden_in_tray: AtomicBool::new(boot_hidden_in_tray),
+                has_shown_once: AtomicBool::new(!boot_hidden_in_tray),
+                tray_autostart_item: Mutex::new(None),
             });
+
+            // Build native Windows System Tray icon + right-click menu
+            {
+                let autostart_now = win_platform::is_autostart_tray_enabled();
+                let open_item =
+                    MenuItem::with_id(app, "tray_open", "SuperPDF 열기", true, None::<&str>)?;
+                let autostart_item = CheckMenuItem::with_id(
+                    app,
+                    "tray_autostart",
+                    "부팅 시 트레이로 자동 실행",
+                    true,
+                    autostart_now,
+                    None::<&str>,
+                )?;
+                let sep1 = PredefinedMenuItem::separator(app)?;
+                let trim_item =
+                    MenuItem::with_id(app, "tray_trim", "메모리 정리", true, None::<&str>)?;
+                let sep2 = PredefinedMenuItem::separator(app)?;
+                let quit_item =
+                    MenuItem::with_id(app, "tray_quit", "완전 종료", true, None::<&str>)?;
+                let menu = Menu::with_items(
+                    app,
+                    &[
+                        &open_item,
+                        &autostart_item,
+                        &sep1,
+                        &trim_item,
+                        &sep2,
+                        &quit_item,
+                    ],
+                )?;
+
+                *app.state::<AppState>().tray_autostart_item.lock() = Some(autostart_item);
+
+                let mut tray_builder = TrayIconBuilder::with_id("superpdf-tray")
+                    .tooltip("SuperPDF — 초경량 PDF 편집기 · 퀵 뷰어")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_tray_icon_event(|tray, event| match event {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                        | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            show_main_window_from_tray(tray.app_handle());
+                        }
+                        _ => {}
+                    })
+                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                        "tray_open" => {
+                            show_main_window_from_tray(app_handle);
+                        }
+                        "tray_autostart" => {
+                            let next_val = !win_platform::is_autostart_tray_enabled();
+                            if let Ok(actual) = win_platform::set_autostart_tray_enabled(next_val) {
+                                if let Some(st) = app_handle.try_state::<AppState>() {
+                                    if let Some(item) = st.tray_autostart_item.lock().as_ref() {
+                                        let _ = item.set_checked(actual);
+                                    }
+                                }
+                                let _ = app_handle.emit("superpdf://autostart-changed", actual);
+                            }
+                        }
+                        "tray_trim" => {
+                            let handle = app_handle.clone();
+                            std::thread::spawn(move || {
+                                let _ = trim_app_memory_internal(&handle);
+                            });
+                        }
+                        "tray_quit" => {
+                            let has_dirty = app_handle
+                                .try_state::<AppState>()
+                                .map(|st| st.session.lock().has_unsaved_changes())
+                                .unwrap_or(false);
+                            if has_dirty {
+                                show_main_window_from_tray(app_handle);
+                                let _ = app_handle.emit("superpdf://close-requested", ());
+                            } else {
+                                persist_main_window_state(app_handle);
+                                apply_silent_staged_update_on_exit(app_handle);
+                                app_handle.exit(0);
+                            }
+                        }
+                        _ => {}
+                    });
+
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                let _ = tray_builder.build(app)?;
+            }
 
             // Start Win32 Named Pipe Single-Instance server for instant (~40-80ms) warm file opens!
             let ipc_app = app.handle().clone();
@@ -1630,15 +1885,9 @@ pub fn run() {
                     }
                 }
 
-                // Focus & restore the main window
+                // Focus & restore the main window (also wakes cleanly from system tray!)
                 if !instant_preview::is_active() {
-                    if let Some(win) = ipc_app.get_webview_window("main") {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                    let hwnd = state.main_hwnd.load(Ordering::SeqCst);
-                    win_platform::bring_hwnd_to_foreground(hwnd);
+                    show_main_window_from_tray(&ipc_app);
                 }
             });
 
@@ -1671,7 +1920,28 @@ pub fn run() {
                 });
             }
 
-            if use_instant_preview {
+            if boot_hidden_in_tray {
+                // Started at Windows boot with `--tray`: keep main window hidden and trim working set
+                // once WebView2 settles so tray-resident RAM footprint stays minimal.
+                if let Some(st) = saved_window_state {
+                    win_platform::apply_saved_window_bounds(main_hwnd, st);
+                }
+                let trim_app = app.handle().clone();
+                std::thread::spawn(move || {
+                    for delay_ms in [1800u64, 4500u64] {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        if trim_app
+                            .try_state::<AppState>()
+                            .map(|st| st.hidden_in_tray.load(Ordering::SeqCst))
+                            .unwrap_or(false)
+                        {
+                            let _ = trim_app_memory_internal(&trim_app);
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            } else if use_instant_preview {
                 // Failsafe timer: if WebView2 somehow takes > 4s, still reveal the main window cleanly.
                 let fallback_app = app.handle().clone();
                 std::thread::spawn(move || {
@@ -1922,6 +2192,10 @@ pub fn run() {
             delete_sibling_image,
             reveal_image_in_explorer,
             paste_os_clipboard_files,
+            hide_to_tray,
+            is_autostart_tray_enabled,
+            set_autostart_tray_enabled,
+            trim_memory_now,
             quit_app,
             is_default_viewer_registered,
             register_default_viewer,

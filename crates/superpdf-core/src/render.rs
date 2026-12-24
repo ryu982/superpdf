@@ -11,10 +11,10 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-const MAX_OPEN_DOCS: usize = 16;
-const MAX_BMP_CACHE_ENTRIES: usize = 240;
-const MAX_BMP_CACHE_BYTES: usize = 192 * 1024 * 1024; // 192 MB byte budget (supports crisp 400% zoom)
-const MAX_PNG_CACHE_ENTRIES: usize = 64;
+const MAX_OPEN_DOCS: usize = 8;
+const MAX_BMP_CACHE_ENTRIES: usize = 80;
+const MAX_BMP_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MB budget (lean RAM while keeping smooth 400% zoom)
+const MAX_PNG_CACHE_ENTRIES: usize = 16;
 const MAX_RENDER_WIDTH_PX: u32 = 4096;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -118,15 +118,25 @@ impl BmpTileCache {
             }
         }
     }
+
+    fn clear(&mut self) {
+        self.lru.clear();
+        self.total_bytes = 0;
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
 }
 
 /// Thread-safe PDFium wrapper with:
-/// - Process-wide singleton `pdfium.dll` binding (zero duplicate DLL init)
+/// - Process-wide singleton `pdfium.dll` binding (zero duplicate DLL init, optional lazy init for `--tray` boot)
 /// - Persistent LRU cache of open `PdfDocument<'static>` handles (zero re-parse across pages/thumbnails/bookmarks)
 /// - Zero-copy 24-bit top-down BGR BMP rendering (~0.15ms encode vs ~100ms PNG) + byte-budgeted LRU tile cache
 /// - Fast PNG encoding for export/clipboard
 pub struct PdfRenderer {
     dll_path: Option<PathBuf>,
+    search_dirs: Vec<PathBuf>,
     bmp_cache: Mutex<BmpTileCache>,
     png_cache: Mutex<LruCache<RenderCacheKey, Vec<u8>>>,
 }
@@ -136,35 +146,71 @@ unsafe impl Sync for PdfRenderer {}
 
 impl PdfRenderer {
     pub fn new(extra_search_dirs: &[PathBuf]) -> Self {
-        let mut guard = global_engine_lock().lock();
-        if guard.is_none() {
-            if let Some(path) = locate_pdfium_library(extra_search_dirs) {
-                if let Ok(bindings) = Pdfium::bind_to_library(&path) {
-                    let pdfium: &'static Pdfium = Box::leak(Box::new(Pdfium::new(bindings)));
-                    *guard = Some(PdfiumEngine {
-                        dll_path: path,
-                        pdfium,
-                        open_docs: LruCache::new(NonZeroUsize::new(MAX_OPEN_DOCS).unwrap()),
-                    });
-                }
-            }
-        }
-        let dll_path = guard.as_ref().map(|e| e.dll_path.clone());
-        drop(guard);
+        let renderer = Self::new_lazy(extra_search_dirs);
+        renderer.ensure_engine_loaded();
+        renderer
+    }
+
+    /// Creates a `PdfRenderer` without loading `pdfium.dll` into memory yet.
+    /// Ideal for `--tray` boot startup: saves ~16-30 MB RAM until the user opens a document.
+    pub fn new_lazy(extra_search_dirs: &[PathBuf]) -> Self {
+        let already_loaded = global_engine_lock()
+            .lock()
+            .as_ref()
+            .map(|e| e.dll_path.clone());
+        let dll_path = already_loaded.or_else(|| locate_pdfium_library(extra_search_dirs));
 
         Self {
             dll_path,
+            search_dirs: extra_search_dirs.to_vec(),
             bmp_cache: Mutex::new(BmpTileCache::new(MAX_BMP_CACHE_ENTRIES, MAX_BMP_CACHE_BYTES)),
             png_cache: Mutex::new(LruCache::new(NonZeroUsize::new(MAX_PNG_CACHE_ENTRIES).unwrap())),
         }
     }
 
+    fn ensure_engine_loaded(&self) {
+        let mut guard = global_engine_lock().lock();
+        if guard.is_some() {
+            return;
+        }
+        let candidate = self
+            .dll_path
+            .clone()
+            .or_else(|| locate_pdfium_library(&self.search_dirs));
+        if let Some(path) = candidate {
+            if let Ok(bindings) = Pdfium::bind_to_library(&path) {
+                let pdfium: &'static Pdfium = Box::leak(Box::new(Pdfium::new(bindings)));
+                *guard = Some(PdfiumEngine {
+                    dll_path: path,
+                    pdfium,
+                    open_docs: LruCache::new(NonZeroUsize::new(MAX_OPEN_DOCS).unwrap()),
+                });
+            }
+        }
+    }
+
     pub fn is_available(&self) -> bool {
-        global_engine_lock().lock().is_some()
+        global_engine_lock().lock().is_some() || self.dll_path.is_some()
     }
 
     pub fn dll_path(&self) -> Option<&Path> {
         self.dll_path.as_deref()
+    }
+
+    /// Current BMP tile cache size in bytes (useful for diagnostics & memory tests).
+    pub fn cached_bmp_bytes(&self) -> usize {
+        self.bmp_cache.lock().total_bytes()
+    }
+
+    /// Purges all rendered BMP/PNG tiles AND closes all cached PDFium document handles
+    /// to reclaim maximum memory (e.g. when minimized to system tray or idle).
+    pub fn clear_caches(&self) {
+        self.bmp_cache.lock().clear();
+        self.png_cache.lock().clear();
+        let mut guard = global_engine_lock().lock();
+        if let Some(engine) = guard.as_mut() {
+            engine.open_docs.clear();
+        }
     }
 
     /// Releases any cached PDFium document handle and rendered tiles for `pdf_path`.
@@ -441,6 +487,7 @@ impl PdfRenderer {
         rotation: u16,
         target_width: u32,
     ) -> Result<(RgbaImage, f32, f32)> {
+        self.ensure_engine_loaded();
         let clamped_width = target_width.clamp(120, MAX_RENDER_WIDTH_PX);
         let mut guard = global_engine_lock().lock();
         let engine = guard.as_mut().ok_or_else(|| {
@@ -633,6 +680,7 @@ impl PdfRenderer {
     where
         F: FnOnce(&PdfDocument<'static>) -> Result<T>,
     {
+        self.ensure_engine_loaded();
         let mut guard = global_engine_lock().lock();
         let engine = guard.as_mut().ok_or_else(|| {
             SuperPdfError::RendererUnavailable("pdfium.dll을 찾을 수 없습니다.".into())

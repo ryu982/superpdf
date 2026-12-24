@@ -645,6 +645,401 @@ pub fn try_forward_to_existing_instance(_paths: &[PathBuf]) -> bool {
     false
 }
 
+/// Quick non-intrusive probe to check if another SuperPDF instance is already listening on its Named Pipe.
+/// Used when launching with `--tray` so a redundant startup launch exits silently without popping up the window.
+#[cfg(target_os = "windows")]
+pub fn is_existing_instance_running() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+    let pipe_w = to_wide(&single_instance_pipe_name());
+    unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 50) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_existing_instance_running() -> bool {
+    false
+}
+
+/// Formats the Windows `HKCU\...\Run` command line for launching SuperPDF quietly into the system tray at login.
+pub fn build_autostart_tray_command(exe_path: &std::path::Path) -> String {
+    format!("\"{}\" --tray", exe_path.to_string_lossy())
+}
+
+/// Checks whether SuperPDF is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+/// to start minimized to the system tray on Windows boot.
+#[cfg(target_os = "windows")]
+pub fn is_autostart_tray_enabled() -> bool {
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    let sub_key = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let val_name = to_wide("SuperPDF");
+    let mut hkey: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_key.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return false;
+    }
+    let mut reg_type: u32 = 0;
+    let mut size: u32 = 0;
+    let query_res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    let mut enabled = false;
+    if query_res == 0 && reg_type == REG_SZ && size >= 2 {
+        let mut buf = vec![0u8; size as usize];
+        if unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr(),
+                &mut size,
+            )
+        } == 0
+        {
+            let wide: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            let cmd = String::from_utf16_lossy(&wide);
+            let lower = cmd.to_ascii_lowercase();
+            enabled = lower.contains("superpdf") && lower.contains("--tray");
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    enabled
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_autostart_tray_enabled() -> bool {
+    false
+}
+
+/// Enables or disables Windows login autostart into the system tray (`HKCU\...\Run\SuperPDF`).
+/// Requires zero administrator privileges.
+#[cfg(target_os = "windows")]
+pub fn set_autostart_tray_enabled(enabled: bool) -> Result<bool, String> {
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: isize, lp_value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    let sub_key = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let val_name = to_wide("SuperPDF");
+    let mut hkey: isize = 0;
+    let open_res =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_key.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+    if open_res != 0 {
+        return Err(format!("Windows 시작 프로그램 레지스트리를 열 수 없습니다 (code: {open_res})"));
+    }
+
+    let res = if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("실행 파일 경로 확인 실패: {e}"))?;
+        let cmd = build_autostart_tray_command(&exe);
+        let wide = to_wide(&cmd);
+        let byte_len = (wide.len() * 2) as u32;
+        let code = unsafe {
+            RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                wide.as_ptr() as *const u8,
+                byte_len,
+            )
+        };
+        if code == 0 {
+            Ok(true)
+        } else {
+            Err(format!("부팅 자동 실행 등록에 실패했습니다 (code: {code})"))
+        }
+    } else {
+        let code = unsafe { RegDeleteValueW(hkey, val_name.as_ptr()) };
+        if code == 0 || code == ERROR_FILE_NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(format!("부팅 자동 실행 해제에 실패했습니다 (code: {code})"))
+        }
+    };
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    res
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_autostart_tray_enabled(_enabled: bool) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(target_os = "windows")]
+mod win_mem {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentProcess() -> isize;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn SetProcessWorkingSetSizeEx(
+            h_process: isize,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+            flags: u32,
+        ) -> i32;
+        fn K32GetProcessMemoryInfo(
+            h_process: isize,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    fn collect_process_tree_pids() -> Vec<u32> {
+        let root_pid = unsafe { GetCurrentProcessId() };
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap == 0 {
+            return vec![root_pid];
+        }
+
+        let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+
+        if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+            loop {
+                children_map
+                    .entry(entry.th32_parent_process_id)
+                    .or_default()
+                    .push(entry.th32_process_id);
+                if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        let mut result = Vec::new();
+        visited.insert(root_pid);
+        queue.push_back(root_pid);
+        while let Some(pid) = queue.pop_front() {
+            result.push(pid);
+            if let Some(kids) = children_map.get(&pid) {
+                for &kid in kids {
+                    if visited.insert(kid) {
+                        queue.push_back(kid);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn process_working_set_bytes(hproc: isize) -> u64 {
+        let mut pmc = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        if unsafe { K32GetProcessMemoryInfo(hproc, &mut pmc, pmc.cb) } != 0 {
+            pmc.working_set_size as u64
+        } else {
+            0
+        }
+    }
+
+    pub fn current_process_tree_working_set_bytes() -> u64 {
+        let root_pid = unsafe { GetCurrentProcessId() };
+        let pids = collect_process_tree_pids();
+        let mut total = 0u64;
+        for pid in pids {
+            if pid == root_pid {
+                total = total.saturating_add(process_working_set_bytes(unsafe {
+                    GetCurrentProcess()
+                }));
+            } else {
+                let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if h != 0 {
+                    total = total.saturating_add(process_working_set_bytes(h));
+                    unsafe {
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    pub fn trim_process_tree_working_set() -> (usize, u64, u64) {
+        let root_pid = unsafe { GetCurrentProcessId() };
+        let pids = collect_process_tree_pids();
+        let mut before = 0u64;
+        let mut after = 0u64;
+        let mut trimmed = 0usize;
+
+        for pid in pids {
+            if pid == root_pid {
+                let h = unsafe { GetCurrentProcess() };
+                before = before.saturating_add(process_working_set_bytes(h));
+                if unsafe { SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0) } != 0 {
+                    trimmed += 1;
+                }
+                after = after.saturating_add(process_working_set_bytes(h));
+            } else {
+                let h = unsafe {
+                    OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+                };
+                if h != 0 {
+                    before = before.saturating_add(process_working_set_bytes(h));
+                    if unsafe { SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0) } != 0 {
+                        trimmed += 1;
+                    }
+                    after = after.saturating_add(process_working_set_bytes(h));
+                    unsafe {
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+        (trimmed, before, after)
+    }
+}
+
+/// Trims physical RAM working set for `SuperPDF.exe` AND every child `msedgewebview2.exe` process.
+/// Returns `(trimmed_process_count, before_bytes, after_bytes)`.
+#[cfg(target_os = "windows")]
+pub fn trim_process_tree_working_set() -> (usize, u64, u64) {
+    win_mem::trim_process_tree_working_set()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_process_tree_working_set() -> (usize, u64, u64) {
+    (0, 0, 0)
+}
+
+#[cfg(target_os = "windows")]
+pub fn current_process_tree_working_set_bytes() -> u64 {
+    win_mem::current_process_tree_working_set_bytes()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn current_process_tree_working_set_bytes() -> u64 {
+    0
+}
+
 /// Starts the background Win32 Named Pipe server that receives file paths from future launches
 /// and invokes `on_open_paths` immediately (enabling < 60ms warm PDF opening!).
 #[cfg(target_os = "windows")]
@@ -1256,6 +1651,26 @@ mod tests {
         assert_eq!(&dib[49..52], &[0, 0, 0]); // padding
         // Second stored row is y=0 (Red -> [0,0,255], Green -> [0,255,0], Blue -> [255,0,0])
         assert_eq!(&dib[52..61], &[0, 0, 255, 0, 255, 0, 255, 0, 0]);
+    }
+
+    #[test]
+    fn test_autostart_command_format_and_working_set_trim() {
+        let cmd = build_autostart_tray_command(std::path::Path::new(
+            r"C:\Users\ryu\AppData\Local\SuperPDF\SuperPDF.exe",
+        ));
+        assert_eq!(
+            cmd,
+            r#""C:\Users\ryu\AppData\Local\SuperPDF\SuperPDF.exe" --tray"#
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let before = current_process_tree_working_set_bytes();
+            assert!(before > 0);
+            let (trimmed, b, a) = trim_process_tree_working_set();
+            assert!(trimmed >= 1, "should trim at least the current process");
+            assert!(b > 0 && a > 0);
+        }
     }
 
     #[cfg(target_os = "windows")]

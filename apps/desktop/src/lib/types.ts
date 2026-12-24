@@ -369,3 +369,9 @@ export interface ClipboardCopyResult {
   heightPx: number;
   clipboardSeq: number;
 }
+
+export interface MemoryTrimReport {
+  trimmedProcesses: number;
+  beforeMb: number;
+  afterMb: number;
+}

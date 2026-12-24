@@ -1,6 +1,7 @@
 use crate::model::DocumentTab;
+use std::collections::HashSet;
 
-const MAX_HISTORY_DEPTH: usize = 60;
+const MAX_HISTORY_DEPTH: usize = 30;
 
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
@@ -47,5 +48,19 @@ impl HistoryManager {
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_stack.shrink_to_fit();
+        self.redo_stack.shrink_to_fit();
+    }
+
+    pub fn referenced_source_ids(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        for entry in self.undo_stack.iter().chain(self.redo_stack.iter()) {
+            for tab in &entry.tabs {
+                for page in &tab.pages {
+                    ids.insert(page.source_id.clone());
+                }
+            }
+        }
+        ids
     }
 }

@@ -493,7 +493,7 @@ impl WorkspaceSession {
                 .or_else(|| self.tabs.first())
                 .map(|t| t.id.clone());
         }
-        // Release cached PDFium file handles for any source no longer referenced by open tabs
+        // Release cached PDFium file handles & prune unused source metadata for closed tabs
         for p in &removed_tab.pages {
             let still_used = self
                 .tabs
@@ -505,6 +505,7 @@ impl WorkspaceSession {
                 }
             }
         }
+        self.prune_unused_sources();
         self.last_status = Some("탭을 닫았습니다.".into());
         Ok(self.snapshot())
     }
@@ -1291,18 +1292,63 @@ impl WorkspaceSession {
     }
 
     pub fn clear_workspace(&mut self) -> WorkspaceSnapshot {
-        for src in self.sources.values() {
-            self.renderer.evict_document(&src.pdf_backing_path);
-        }
         self.tabs.clear();
         self.active_tab_id = None;
         self.history.clear();
+        self.sources.clear();
+        self.sources.shrink_to_fit();
+        self.renderer.clear_caches();
         self.last_status = Some("새 문서를 시작했습니다.".into());
         self.snapshot()
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
         self.tabs.iter().any(|t| t.dirty && !t.pages.is_empty())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty() || self.tabs.iter().all(|t| t.pages.is_empty())
+    }
+
+    pub fn source_count(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// Removes `SourceDocument` entries no longer referenced by any open tab or undo/redo snapshot.
+    pub fn prune_unused_sources(&mut self) {
+        let mut keep = self.history.referenced_source_ids();
+        for tab in &self.tabs {
+            for page in &tab.pages {
+                keep.insert(page.source_id.clone());
+            }
+        }
+        let mut evicted_paths = Vec::new();
+        self.sources.retain(|id, src| {
+            let retain = keep.contains(id);
+            if !retain {
+                evicted_paths.push(src.pdf_backing_path.clone());
+            }
+            retain
+        });
+        for p in evicted_paths {
+            self.renderer.evict_document(&p);
+        }
+        if self.sources.is_empty() {
+            self.sources.shrink_to_fit();
+        }
+    }
+
+    /// Releases cached PDFium handles, BMP/PNG render tiles, and (when no tabs are open) undo history
+    /// & source maps so SuperPDF stays ultra-lean while minimized in the system tray.
+    pub fn trim_memory(&mut self) {
+        self.renderer.clear_caches();
+        if self.is_empty() {
+            self.history.clear();
+            self.sources.clear();
+            self.sources.shrink_to_fit();
+        } else {
+            self.prune_unused_sources();
+        }
     }
 
     pub fn export_tab(&mut self, tab_id: &str, options: &ExportOptions) -> Result<ExportReport> {

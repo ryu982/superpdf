@@ -1101,4 +1101,45 @@ mod tests {
             "Adjacent pixels inside a mosaic block in cropped copy should be uniform"
         );
     }
+
+    #[test]
+    fn test_memory_trim_and_lazy_renderer_clears_caches_and_unused_sources() {
+        let dir = tempdir().unwrap();
+        let png = dir.path().join("mem.png");
+        make_sample_png(&png);
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let lazy_renderer = std::sync::Arc::new(PdfRenderer::new_lazy(&[pdfium_dir]));
+        let mut session = WorkspaceSession::with_renderer_and_stamps_dir(
+            dir.path().join("cache"),
+            dir.path().join("stamps"),
+            lazy_renderer,
+        );
+        session.set_prefer_native_com(false);
+
+        let snap = session.ingest_files(&[png], DropTargetMode::NewTab).unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let source_id = snap.tabs[0].pages[0].source_id.clone();
+        assert_eq!(session.source_count(), 1);
+        assert!(!session.is_empty());
+
+        if session.capabilities().pdfium_available {
+            let pdf_path = session.resolve_source_pdf(&source_id).unwrap().to_path_buf();
+            let _ = session.renderer().render_page_bmp(&pdf_path, 0, 0, 600).unwrap();
+            assert!(session.renderer().cached_bmp_bytes() > 0);
+        }
+
+        // Trim while tab is still open: clears BMP tile cache while preserving open tab
+        session.trim_memory();
+        assert_eq!(session.renderer().cached_bmp_bytes(), 0);
+        assert_eq!(session.source_count(), 1);
+
+        // Close last tab and trim for tray idle: clears sources + undo history + caches completely
+        session.close_tab(&tab_id).unwrap();
+        assert!(session.is_empty());
+        session.trim_memory();
+        assert_eq!(session.source_count(), 0);
+        assert_eq!(session.renderer().cached_bmp_bytes(), 0);
+    }
 }

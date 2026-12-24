@@ -144,7 +144,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.19');
+  let appVersion = $state('0.3.20');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -186,6 +186,17 @@
   let programmaticScrollUntil = 0;
   let scrollSyncRaf: number | null = null;
   let prevContinuousSetting: boolean | null = null;
+
+  // System Tray, Memory Optimization & Ctrl+Q 3-second hold-to-quit HUD state
+  const CTRL_Q_HOLD_MS = 3000;
+  const CTRL_Q_TRAY_DELAY_MS = 1500;
+  let isHiddenInTray = $state(false);
+  let ctrlQState = $state<'idle' | 'holding' | 'hiding_to_tray'>('idle');
+  let ctrlQProgress = $state(0);
+  let ctrlQRemainSec = $state(3.0);
+  let ctrlQHoldStart = 0;
+  let ctrlQHoldRaf: number | null = null;
+  let ctrlQTrayTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Status & Toast
   let busyMessage = $state<string | null>(null);
@@ -1545,6 +1556,85 @@
       .catch(() => notify('클립보드 복사에 실패했습니다.', true));
   }
 
+  function clearTransientMemoryState() {
+    searchHits = [];
+    piiMatches = [];
+    bookmarks = [];
+    bookmarksLoadedKey = '';
+    imageInfo = null;
+    imageInfoLoadedKey = '';
+    imageInfoError = null;
+    areaSelection = null;
+    extractedTextPreview = null;
+    evidenceMiniEditor = null;
+    pageContextMenu = null;
+  }
+
+  function cancelCtrlQFlow() {
+    if (ctrlQHoldRaf !== null) {
+      cancelAnimationFrame(ctrlQHoldRaf);
+      ctrlQHoldRaf = null;
+    }
+    if (ctrlQTrayTimer !== null) {
+      clearTimeout(ctrlQTrayTimer);
+      ctrlQTrayTimer = null;
+    }
+    ctrlQState = 'idle';
+    ctrlQProgress = 0;
+    ctrlQRemainSec = CTRL_Q_HOLD_MS / 1000;
+  }
+
+  async function hideWindowToTray() {
+    cancelCtrlQFlow();
+    showFileMenu = false;
+    showPageOptionsMenu = false;
+    if (!isTauri()) return;
+    isHiddenInTray = true;
+    clearTransientMemoryState();
+    await api.hideToTray().catch(() => {});
+  }
+
+  function startCtrlQHold() {
+    if (ctrlQTrayTimer !== null) {
+      clearTimeout(ctrlQTrayTimer);
+      ctrlQTrayTimer = null;
+    }
+    if (ctrlQState === 'holding') return;
+    ctrlQState = 'holding';
+    ctrlQHoldStart = performance.now();
+    ctrlQProgress = 0;
+    ctrlQRemainSec = CTRL_Q_HOLD_MS / 1000;
+
+    const step = () => {
+      if (ctrlQState !== 'holding') return;
+      const elapsed = performance.now() - ctrlQHoldStart;
+      ctrlQProgress = Math.min(1, elapsed / CTRL_Q_HOLD_MS);
+      ctrlQRemainSec = Math.max(0, (CTRL_Q_HOLD_MS - elapsed) / 1000);
+      if (elapsed >= CTRL_Q_HOLD_MS) {
+        cancelCtrlQFlow();
+        requestQuitApp();
+        return;
+      }
+      ctrlQHoldRaf = requestAnimationFrame(step);
+    };
+    ctrlQHoldRaf = requestAnimationFrame(step);
+  }
+
+  function releaseCtrlQHoldEarly() {
+    if (ctrlQState !== 'holding') return;
+    if (ctrlQHoldRaf !== null) {
+      cancelAnimationFrame(ctrlQHoldRaf);
+      ctrlQHoldRaf = null;
+    }
+    ctrlQState = 'hiding_to_tray';
+    ctrlQProgress = 0;
+    ctrlQRemainSec = CTRL_Q_HOLD_MS / 1000;
+    ctrlQTrayTimer = setTimeout(() => {
+      ctrlQTrayTimer = null;
+      void hideWindowToTray();
+    }, CTRL_Q_TRAY_DELAY_MS);
+  }
+
   async function requestCloseTab(tabId: string) {
     const tab = snapshot.tabs.find((t) => t.id === tabId);
     if (!tab) return;
@@ -1556,15 +1646,28 @@
       notify(String(e), true);
       return null;
     });
-    if (next) applySnapshot(next);
+    if (next) {
+      applySnapshot(next);
+      if (next.tabs.length === 0) {
+        clearTransientMemoryState();
+        copiedPageRef = null;
+      }
+    }
   }
 
   async function handleCloseActiveTab() {
+    const allPagesClosed =
+      snapshot.tabs.length === 0 || snapshot.tabs.every((t) => t.pages.length === 0);
+    if (allPagesClosed) {
+      await hideWindowToTray();
+      return;
+    }
     if (!activeTab) return;
     await requestCloseTab(activeTab.id);
   }
 
   function requestQuitApp() {
+    cancelCtrlQFlow();
     showFileMenu = false;
     if (!isTauri()) return;
     const dirtyTabs = snapshot.tabs.filter((t) => t.dirty && t.pages.length > 0);
@@ -2503,6 +2606,8 @@
     let unlistenDrag: (() => void) | null = null;
     let unlistenSnapshot: (() => void) | null = null;
     let unlistenCloseReq: (() => void) | null = null;
+    let unlistenHiddenTray: (() => void) | null = null;
+    let unlistenRestoredTray: (() => void) | null = null;
     let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
     let uiReadyFailsafeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -2526,16 +2631,37 @@
 
       // Listen for instant warm single-instance file opens from Explorer double-click!
       listen<WorkspaceSnapshot>('superpdf://snapshot-updated', (event) => {
+        isHiddenInTray = false;
         applySnapshot(event.payload);
       }).then((fn) => {
         unlistenSnapshot = fn;
       });
 
-      // Listen for window X / Alt+F4 close requests when modified documents exist
+      // Listen for window X / Alt+F4 / Tray Quit requests when modified documents exist
       listen<void>('superpdf://close-requested', () => {
+        isHiddenInTray = false;
         requestQuitApp();
       }).then((fn) => {
         unlistenCloseReq = fn;
+      });
+
+      // Release decoded DOM image textures & transient caches whenever minimized to system tray
+      listen<void>('superpdf://hidden-to-tray', () => {
+        isHiddenInTray = true;
+        cancelCtrlQFlow();
+        clearTransientMemoryState();
+      }).then((fn) => {
+        unlistenHiddenTray = fn;
+      });
+
+      listen<void>('superpdf://restored-from-tray', () => {
+        const wasHidden = isHiddenInTray;
+        isHiddenInTray = false;
+        if (wasHidden && settings.continuousScroll && activeTab && activeTab.pages.length > 0) {
+          void scrollToPageInContinuous(selectedPageIdx);
+        }
+      }).then((fn) => {
+        unlistenRestoredTray = fn;
       });
 
       // Silent background check against GitHub Releases well after first paint
@@ -2616,15 +2742,33 @@
         return;
       }
 
-      if (matchesShortcut(e, sc.quitApp)) {
+      const isQuitKey =
+        matchesShortcut(e, sc.quitApp) ||
+        (sc.quitApp.toLowerCase() === 'ctrl+q' &&
+          (e.ctrlKey || e.metaKey) &&
+          !e.altKey &&
+          !e.shiftKey &&
+          e.code === 'KeyQ');
+      if (isQuitKey) {
         e.preventDefault();
-        requestQuitApp();
+        if (!e.repeat) {
+          startCtrlQHold();
+        }
         return;
       }
 
-      if (matchesShortcut(e, sc.closeTab)) {
+      const isCloseTabKey =
+        matchesShortcut(e, sc.closeTab) ||
+        (sc.closeTab.toLowerCase() === 'ctrl+w' &&
+          (e.ctrlKey || e.metaKey) &&
+          !e.altKey &&
+          !e.shiftKey &&
+          e.code === 'KeyW');
+      if (isCloseTabKey) {
         e.preventDefault();
-        void handleCloseActiveTab();
+        if (!e.repeat) {
+          void handleCloseActiveTab();
+        }
         return;
       }
 
@@ -2661,6 +2805,10 @@
       }
 
       if (e.key === 'Escape') {
+        if (ctrlQState !== 'idle') {
+          cancelCtrlQFlow();
+          return;
+        }
         if (unsavedPrompt) {
           if (!savingBeforeClose) unsavedPrompt = null;
           return;
@@ -2948,7 +3096,28 @@
       void finishActiveDraw();
     };
 
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (ctrlQState !== 'holding') return;
+      const quitKeyTail = settings.shortcuts.quitApp.split('+').pop()?.toLowerCase() ?? 'q';
+      if (
+        e.key === 'Control' ||
+        e.key === 'Meta' ||
+        e.key.toLowerCase() === quitKeyTail ||
+        (quitKeyTail === 'q' && e.code === 'KeyQ')
+      ) {
+        releaseCtrlQHoldEarly();
+      }
+    };
+
+    const onWindowBlur = () => {
+      if (ctrlQState === 'holding') {
+        releaseCtrlQHoldEarly();
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
     window.addEventListener('paste', onPaste);
     window.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('mousemove', onWindowMouseMove);
@@ -2958,11 +3127,16 @@
       unlistenDrag?.();
       unlistenSnapshot?.();
       unlistenCloseReq?.();
+      unlistenHiddenTray?.();
+      unlistenRestoredTray?.();
+      cancelCtrlQFlow();
       if (updateCheckTimer) clearTimeout(updateCheckTimer);
       if (uiReadyFailsafeTimer) clearTimeout(uiReadyFailsafeTimer);
       if (scrollSyncRaf !== null) cancelAnimationFrame(scrollSyncRaf);
       if (thumbAlignResetRaf !== null) cancelAnimationFrame(thumbAlignResetRaf);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('paste', onPaste);
       window.removeEventListener('wheel', onWheel);
       window.removeEventListener('mousemove', onWindowMouseMove);
@@ -2992,7 +3166,7 @@
     }}
     role="presentation"
   >
-    {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
+    {#if snapshot.capabilities.pdfiumAvailable && isTauri() && !isHiddenInTray}
       <img
         src={pageRenderUrl(activeTab!.id, page.nodeId, computeRenderWidthPx(widthPx), page.rotation, pageMosaicKey(page))}
         alt={`${idx + 1}페이지 - ${page.sourceName}`}
@@ -3592,8 +3766,14 @@
           <span>⬆ GitHub 업데이트 확인</span><span class="text-slate-400 ui-text-sm">v{appVersion}</span>
         </button>
         <div class="my-1 border-t border-ez-line"></div>
+        <button
+          onclick={() => void hideWindowToTray()}
+          class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4 text-slate-700"
+        >
+          <span>⬇ 시스템 트레이로 숨기기</span><span class="text-slate-400 ui-text-sm">빈 화면 {settings.shortcuts.closeTab}</span>
+        </button>
         <button onclick={requestQuitApp} class="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-700 flex items-center justify-between gap-4">
-          <span>⏻ 프로그램 종료</span><span class="text-slate-400 ui-text-sm">{settings.shortcuts.quitApp}</span>
+          <span>⏻ 프로그램 완전 종료</span><span class="text-slate-400 ui-text-sm">{settings.shortcuts.quitApp} (3초)</span>
         </button>
       </div>
     {/if}
@@ -4162,7 +4342,7 @@
                         }`}
                         style={`aspect-ratio: ${thW} / ${thH};`}
                       >
-                        {#if snapshot.capabilities.pdfiumAvailable && isTauri() && thumbnailsReady}
+                        {#if snapshot.capabilities.pdfiumAvailable && isTauri() && thumbnailsReady && !isHiddenInTray}
                           <img
                             src={pageRenderUrl(activeTab.id, page.nodeId, 200, page.rotation, pageMosaicKey(page))}
                             alt={`${idx + 1}페이지`}
@@ -4583,7 +4763,7 @@
               그림파일은 <strong>A4 상하좌우 {(settings.imageMarginMm / 10).toFixed(1)}cm</strong> 비율 맞춤 및 폴더 내 <strong>← / → 키</strong>로 넘겨볼 수 있습니다.
             </p>
             <div class="text-[11px] text-slate-400">
-              <kbd class="px-1.5 py-0.5 bg-white/10 rounded">Ctrl+V</kbd> 파일·이미지 붙여넣기 · <kbd class="px-1.5 py-0.5 bg-white/10 rounded">{settings.shortcuts.openSettings}</kbd> 설정 · <kbd class="px-1.5 py-0.5 bg-white/10 rounded">{settings.shortcuts.closeTab}</kbd> 탭 닫기
+              <kbd class="px-1.5 py-0.5 bg-white/10 rounded">Ctrl+V</kbd> 파일·이미지 붙여넣기 · <kbd class="px-1.5 py-0.5 bg-white/10 rounded">{settings.shortcuts.openSettings}</kbd> 설정 · <kbd class="px-1.5 py-0.5 bg-white/10 rounded">{settings.shortcuts.closeTab}</kbd> 트레이 최소화 · <kbd class="px-1.5 py-0.5 bg-white/10 rounded">{settings.shortcuts.quitApp} (3초)</kbd> 완전 종료
             </div>
           </button>
 
@@ -4635,7 +4815,7 @@
                   class="flex flex-col items-center cursor-pointer group select-none"
                 >
                   <div class={`relative w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${isSelected ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
-                    {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
+                    {#if snapshot.capabilities.pdfiumAvailable && isTauri() && !isHiddenInTray}
                       <img src={pageRenderUrl(activeTab.id, p.nodeId, 320, p.rotation, pageMosaicKey(p))} alt={`${idx + 1}페이지`} class="w-full h-full object-contain" loading="lazy" />
                     {:else}
                       <div class="w-full h-full flex items-center justify-center text-xs text-slate-400">Page {idx + 1}</div>
@@ -4712,6 +4892,65 @@
         <div class={`absolute top-3 right-4 z-50 rounded-md px-3.5 py-2 text-xs shadow-xl flex items-center gap-2 max-w-md border ${toastError ? 'bg-rose-950 text-rose-100 border-rose-500/50' : 'bg-[#1F2328] text-white border-white/15'}`}>
           <span class={toastError ? 'text-rose-400 font-bold' : 'text-ez-red font-bold'}>{toastError ? '!' : '✓'}</span>
           <span>{toastMessage}</span>
+        </div>
+      {/if}
+
+      {#if ctrlQState !== 'idle'}
+        <div class="absolute inset-x-0 top-6 z-[70] flex justify-center pointer-events-none px-4">
+          <div class="pointer-events-auto w-full max-w-md rounded-xl bg-[#181B20]/96 text-white shadow-2xl border border-white/20 p-4 space-y-2.5 backdrop-blur-sm">
+            <div class="flex items-start justify-between gap-3">
+              <div class="space-y-0.5">
+                <div class="text-[13px] font-extrabold text-white flex items-center gap-1.5">
+                  <span class={ctrlQState === 'holding' ? 'text-rose-400' : 'text-sky-400'}>
+                    {ctrlQState === 'holding' ? '⏻' : '⬇'}
+                  </span>
+                  <span>
+                    {ctrlQState === 'holding'
+                      ? `완전 종료하려면 ${settings.shortcuts.quitApp}를 3초 동안 누르고 계세요`
+                      : '시스템 트레이에 남겨두고 창을 숨깁니다'}
+                  </span>
+                </div>
+                <p class="text-[11px] text-slate-300 leading-relaxed">
+                  {#if ctrlQState === 'holding'}
+                    계속 누르고 계시면 <strong>{ctrlQRemainSec.toFixed(1)}초</strong> 후 완전 종료됩니다. 키를 떼면 시스템 트레이에 남겨둡니다.
+                  {:else}
+                    완전 종료를 원하시면 <kbd class="px-1.5 py-0.5 bg-white/15 rounded font-mono text-white">{settings.shortcuts.quitApp}</kbd>를 <strong>3초 동안</strong> 길게 누르고 계세요.
+                  {/if}
+                </p>
+              </div>
+              {#if ctrlQState === 'holding'}
+                <span class="shrink-0 px-2 py-0.5 rounded bg-rose-600/90 text-white font-mono text-xs font-extrabold tabular-nums">
+                  {ctrlQRemainSec.toFixed(1)}s
+                </span>
+              {/if}
+            </div>
+
+            {#if ctrlQState === 'holding'}
+              <div class="w-full h-2 rounded-full bg-white/15 overflow-hidden">
+                <div
+                  class="h-full bg-gradient-to-r from-amber-400 via-ez-red to-rose-500 transition-[width] duration-75"
+                  style={`width: ${Math.round(ctrlQProgress * 100)}%;`}
+                ></div>
+              </div>
+            {:else}
+              <div class="flex items-center justify-end gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onclick={cancelCtrlQFlow}
+                  class="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-[11px] text-slate-200 font-semibold"
+                >
+                  취소 (ESC)
+                </button>
+                <button
+                  type="button"
+                  onclick={() => void hideWindowToTray()}
+                  class="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-[11px] text-white font-bold"
+                >
+                  지금 트레이로 숨기기
+                </button>
+              </div>
+            {/if}
+          </div>
         </div>
       {/if}
     </main>

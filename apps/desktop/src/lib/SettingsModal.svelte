@@ -45,8 +45,8 @@
     { key: 'openFile', label: '파일 열기 (새 탭)' },
     { key: 'savePdf', label: 'PDF 저장' },
     { key: 'printDoc', label: '문서 인쇄' },
-    { key: 'closeTab', label: '현재 탭 닫기' },
-    { key: 'quitApp', label: '프로그램 종료' },
+    { key: 'closeTab', label: '현재 탭 닫기 (빈 화면: 트레이)' },
+    { key: 'quitApp', label: '종료 (짧게: 트레이 / 3초: 완전 종료)' },
     { key: 'openSettings', label: '설정 창 열기' },
     { key: 'undo', label: '실행 취소' },
     { key: 'redo', label: '다시 실행' },
@@ -86,6 +86,7 @@
 </script>
 
 <script lang="ts">
+  import { listen } from '@tauri-apps/api/event';
   import { api, isTauri } from './api';
   import type { EngineCapabilities, StagedUpdate, UpdateInfo } from './types';
 
@@ -121,6 +122,10 @@
   let recordingKey = $state<keyof ShortcutMap | null>(null);
   let viewerRegistered = $state(false);
   let viewerBusy = $state(false);
+  let autostartTray = $state(false);
+  let autostartBusy = $state(false);
+  let trimBusy = $state(false);
+  let lastTrimSummary = $state<string | null>(null);
   let checkingUpdate = $state(false);
   let updateStatusText = $state<string | null>(null);
 
@@ -130,11 +135,53 @@
         .isDefaultViewerRegistered()
         .then((v) => (viewerRegistered = v))
         .catch(() => {});
+      api
+        .isAutostartTrayEnabled()
+        .then((v) => (autostartTray = v))
+        .catch(() => {});
+      const unlistenPromise = listen<boolean>('superpdf://autostart-changed', (ev) => {
+        autostartTray = Boolean(ev.payload);
+      });
+      return () => {
+        void unlistenPromise.then((fn) => fn());
+      };
     }
     if (!open) {
       recordingKey = null;
     }
   });
+
+  async function handleToggleAutostartTray() {
+    if (!isTauri() || autostartBusy) return;
+    autostartBusy = true;
+    try {
+      const next = await api.setAutostartTrayEnabled(!autostartTray);
+      autostartTray = next;
+      onNotify(
+        next
+          ? 'Windows 시작 시 시스템 트레이로 자동 실행하도록 등록했습니다.'
+          : 'Windows 시작 시 자동 실행을 해제했습니다.',
+      );
+    } catch (e) {
+      onNotify(String(e), true);
+    } finally {
+      autostartBusy = false;
+    }
+  }
+
+  async function handleTrimMemoryNow() {
+    if (!isTauri() || trimBusy) return;
+    trimBusy = true;
+    try {
+      const rep = await api.trimMemoryNow();
+      lastTrimSummary = `${rep.beforeMb.toFixed(1)} MB → ${rep.afterMb.toFixed(1)} MB (${rep.trimmedProcesses}개 프로세스 정리)`;
+      onNotify(`메모리 정리 완료: ${lastTrimSummary}`);
+    } catch (e) {
+      onNotify(String(e), true);
+    } finally {
+      trimBusy = false;
+    }
+  }
 
   function formatKeyEvent(e: KeyboardEvent): string | null {
     const ignored = ['Control', 'Shift', 'Alt', 'Meta'];
@@ -241,7 +288,7 @@
           {#each [
             { id: 'ui', label: '🎨 화면 · 아이콘/글자' },
             { id: 'shortcuts', label: '⌨ 단축키 설정' },
-            { id: 'viewer', label: '🖥 기본 뷰어 설정' },
+            { id: 'viewer', label: '🖥 뷰어 · 시작/트레이' },
             { id: 'convert', label: '🖼 이미지 · 변환 엔진' },
             { id: 'evidence', label: '🔖 증거번호 · 법인정보' },
             { id: 'security', label: '🛡 개인정보 · 저장' },
@@ -395,6 +442,49 @@
 
           {:else if activeTab === 'viewer'}
             <div class="space-y-4">
+              <div class="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="font-bold text-slate-900 text-sm">시스템 트레이 상주 · 부팅 시 자동 실행</div>
+                  <span class={`px-2 py-0.5 rounded-full text-[11px] font-bold ${autostartTray ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'}`}>
+                    {autostartTray ? '부팅 시 트레이 실행 ✓' : '사용 안 함'}
+                  </span>
+                </div>
+                <p class="text-slate-600 leading-relaxed">
+                  Windows 시작 시 SuperPDF를 시스템 트레이에 가볍게 미리 띄워두어, PDF·이미지·한글 파일을 열 때 지연 없이 즉시 실행할 수 있습니다. 트레이 대기 중에는 캐시와 메모리를 자동으로 비워 점유율을 최소화합니다.
+                </p>
+                <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    onclick={handleToggleAutostartTray}
+                    disabled={autostartBusy}
+                    class={`px-3.5 py-1.5 rounded font-bold transition disabled:opacity-50 ${
+                      autostartTray
+                        ? 'border border-rose-300 bg-white hover:bg-rose-50 text-rose-700'
+                        : 'bg-ez-red hover:bg-ez-redHover text-white'
+                    }`}
+                  >
+                    {autostartBusy
+                      ? '적용 중...'
+                      : autostartTray
+                        ? '부팅 시 트레이 자동 실행 해제'
+                        : '부팅 시 시스템 트레이로 자동 실행 켜기'}
+                  </button>
+                  <button
+                    onclick={handleTrimMemoryNow}
+                    disabled={trimBusy}
+                    class="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-700 disabled:opacity-50"
+                  >
+                    {trimBusy ? '정리 중...' : '🧹 지금 메모리 정리'}
+                  </button>
+                </div>
+                {#if lastTrimSummary}
+                  <div class="text-[11px] text-emerald-700 font-semibold">최근 메모리 정리: {lastTrimSummary}</div>
+                {/if}
+                <div class="pt-2 border-t border-slate-200 text-[11px] text-slate-600 space-y-1">
+                  <div>• 모든 페이지가 닫힌 상태에서 <kbd class="px-1 bg-white border rounded font-mono">{settings.shortcuts.closeTab}</kbd> → <strong>시스템 트레이로 최소화</strong></div>
+                  <div>• <kbd class="px-1 bg-white border rounded font-mono">{settings.shortcuts.quitApp}</kbd> 짧게 누름 → <strong>시스템 트레이 유지</strong> · <strong>3초 동안 길게 누름 → 완전 종료</strong></div>
+                </div>
+              </div>
+
               <div class="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-3">
                 <div class="flex items-center justify-between">
                   <div class="font-bold text-slate-900 text-sm">Windows PDF · 그림파일 기본 뷰어 설정</div>
