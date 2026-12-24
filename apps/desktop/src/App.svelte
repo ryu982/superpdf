@@ -14,6 +14,7 @@
     DocumentTab,
     DragDropEventPayload,
     EditLayer,
+    ExportDocFormat,
     FileFormat,
     ImageDetailedInfo,
     PageNode,
@@ -144,7 +145,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.20');
+  let appVersion = $state('0.3.21');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -2128,12 +2129,99 @@
       selectionAnchorIdx = idx;
       selectedPageIdx = idx;
     }
-    const menuW = 224;
-    const menuH = 296;
+    const menuW = 240;
+    const menuH = 404;
     const pad = 8;
     const x = Math.max(pad, Math.min(window.innerWidth - menuW - pad, Math.round(e.clientX)));
     const y = Math.max(pad, Math.min(window.innerHeight - menuH - pad, Math.round(e.clientY)));
     pageContextMenu = { x, y, targetNodeId: page.nodeId, targetIdx: idx };
+  }
+
+  function buildSelectedPagesFilename(
+    tabTitle: string,
+    indices: number[],
+    ext: ExportDocFormat,
+  ): string {
+    const base =
+      tabTitle.replace(/\.(pdf|hwp|hwpx|docx|png|jpe?g|webp|bmp|gif|tiff?)$/i, '') || '문서';
+    let suffix = '';
+    if (indices.length === 1) {
+      suffix = `_${indices[0] + 1}p`;
+    } else if (indices.length > 1) {
+      const isContiguous = indices.every((v, i) => i === 0 || v === indices[i - 1] + 1);
+      if (isContiguous) {
+        suffix = `_${indices[0] + 1}-${indices[indices.length - 1] + 1}p`;
+      } else if (indices.length <= 4) {
+        suffix = `_${indices.map((i) => i + 1).join('_')}p`;
+      } else {
+        suffix = `_${indices.length}p선택`;
+      }
+    }
+    return `${base}${suffix}.${ext}`;
+  }
+
+  async function handleExportSelectedPages(format: ExportDocFormat) {
+    pageContextMenu = null;
+    if (!activeTab || effectiveSelectedNodeIds.length === 0) return;
+    if (!isTauri()) {
+      notify('데스크톱 앱(Tauri) 환경에서 내보내기를 지원합니다.');
+      return;
+    }
+
+    const nodeIds = [...effectiveSelectedNodeIds];
+    const indices = [...selectedPageIndices];
+    const fmtMeta: Record<ExportDocFormat, { label: string; filterName: string }> = {
+      pdf: { label: 'PDF', filterName: 'PDF 문서' },
+      hwp: { label: 'HWP', filterName: '한글 문서 (HWP)' },
+      hwpx: { label: 'HWPX', filterName: '한글 문서 (HWPX)' },
+      docx: { label: 'DOCX', filterName: 'Word 문서 (DOCX)' },
+    };
+    const meta = fmtMeta[format];
+    const fileName = buildSelectedPagesFilename(activeTab.title, indices, format);
+    let defaultPath = fileName;
+    if (activeTab.savePath) {
+      const sepIdx = Math.max(
+        activeTab.savePath.lastIndexOf('\\'),
+        activeTab.savePath.lastIndexOf('/'),
+      );
+      if (sepIdx >= 0) {
+        defaultPath = `${activeTab.savePath.slice(0, sepIdx + 1)}${fileName}`;
+      }
+    }
+
+    const chosen = await saveDialog({
+      title: `선택한 ${nodeIds.length}페이지 ${meta.label}로 내보내기`,
+      defaultPath,
+      filters: [{ name: meta.filterName, extensions: [format] }],
+    });
+    if (!chosen || typeof chosen !== 'string') return;
+    const outputPath = chosen.toLowerCase().endsWith(`.${format}`) ? chosen : `${chosen}.${format}`;
+
+    const report = await runBusy(
+      `선택한 ${nodeIds.length}페이지를 ${meta.label} 문서로 내보내는 중...`,
+      () =>
+        api.exportSelectedPages({
+          tabId: activeTab.id,
+          nodeIds,
+          format,
+          outputPath,
+          stripMetadata: settings.stripMetadata,
+          normalizeA4: settings.normalizeA4,
+          compression: settings.compression,
+          corporateFooter: settings.corporateFooter.enabled ? settings.corporateFooter : null,
+        }),
+    );
+
+    if (report) {
+      const savedName = report.outputPath.split(/[\\/]/).pop() ?? report.outputPath;
+      const sizeStr =
+        report.fileSizeBytes >= 1024 * 1024
+          ? `${(report.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB`
+          : `${(report.fileSizeBytes / 1024).toFixed(1)} KB`;
+      notify(
+        `${report.pageCount}페이지를 ${meta.label}로 내보냈습니다: ${savedName} (${sizeStr} · ${report.engine})`,
+      );
+    }
   }
 
   async function movePagesToTargetIndex(nodeIds: string[], targetIndex: number) {
@@ -5398,7 +5486,7 @@
         }}
       ></div>
       <div
-        class="fixed z-50 w-[224px] bg-white rounded-lg shadow-2xl border border-slate-300 py-1 text-xs text-slate-800 select-none"
+        class="fixed z-50 w-[240px] bg-white rounded-lg shadow-2xl border border-slate-300 py-1 text-xs text-slate-800 select-none"
         style={`left: ${pageContextMenu.x}px; top: ${pageContextMenu.y}px;`}
         onmousedown={(e) => e.stopPropagation()}
         role="menu"
@@ -5459,6 +5547,53 @@
         >
           <span>⤓ 맨 뒤로 이동</span><span class="text-[10px] text-slate-400">{activeTab.pages.length}p</span>
         </button>
+
+        <div class="my-1 border-t border-ez-line"></div>
+
+        <div class="px-2.5 py-1.5 space-y-1.5">
+          <div class="flex items-center justify-between text-[11px] font-bold text-slate-700">
+            <span>📤 선택 페이지 내보내기</span>
+            <span class="text-[10px] font-semibold text-ez-red">{effectiveSelectedNodeIds.length}p</span>
+          </div>
+          <div class="grid grid-cols-2 gap-1">
+            <button
+              type="button"
+              onclick={() => void handleExportSelectedPages('pdf')}
+              class="px-2 py-1.5 rounded border border-rose-200 bg-rose-50/80 hover:bg-rose-100 text-rose-800 font-bold text-[11px] transition text-center"
+              role="menuitem"
+              title="선택한 페이지만 PDF 문서로 내보내기"
+            >
+              PDF
+            </button>
+            <button
+              type="button"
+              onclick={() => void handleExportSelectedPages('hwp')}
+              class="px-2 py-1.5 rounded border border-sky-200 bg-sky-50/80 hover:bg-sky-100 text-sky-800 font-bold text-[11px] transition text-center"
+              role="menuitem"
+              title="선택한 페이지만 한글(.hwp) 문서로 내보내기"
+            >
+              HWP
+            </button>
+            <button
+              type="button"
+              onclick={() => void handleExportSelectedPages('hwpx')}
+              class="px-2 py-1.5 rounded border border-cyan-200 bg-cyan-50/80 hover:bg-cyan-100 text-cyan-800 font-bold text-[11px] transition text-center"
+              role="menuitem"
+              title="선택한 페이지만 한글(.hwpx) 문서로 내보내기"
+            >
+              HWPX
+            </button>
+            <button
+              type="button"
+              onclick={() => void handleExportSelectedPages('docx')}
+              class="px-2 py-1.5 rounded border border-blue-200 bg-blue-50/80 hover:bg-blue-100 text-blue-800 font-bold text-[11px] transition text-center"
+              role="menuitem"
+              title="선택한 페이지만 Word(.docx) 문서로 내보내기"
+            >
+              DOCX
+            </button>
+          </div>
+        </div>
 
         <div class="my-1 border-t border-ez-line"></div>
 

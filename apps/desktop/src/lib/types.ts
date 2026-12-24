@@ -370,6 +370,17 @@ export interface ClipboardCopyResult {
   clipboardSeq: number;
 }
 
+export type ExportDocFormat = 'pdf' | 'hwp' | 'hwpx' | 'docx';
+
+export interface SelectedExportReport {
+  outputPath: string;
+  format: ExportDocFormat;
+  pageCount: number;
+  fileSizeBytes: number;
+  engine: string;
+  elapsedMs: number;
+}
+
 export interface MemoryTrimReport {
   trimmedProcesses: number;
   beforeMb: number;

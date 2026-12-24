@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use superpdf_core::{
-    inspect_image_detailed, prepare_ingest_files, BookmarkItem, DropTargetMode, EditLayer,
-    ExportOptions, ExportReport, ImageDetailedInfo, NormalizedRect, PageRole, PdfRenderer,
-    PiiMatch, RegisteredStamp, SearchHit, WorkspaceSession, WorkspaceSnapshot,
+    inspect_image_detailed, prepare_ingest_files, run_selected_pages_export, BookmarkItem,
+    CompressionPreset, CorporateFooter, DropTargetMode, EditLayer, ExportDocFormat, ExportOptions,
+    ExportReport, ImageDetailedInfo, NormalizedRect, PageRole, PdfRenderer, PiiMatch,
+    RegisteredStamp, SearchHit, SelectedExportReport, WorkspaceSession, WorkspaceSnapshot,
 };
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -1330,6 +1331,40 @@ async fn download_and_apply_update(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn export_selected_pages(
+    state: State<'_, AppState>,
+    tab_id: String,
+    node_ids: Vec<String>,
+    format: ExportDocFormat,
+    output_path: String,
+    strip_metadata: bool,
+    normalize_a4: bool,
+    compression: CompressionPreset,
+    corporate_footer: Option<CorporateFooter>,
+) -> Result<SelectedExportReport, String> {
+    let job = state
+        .session
+        .lock()
+        .prepare_selected_pages_export(
+            &tab_id,
+            &node_ids,
+            format,
+            PathBuf::from(output_path),
+            strip_metadata,
+            normalize_a4,
+            compression,
+            corporate_footer,
+        )
+        .map_err(|e| e.to_string())?;
+
+    tauri::async_runtime::spawn_blocking(move || run_selected_pages_export(job))
+        .await
+        .map_err(|e| format!("선택 페이지 내보내기 작업 오류: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_printers() -> Vec<win_print::PrinterInfo> {
     win_print::list_windows_printers()
 }
@@ -2180,6 +2215,7 @@ pub fn run() {
             paste_copied_page,
             export_tab,
             export_tab_pngs,
+            export_selected_pages,
             list_printers,
             open_printer_properties,
             print_tab,

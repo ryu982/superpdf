@@ -2,7 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   BookmarkItem,
   ClipboardCopyResult,
+  CompressionPreset,
+  CorporateFooter,
   EditLayer,
+  ExportDocFormat,
   ExportOptions,
   ExportReport,
   ImageDetailedInfo,
@@ -15,6 +18,7 @@ import type {
   PrintReport,
   RegisteredStamp,
   SearchHit,
+  SelectedExportReport,
   StagedUpdate,
   UpdateInfo,
   WorkspaceSnapshot,
@@ -180,6 +184,17 @@ export const api = {
 
   exportTabPngs: (tabId: string, outputDir: string, widthPx: number) =>
     invoke<string[]>('export_tab_pngs', { tabId, outputDir, widthPx }),
+
+  exportSelectedPages: (args: {
+    tabId: string;
+    nodeIds: string[];
+    format: ExportDocFormat;
+    outputPath: string;
+    stripMetadata: boolean;
+    normalizeA4: boolean;
+    compression: CompressionPreset;
+    corporateFooter: CorporateFooter | null;
+  }) => invoke<SelectedExportReport>('export_selected_pages', args),
 
   listPrinters: () => invoke<PrinterInfo[]>('list_printers'),
 

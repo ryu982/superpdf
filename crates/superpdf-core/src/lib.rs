@@ -14,7 +14,10 @@ pub use error::{Result, SuperPdfError};
 pub use image_meta::{inspect_image_detailed, ImageDetailedInfo, ImageExifInfo, ImageGpsInfo};
 pub use model::*;
 pub use render::{PdfRenderer, RenderedBmp};
-pub use session::{prepare_ingest_files, PreparedFile, WorkspaceSession};
+pub use session::{
+    prepare_ingest_files, run_selected_pages_export, PreparedFile, SelectedExportJob,
+    WorkspaceSession,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1141,5 +1144,176 @@ mod tests {
         session.trim_memory();
         assert_eq!(session.source_count(), 0);
         assert_eq!(session.renderer().cached_bmp_bytes(), 0);
+    }
+
+    #[test]
+    fn test_export_selected_pages_pdf_docx_hwpx_and_builtin_validity() {
+        let dir = tempdir().unwrap();
+        let hwpx_path = dir.path().join("multi_source.hwpx");
+        make_sample_hwpx(&hwpx_path);
+        let png_path = dir.path().join("photo.png");
+        make_sample_png(&png_path);
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        // Test fast deterministic Pure-Rust built-in exporters for PDF, DOCX, HWPX
+        session.set_prefer_native_com(false);
+
+        let snap = session
+            .ingest_files(&[hwpx_path, png_path], DropTargetMode::NewTab)
+            .unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let p0 = snap.tabs[0].pages[0].node_id.clone();
+        // Duplicate so we have 4 pages: [p0, p0_dup, p1, p1_dup]
+        session
+            .duplicate_pages(&tab_id, std::slice::from_ref(&p0))
+            .unwrap();
+        let p_img = session.snapshot().tabs[0].pages[2].node_id.clone();
+        session
+            .duplicate_pages(&tab_id, std::slice::from_ref(&p_img))
+            .unwrap();
+        let pages = session.snapshot().tabs[0].pages.clone();
+        assert_eq!(pages.len(), 4);
+
+        // Select ONLY non-contiguous pages #1 (text HWPX) and #4 (image)
+        let selected = vec![pages[0].node_id.clone(), pages[3].node_id.clone()];
+
+        // 1. Export selected 2 pages -> PDF
+        let out_pdf = dir.path().join("subset.pdf");
+        let rep_pdf = session
+            .export_selected_pages(
+                &tab_id,
+                &selected,
+                ExportDocFormat::Pdf,
+                out_pdf.clone(),
+                true,
+                false,
+                CompressionPreset::Balanced,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rep_pdf.page_count, 2);
+        assert!(out_pdf.exists());
+        let (pdf_pages, _) = pdf_ops::inspect_pdf(&out_pdf).unwrap();
+        assert_eq!(pdf_pages, 2, "Subset PDF must have exactly 2 selected pages");
+
+        // 2. Export selected 2 pages -> DOCX (builtin OOXML)
+        let out_docx = dir.path().join("subset.docx");
+        let rep_docx = session
+            .export_selected_pages(
+                &tab_id,
+                &selected,
+                ExportDocFormat::Docx,
+                out_docx.clone(),
+                true,
+                false,
+                CompressionPreset::Balanced,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rep_docx.page_count, 2);
+        assert!(rep_docx.file_size_bytes > 500);
+        {
+            let f = std::fs::File::open(&out_docx).unwrap();
+            let mut z = zip::ZipArchive::new(f).unwrap();
+            assert!(z.by_name("[Content_Types].xml").is_ok());
+            assert!(z.by_name("word/document.xml").is_ok());
+            if session.capabilities().pdfium_available {
+                assert!(z.by_name("word/media/page_001.png").is_ok());
+                assert!(z.by_name("word/media/page_002.png").is_ok());
+            }
+        }
+
+        // 3. Export selected 2 pages -> HWPX (builtin KS X 6101)
+        let out_hwpx = dir.path().join("subset.hwpx");
+        let rep_hwpx = session
+            .export_selected_pages(
+                &tab_id,
+                &selected,
+                ExportDocFormat::Hwpx,
+                out_hwpx.clone(),
+                true,
+                false,
+                CompressionPreset::Balanced,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rep_hwpx.page_count, 2);
+        assert!(rep_hwpx.file_size_bytes > 500);
+        {
+            let f = std::fs::File::open(&out_hwpx).unwrap();
+            let mut z = zip::ZipArchive::new(f).unwrap();
+            let mut mime = String::new();
+            use std::io::Read;
+            z.by_name("mimetype")
+                .unwrap()
+                .read_to_string(&mut mime)
+                .unwrap();
+            assert_eq!(mime, "application/hwp+zip");
+            assert!(z.by_name("Contents/header.xml").is_ok());
+            assert!(z.by_name("Contents/section0.xml").is_ok());
+            assert!(z.by_name("Contents/content.hpf").is_ok());
+            if session.capabilities().pdfium_available {
+                assert!(z.by_name("BinData/image1.png").is_ok());
+                assert!(z.by_name("BinData/image2.png").is_ok());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_com_selected_pages_export_all_four_formats() {
+        let dir = tempdir().unwrap();
+        let hwpx_path = dir.path().join("live_src.hwpx");
+        make_sample_hwpx(&hwpx_path);
+        let png_path = dir.path().join("live_img.png");
+        make_sample_png(&png_path);
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        session.set_prefer_native_com(true);
+
+        let snap = session
+            .ingest_files(&[hwpx_path, png_path], DropTargetMode::NewTab)
+            .unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let pages = snap.tabs[0].pages.clone();
+        let selected = vec![pages[0].node_id.clone(), pages[1].node_id.clone()];
+
+        for (fmt, ext) in [
+            (ExportDocFormat::Pdf, "pdf"),
+            (ExportDocFormat::Docx, "docx"),
+            (ExportDocFormat::Hwpx, "hwpx"),
+            (ExportDocFormat::Hwp, "hwp"),
+        ] {
+            let out = dir.path().join(format!("live_subset.{ext}"));
+            let rep = session
+                .export_selected_pages(
+                    &tab_id,
+                    &selected,
+                    fmt,
+                    out.clone(),
+                    true,
+                    false,
+                    CompressionPreset::Balanced,
+                    None,
+                )
+                .unwrap();
+            println!(
+                "LIVE_EXPORT {:?}: pages={} bytes={} engine={} elapsed={}ms",
+                fmt, rep.page_count, rep.file_size_bytes, rep.engine, rep.elapsed_ms
+            );
+            assert_eq!(rep.page_count, 2);
+            assert!(rep.file_size_bytes > 500);
+            if fmt == ExportDocFormat::Hwp {
+                let hdr = std::fs::read(&out).unwrap();
+                assert!(
+                    hdr.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]),
+                    "HWP output must be a genuine OLE2 CFB HWP document"
+                );
+            }
+        }
     }
 }

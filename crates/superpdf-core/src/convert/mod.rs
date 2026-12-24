@@ -1,4 +1,5 @@
 pub mod builtin_doc;
+pub mod doc_export;
 pub mod image_conv;
 pub mod win_com;
 

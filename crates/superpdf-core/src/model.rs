@@ -424,6 +424,37 @@ pub struct WorkspaceSnapshot {
     pub last_status: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportDocFormat {
+    Pdf,
+    Hwp,
+    Hwpx,
+    Docx,
+}
+
+impl ExportDocFormat {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ExportDocFormat::Pdf => "PDF",
+            ExportDocFormat::Hwp => "HWP",
+            ExportDocFormat::Hwpx => "HWPX",
+            ExportDocFormat::Docx => "DOCX",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectedExportReport {
+    pub output_path: PathBuf,
+    pub format: ExportDocFormat,
+    pub page_count: usize,
+    pub file_size_bytes: u64,
+    pub engine: String,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportReport {

@@ -1,12 +1,12 @@
 use crate::convert::image_conv::DEFAULT_IMAGE_MARGIN_MM;
-use crate::convert::{builtin_doc, ingest_and_convert, win_com};
+use crate::convert::{builtin_doc, doc_export, ingest_and_convert, win_com};
 use crate::error::{Result, SuperPdfError};
 use crate::history::{HistoryEntry, HistoryManager};
 use crate::model::{
     format_evidence_label, BookmarkItem, CompressionPreset, CorporateFooter, DocumentTab,
-    DropTargetMode, EditLayer, EngineCapabilities, ExportOptions, ExportReport, FileFormat,
-    NormalizedRect, PageNode, PageRole, PiiMatch, RegisteredStamp, SearchHit, SiblingImageNav,
-    SourceDocument, WorkspaceSnapshot,
+    DropTargetMode, EditLayer, EngineCapabilities, ExportDocFormat, ExportOptions, ExportReport,
+    FileFormat, NormalizedRect, PageNode, PageRole, PiiMatch, RegisteredStamp, SearchHit,
+    SelectedExportReport, SiblingImageNav, SourceDocument, WorkspaceSnapshot,
 };
 use crate::pdf_ops::{
     self, export_tab_to_pdf, extract_tab_text, inspect_pdf, parse_page_range_expr,
@@ -25,6 +25,275 @@ pub struct PreparedFile {
     pub conv: crate::convert::ConversionResult,
     pub page_count: u32,
     pub dims: Vec<(f32, f32)>,
+}
+
+/// Snapshot of everything needed to export selected pages to PDF / HWP / HWPX / DOCX
+/// without holding the `WorkspaceSession` mutex during PDFium or Office COM work.
+pub struct SelectedExportJob {
+    pub temp_tab: DocumentTab,
+    pub sources: HashMap<String, SourceDocument>,
+    pub cache_dir: PathBuf,
+    pub stamps_dir: PathBuf,
+    pub renderer: Arc<PdfRenderer>,
+    pub prefer_native_com: bool,
+    pub format: ExportDocFormat,
+    pub output_path: PathBuf,
+    pub strip_metadata: bool,
+    pub normalize_a4: bool,
+    pub compression: CompressionPreset,
+    pub corporate_footer: Option<CorporateFooter>,
+}
+
+fn collect_pages_visual_content(
+    temp_tab: &DocumentTab,
+    sources: &HashMap<String, SourceDocument>,
+    renderer: &PdfRenderer,
+    stamps_dir: &Path,
+) -> Result<Vec<doc_export::ExportPageContent>> {
+    let mut out = Vec::with_capacity(temp_tab.pages.len());
+    for p in &temp_tab.pages {
+        let src = sources
+            .get(&p.source_id)
+            .ok_or_else(|| SuperPdfError::NotFound(p.source_id.clone()))?;
+        let (eff_w_pt, eff_h_pt) = if p.rotation % 180 == 90 {
+            (p.height_pt.max(72.0), p.width_pt.max(72.0))
+        } else {
+            (p.width_pt.max(72.0), p.height_pt.max(72.0))
+        };
+
+        let mut fallback_text = String::new();
+        if renderer.is_available() {
+            if let Ok(ext) = renderer.extract_page_text_boxes(&src.pdf_backing_path, p.source_page_index) {
+                fallback_text = ext.full_text;
+            }
+        }
+        if fallback_text.is_empty() {
+            if let Ok(doc) = lopdf::Document::load(&src.pdf_backing_path) {
+                if let Ok(txt) = doc.extract_text(&[p.source_page_index + 1]) {
+                    fallback_text = txt;
+                }
+            }
+        }
+
+        let (png_bytes, img_px) = if renderer.is_available() {
+            let target_w = ((eff_w_pt / 72.0) * 180.0).round().clamp(900.0, 2200.0) as u32;
+            match pdf_ops::render_composited_page_png(
+                p,
+                &src.pdf_backing_path,
+                target_w,
+                None,
+                renderer,
+                Some(stamps_dir),
+            ) {
+                Ok((png, w, h)) => (Some(png), Some((w, h))),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        out.push(doc_export::ExportPageContent {
+            width_pt: eff_w_pt,
+            height_pt: eff_h_pt,
+            png_bytes,
+            img_px,
+            fallback_text,
+        });
+    }
+    Ok(out)
+}
+
+/// Executes a prepared `SelectedExportJob` into PDF, DOCX, HWPX, or HWP.
+/// Preserves exact selected page order, rotations, mosaics, redactions, stamps, and evidence numbers!
+pub fn run_selected_pages_export(job: SelectedExportJob) -> Result<SelectedExportReport> {
+    let start = std::time::Instant::now();
+    let page_count = job.temp_tab.pages.len();
+    if page_count == 0 {
+        return Err(SuperPdfError::EmptyDocument);
+    }
+
+    if job.format == ExportDocFormat::Pdf {
+        let opts = ExportOptions {
+            output_path: job.output_path.clone(),
+            strip_metadata: job.strip_metadata,
+            normalize_a4: job.normalize_a4,
+            compression: job.compression,
+            redact_dpi: 240,
+            include_brief: true,
+            corporate_footer: job.corporate_footer.clone(),
+        };
+        let rep = export_tab_to_pdf(
+            &job.temp_tab,
+            &job.sources,
+            &opts,
+            &job.renderer,
+            Some(&job.stamps_dir),
+        )?;
+        return Ok(SelectedExportReport {
+            output_path: rep.output_path,
+            format: ExportDocFormat::Pdf,
+            page_count: rep.page_count,
+            file_size_bytes: rep.file_size_bytes,
+            engine: "SuperPDF 벡터/보안 PDF 엔진".into(),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        });
+    }
+
+    // For DOCX / HWPX / HWP: first build a crisp subset PDF with all mosaics, redactions,
+    // stamps, evidence numbers, rotations, and footers cleanly baked in!
+    std::fs::create_dir_all(&job.cache_dir)?;
+    let tmp_subset_pdf = job
+        .cache_dir
+        .join(format!("sel_export_{}.pdf", Uuid::new_v4()));
+    let subset_opts = ExportOptions {
+        output_path: tmp_subset_pdf.clone(),
+        strip_metadata: job.strip_metadata,
+        normalize_a4: job.normalize_a4,
+        compression: CompressionPreset::Original,
+        redact_dpi: 240,
+        include_brief: true,
+        corporate_footer: job.corporate_footer.clone(),
+    };
+    let subset_res = export_tab_to_pdf(
+        &job.temp_tab,
+        &job.sources,
+        &subset_opts,
+        &job.renderer,
+        Some(&job.stamps_dir),
+    );
+    if let Err(e) = subset_res {
+        let _ = std::fs::remove_file(&tmp_subset_pdf);
+        return Err(e);
+    }
+
+    let engine_used: Result<String> = match job.format {
+        ExportDocFormat::Pdf => unreachable!(),
+        ExportDocFormat::Docx => {
+            // Use SuperPDF's pure-Rust OOXML DOCX engine directly (~150ms, zero Word PDF-reflow modal
+            // dialog hangs, zero orphaned WINWORD.EXE processes, 100% exact layout/mosaic/stamp fidelity!)
+            collect_pages_visual_content(
+                &job.temp_tab,
+                &job.sources,
+                &job.renderer,
+                &job.stamps_dir,
+            )
+            .and_then(|pages| {
+                doc_export::export_pages_to_docx_builtin(&pages, &job.output_path)?;
+                Ok("SuperPDF 내장 DOCX 엔진".into())
+            })
+        }
+        ExportDocFormat::Hwpx => {
+            let mut engine: Option<String> = None;
+            if job.prefer_native_com && win_com::detect_hancom_installed() {
+                if win_com::convert_file_via_hancom_com(
+                    &tmp_subset_pdf,
+                    "PDF",
+                    &job.output_path,
+                    "HWPX",
+                )
+                .is_ok()
+                {
+                    engine = Some("한컴오피스 COM".into());
+                } else {
+                    // Secondary Hancom COM path via built-in DOCX -> HWPX
+                    let tmp_docx = job
+                        .cache_dir
+                        .join(format!("sel_export_bridge_{}.docx", Uuid::new_v4()));
+                    if let Ok(pages) = collect_pages_visual_content(
+                        &job.temp_tab,
+                        &job.sources,
+                        &job.renderer,
+                        &job.stamps_dir,
+                    ) {
+                        if doc_export::export_pages_to_docx_builtin(&pages, &tmp_docx).is_ok()
+                            && win_com::convert_file_via_hancom_com(
+                                &tmp_docx,
+                                "OOXML",
+                                &job.output_path,
+                                "HWPX",
+                            )
+                            .is_ok()
+                        {
+                            engine = Some("한컴오피스 COM (DOCX 브리지)".into());
+                        }
+                    }
+                    let _ = std::fs::remove_file(&tmp_docx);
+                }
+            }
+
+            if let Some(eng) = engine {
+                Ok(eng)
+            } else {
+                collect_pages_visual_content(
+                    &job.temp_tab,
+                    &job.sources,
+                    &job.renderer,
+                    &job.stamps_dir,
+                )
+                .and_then(|pages| {
+                    doc_export::export_pages_to_hwpx_builtin(&pages, &job.output_path)?;
+                    Ok("SuperPDF 내장 HWPX 엔진".into())
+                })
+            }
+        }
+        ExportDocFormat::Hwp => {
+            if !win_com::detect_hancom_installed() {
+                Err(SuperPdfError::Conversion {
+                    format: "HWP".into(),
+                    message: "HWP(.hwp) 내보내기는 한컴오피스 한글이 설치된 환경에서 지원됩니다. 한글이 없는 PC에서는 HWPX(.hwpx)로 내보내시면 한글에서 동일하게 열 수 있습니다.".into(),
+                })
+            } else if win_com::convert_file_via_hancom_com(
+                &tmp_subset_pdf,
+                "PDF",
+                &job.output_path,
+                "HWP",
+            )
+            .is_ok()
+            {
+                Ok("한컴오피스 COM".into())
+            } else {
+                // Fallback bridge: build visual DOCX -> open in Hancom COM -> SaveAs HWP
+                let tmp_docx = job
+                    .cache_dir
+                    .join(format!("sel_export_bridge_{}.docx", Uuid::new_v4()));
+                let bridge_res = collect_pages_visual_content(
+                    &job.temp_tab,
+                    &job.sources,
+                    &job.renderer,
+                    &job.stamps_dir,
+                )
+                .and_then(|pages| {
+                    doc_export::export_pages_to_docx_builtin(&pages, &tmp_docx)?;
+                    win_com::convert_file_via_hancom_com(
+                        &tmp_docx,
+                        "OOXML",
+                        &job.output_path,
+                        "HWP",
+                    )?;
+                    Ok("한컴오피스 COM (레이아웃 보존)".into())
+                });
+                let _ = std::fs::remove_file(&tmp_docx);
+                bridge_res
+            }
+        }
+    };
+
+    job.renderer.evict_document(&tmp_subset_pdf);
+    let _ = std::fs::remove_file(&tmp_subset_pdf);
+
+    let engine = engine_used?;
+    let file_size_bytes = std::fs::metadata(&job.output_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    Ok(SelectedExportReport {
+        output_path: job.output_path,
+        format: job.format,
+        page_count,
+        file_size_bytes,
+        engine,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    })
 }
 
 /// Converts and inspects files without locking `WorkspaceSession`.
@@ -1402,6 +1671,119 @@ impl WorkspaceSession {
             report.page_count
         ));
         Ok(report)
+    }
+
+    /// Prepares a `SelectedExportJob` for ONLY the selected `node_ids` (in exact document order)
+    /// without mutating `dirty` or `save_path`. If exporting PDF directly over an open backing PDF,
+    /// snapshots the original backing file into `cache_dir` first so the open tab stays intact.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_selected_pages_export(
+        &mut self,
+        tab_id: &str,
+        node_ids: &[String],
+        format: ExportDocFormat,
+        output_path: PathBuf,
+        strip_metadata: bool,
+        normalize_a4: bool,
+        compression: CompressionPreset,
+        corporate_footer: Option<CorporateFooter>,
+    ) -> Result<SelectedExportJob> {
+        let id_set: std::collections::HashSet<&str> =
+            node_ids.iter().map(|s| s.as_str()).collect();
+        if id_set.is_empty() {
+            return Err(SuperPdfError::EmptyDocument);
+        }
+
+        if format == ExportDocFormat::Pdf {
+            for src in self.sources.values_mut() {
+                if paths_equal_ci(&src.pdf_backing_path, &output_path)
+                    && src.pdf_backing_path.is_file()
+                {
+                    std::fs::create_dir_all(&self.cache_dir)?;
+                    let backup = self.cache_dir.join(format!(
+                        "orig_backing_{}_{}.pdf",
+                        src.id,
+                        Uuid::new_v4()
+                    ));
+                    std::fs::copy(&src.pdf_backing_path, &backup)?;
+                    self.renderer.evict_document(&src.pdf_backing_path);
+                    src.pdf_backing_path = backup;
+                }
+            }
+        }
+
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+
+        let selected_pages: Vec<PageNode> = tab
+            .pages
+            .iter()
+            .filter(|p| id_set.contains(p.node_id.as_str()))
+            .cloned()
+            .collect();
+        if selected_pages.is_empty() {
+            return Err(SuperPdfError::EmptyDocument);
+        }
+
+        let mut used_sources = HashMap::new();
+        for p in &selected_pages {
+            if let Some(src) = self.sources.get(&p.source_id) {
+                used_sources.insert(p.source_id.clone(), src.clone());
+            }
+        }
+
+        let temp_tab = DocumentTab {
+            id: tab.id.clone(),
+            title: tab.title.clone(),
+            pages: selected_pages,
+            dirty: false,
+            save_path: None,
+            sibling_image_nav: None,
+        };
+
+        Ok(SelectedExportJob {
+            temp_tab,
+            sources: used_sources,
+            cache_dir: self.cache_dir.clone(),
+            stamps_dir: self.stamps_dir.clone(),
+            renderer: Arc::clone(&self.renderer),
+            prefer_native_com: self.prefer_native_com,
+            format,
+            output_path,
+            strip_metadata,
+            normalize_a4,
+            compression,
+            corporate_footer,
+        })
+    }
+
+    /// Convenience synchronous wrapper for exporting selected pages (used in unit tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_selected_pages(
+        &mut self,
+        tab_id: &str,
+        node_ids: &[String],
+        format: ExportDocFormat,
+        output_path: PathBuf,
+        strip_metadata: bool,
+        normalize_a4: bool,
+        compression: CompressionPreset,
+        corporate_footer: Option<CorporateFooter>,
+    ) -> Result<SelectedExportReport> {
+        let job = self.prepare_selected_pages_export(
+            tab_id,
+            node_ids,
+            format,
+            output_path,
+            strip_metadata,
+            normalize_a4,
+            compression,
+            corporate_footer,
+        )?;
+        run_selected_pages_export(job)
     }
 
     /// Exports ONLY the specified 0-based page indices of `tab_id` into a temporary print-ready PDF

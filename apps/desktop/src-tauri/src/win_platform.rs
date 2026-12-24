@@ -961,6 +961,7 @@ mod win_mem {
         }
     }
 
+    #[allow(dead_code)]
     pub fn current_process_tree_working_set_bytes() -> u64 {
         let root_pid = unsafe { GetCurrentProcessId() };
         let pids = collect_process_tree_pids();
@@ -1030,6 +1031,7 @@ pub fn trim_process_tree_working_set() -> (usize, u64, u64) {
     (0, 0, 0)
 }
 
+#[allow(dead_code)]
 #[cfg(target_os = "windows")]
 pub fn current_process_tree_working_set_bytes() -> u64 {
     win_mem::current_process_tree_working_set_bytes()
