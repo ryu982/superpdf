@@ -44,6 +44,7 @@ export function stampImageUrl(stampId: string): string {
 
 export const api = {
   getSnapshot: () => invoke<WorkspaceSnapshot>('get_snapshot'),
+  dismissOpenFailures: () => invoke<WorkspaceSnapshot>('dismiss_open_failures'),
   notifyUiReady: () => invoke<void>('notify_ui_ready'),
 
   ingestFiles: (paths: string[], mode: 'merge_end' | 'merge_at' | 'new_tab', insertAt?: number) =>

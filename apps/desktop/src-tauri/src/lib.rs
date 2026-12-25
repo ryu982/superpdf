@@ -10,7 +10,6 @@ use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::Read;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
@@ -329,21 +328,18 @@ fn open_in_new_tabs(app: &tauri::AppHandle, paths: &[PathBuf], show_window: bool
         announce_opened_files(app, &state, show_window);
     }
     for path in &fast {
-        if let Ok(prepared) = prepare(path) {
-            // WebView2 is still starting: show the page on the native preview meanwhile
-            if let Some(first) = prepared.first().filter(|_| instant_preview::is_active()) {
-                let renderer = state.session.lock().renderer();
-                if let Ok(bmp) =
-                    renderer.render_page_bmp(&first.conv.pdf_path, 0, 0, PREVIEW_RENDER_WIDTH)
-                {
-                    instant_preview::set_page_frame(bmp);
-                }
+        let prepared = prepare(path);
+        // WebView2 is still starting: show the page on the native preview meanwhile
+        let first = prepared.as_ref().ok().and_then(|p| p.first());
+        if let Some(first) = first.filter(|_| instant_preview::is_active()) {
+            let renderer = state.session.lock().renderer();
+            if let Ok(bmp) =
+                renderer.render_page_bmp(&first.conv.pdf_path, 0, 0, PREVIEW_RENDER_WIDTH)
+            {
+                instant_preview::set_page_frame(bmp);
             }
-            let _ = state
-                .session
-                .lock()
-                .commit_prepared_files(prepared, DropTargetMode::NewTab);
         }
+        state.session.lock().open_in_new_tab(path, prepared);
     }
     if !fast.is_empty() {
         announce_opened_files(app, &state, show_window);
@@ -353,10 +349,8 @@ fn open_in_new_tabs(app: &tauri::AppHandle, paths: &[PathBuf], show_window: bool
         for path in slow {
             let (state, prepare) = (&state, &prepare);
             scope.spawn(move || {
-                // A converter that panics on a damaged file must not leave the notice up for good
-                let prepared = catch_unwind(AssertUnwindSafe(|| prepare(path)));
-                let prepared = prepared.ok().and_then(|p| p.ok());
-                state.session.lock().finish_converting(prepared);
+                let prepared = prepare(path);
+                state.session.lock().finish_converting(path, prepared);
                 announce_opened_files(app, state, false);
             });
         }
@@ -513,6 +507,11 @@ struct DragDropPayload {
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> WorkspaceSnapshot {
     state.session.lock().snapshot()
+}
+
+#[tauri::command]
+fn dismiss_open_failures(state: State<'_, AppState>) -> WorkspaceSnapshot {
+    state.session.lock().dismiss_open_failures()
 }
 
 #[tauri::command]
@@ -1845,20 +1844,20 @@ pub fn run() {
             // Prepare fast PDF/Image files and immediately paint Page 1 onto the native Win32 preview!
             let mut prepped_tabs = Vec::new();
             for path in &early_fast_files {
-                if let Ok(prepared) = prepare_ingest_files(
+                let prepared = prepare_ingest_files(
                     std::slice::from_ref(path),
                     &cache_dir,
                     true,
                     superpdf_core::convert::image_conv::DEFAULT_IMAGE_MARGIN_MM,
                     &renderer,
-                ) {
-                    prepped_tabs.push(prepared);
-                }
+                );
+                prepped_tabs.push((path, prepared));
             }
 
             // Paint Page 1 of the active (last) document immediately at T ≈ 80-180ms!
             if use_instant_preview {
-                if let Some(active_prep) = prepped_tabs.last().and_then(|v| v.first()) {
+                let opened = prepped_tabs.iter().filter_map(|(_, p)| p.as_ref().ok());
+                if let Some(active_prep) = opened.last().and_then(|v| v.first()) {
                     if renderer.is_available() && active_prep.page_count > 0 {
                         if let Ok(bmp) = renderer.render_page_bmp(
                             &active_prep.conv.pdf_path,
@@ -1874,8 +1873,8 @@ pub fn run() {
 
             let mut session =
                 WorkspaceSession::with_renderer_and_stamps_dir(cache_dir, stamps_dir, renderer);
-            for prepared in prepped_tabs {
-                let _ = session.commit_prepared_files(prepared, DropTargetMode::NewTab);
+            for (path, prepared) in prepped_tabs {
+                session.open_in_new_tab(path, prepared);
             }
             session
         })
@@ -2240,6 +2239,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            dismiss_open_failures,
             notify_ui_ready,
             ingest_files,
             ingest_clipboard_bytes,

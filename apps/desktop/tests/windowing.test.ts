@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { rowAt, rowsToMount } from '../src/lib/windowing.ts';
+import { rowAt, rowsToMount, scrollToKeepRow } from '../src/lib/windowing.ts';
 
 test('only the rows near the visible part are mounted', () => {
   const tops = [0, 100, 250, 300, 400]; // four rows of different heights
@@ -15,4 +15,25 @@ test('only the rows near the visible part are mounted', () => {
 
   // A tab without pages
   assert.deepEqual(rowsToMount([0], rowAt([0], 0), rowAt([0], 500)), []);
+});
+
+test('the page being read keeps its place when the pages change size', () => {
+  const rows = (pageHeight: number, count = 300) =>
+    Array.from({ length: count + 1 }, (_, i) => i * (pageHeight + 20));
+  const [normal, double] = [rows(1000), rows(2000)];
+  const keep = (before: number[], after: number[], scale: number, scrollTop: number, current: number) =>
+    scrollToKeepRow(before, after, scale, scrollTop, 800, current);
+
+  // Page 100 starts 20px below the top edge of the view: it still does, however large the pages are
+  assert.equal(keep(normal, double, 2, normal[99] - 20, 99), double[99] - 20);
+  // Scrolled 300px into it: the same line is still at the top, and zooming back returns to the same place
+  assert.equal(keep(normal, double, 2, normal[99] + 300, 99), double[99] + 600);
+  assert.equal(keep(double, normal, 0.5, double[99] + 600, 99), normal[99] + 300);
+  // The current page was clicked further down in the view, or only picked in the page list and is not in view
+  assert.equal(keep(normal, double, 2, normal[98] + 400, 99), double[99] - 620);
+  assert.equal(keep(normal, double, 2, normal[99] + 300, 250), double[99] + 600);
+
+  // Nothing moves while the layout stays the same; when the page itself was removed, the last one left takes its place
+  assert.equal(keep(normal, rows(1000), 1, normal[99] + 300, 99), normal[99] + 300);
+  assert.equal(keep(normal, rows(1000, 298), 1, normal[299] + 300, 299), normal[297] + 300);
 });

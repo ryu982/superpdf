@@ -29,3 +29,22 @@ export function rowsToMount(
   for (const i of keep) if (i !== null) rows.add(i);
   return [...rows].filter((i) => i >= 0 && i < tops.length - 1).sort((a, b) => a - b);
 }
+
+/**
+ * Where to scroll when the rows move from `before` to `after`, their pages `scale` times as wide, so that row `current`
+ * keeps its place: its top edge if that is in view, else the spot at the top edge of the view. When `current` itself is
+ * out of view, the row at the top edge is kept instead.
+ */
+export function scrollToKeepRow(
+  before: number[],
+  after: number[],
+  scale: number,
+  scrollTop: number,
+  viewHeight: number,
+  current: number,
+): number {
+  const inView = before[current] < scrollTop + viewHeight && before[current + 1] > scrollTop;
+  const row = inView ? current : rowAt(before, scrollTop);
+  const top = before[row] - scrollTop;
+  return after[Math.min(row, after.length - 2)] - (top > 0 ? top : top * scale);
+}

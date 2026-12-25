@@ -20,6 +20,9 @@ pub enum SuperPdfError {
     #[error("암호화된 파일입니다. 암호를 해제한 뒤 다시 시도해 주세요: {0}")]
     EncryptedFile(String),
 
+    #[error("파일이 손상되었거나 형식이 맞지 않아 열 수 없습니다: {0}")]
+    Damaged(String),
+
     #[error("대상 탭 또는 페이지를 찾을 수 없습니다: {0}")]
     NotFound(String),
 
@@ -34,3 +37,11 @@ pub enum SuperPdfError {
 }
 
 pub type Result<T> = std::result::Result<T, SuperPdfError>;
+
+/// Name of a file for messages to the reader.
+pub(crate) fn file_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}

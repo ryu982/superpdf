@@ -6,13 +6,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.22/SuperPDF_0.3.22_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.23/SuperPDF_0.3.23_x64-setup.exe"><strong>Windows x64 설치하기 ↓</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.22/SuperPDF.exe">무설치 버전 ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.23/SuperPDF.exe">무설치 버전 ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.22/SuperPDF_0.3.22_x64_ko-KR.msi">MSI ↓</a>
+  <a href="https://github.com/ryu982/superpdf/releases/download/v0.3.23/SuperPDF_0.3.23_x64_ko-KR.msi">MSI ↓</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.22">v0.3.22 변경 내역</a>
+  <a href="https://github.com/ryu982/superpdf/releases/tag/v0.3.23">v0.3.23 변경 내역</a>
 </p>
 
 ## Windows에서 설치나 실행이 차단될 때
@@ -39,7 +39,7 @@
 
 | 작업&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | 사용 방법 |
 | --- | --- |
-| **문서 비교** | 여러 탭을 열거나 한 화면에 최대 3쪽을 나란히 봅니다. 왼쪽 창에서 목차, 주석, 본문 검색 결과를 오갈 수 있습니다. |
+| **문서 비교** | 여러 탭을 열거나 한 화면에 최대 3쪽을 나란히 봅니다. **보기** 탭에서 연속해서 넘기기(기본)와 화면 단위로 넘기기 중에 고릅니다. 왼쪽 창에서 목차, 주석, 본문 검색 결과를 오갈 수 있습니다. |
 | **페이지 편집** | `Ctrl`/`Shift` 클릭으로 여러 페이지나 연속 범위를 선택하고, 우클릭 팝업 메뉴에서 지정 위치 이동·한 칸/맨 앞/맨 뒤 이동·회전·복제·일괄 삭제를 실행할 수 있습니다. `1-3, 5` 범위 분할도 지원합니다. |
 | **증거번호** | 페이지 오른쪽 중앙에 세로로 표시하며 찍은 뒤 자동으로 손 도구로 전환됩니다. 본문 증거번호나 왼쪽 썸네일 하단 배지를 클릭해 미니팝업에서 `노/사/증`·번호를 바로 수정하고 중복 번호를 경고받을 수 있습니다. |
 | **도장 날인** | 도장 사진의 흰 배경을 투명하게 처리합니다. 원형·사각 직인, 타원형 막도장, 가로 고무인도 직접 만들 수 있습니다. |

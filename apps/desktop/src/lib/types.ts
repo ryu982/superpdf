@@ -166,6 +166,7 @@ export interface WorkspaceSnapshot {
   capabilities: EngineCapabilities;
   lastStatus: string | null;
   converting: number;
+  openFailures: string[];
 }
 
 export interface PiiMatch {

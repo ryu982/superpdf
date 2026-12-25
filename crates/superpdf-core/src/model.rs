@@ -424,6 +424,8 @@ pub struct WorkspaceSnapshot {
     pub last_status: Option<String>,
     /// Hancom and Word documents still being converted.
     pub converting: usize,
+    /// Files from Explorer that could not be opened, each with the reason, until the reader closes the notice.
+    pub open_failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

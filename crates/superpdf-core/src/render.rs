@@ -1,4 +1,4 @@
-use crate::error::{Result, SuperPdfError};
+use crate::error::{file_label, Result, SuperPdfError};
 use crate::model::{EditLayer, NormalizedRect};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -715,7 +715,15 @@ impl PdfRenderer {
             let doc = engine
                 .pdfium
                 .load_pdf_from_reader(reader, None)
-                .map_err(|e| SuperPdfError::Pdf(format!("PDFium 문서 열기 실패: {e}")))?;
+                .map_err(|e| match e {
+                    PdfiumError::PdfiumLibraryInternalError(
+                        PdfiumInternalError::PasswordError | PdfiumInternalError::SecurityError,
+                    ) => SuperPdfError::EncryptedFile(file_label(pdf_path)),
+                    PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::FormatError) => {
+                        SuperPdfError::Damaged(file_label(pdf_path))
+                    }
+                    e => SuperPdfError::Pdf(format!("PDFium 문서 열기 실패: {e}")),
+                })?;
             engine.open_docs.put(
                 key.clone(),
                 CachedDoc {

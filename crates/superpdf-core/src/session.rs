@@ -1,6 +1,6 @@
 use crate::convert::image_conv::DEFAULT_IMAGE_MARGIN_MM;
 use crate::convert::{builtin_doc, doc_export, ingest_and_convert, win_com};
-use crate::error::{Result, SuperPdfError};
+use crate::error::{file_label, Result, SuperPdfError};
 use crate::history::{HistoryEntry, HistoryManager};
 use crate::model::{
     format_evidence_label, BookmarkItem, CompressionPreset, CorporateFooter, DocumentTab,
@@ -16,6 +16,7 @@ use crate::render::PdfRenderer;
 use crate::stamps;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -377,7 +378,7 @@ pub fn run_selected_pages_export(job: SelectedExportJob) -> Result<SelectedExpor
 
 /// Converts and inspects files without locking `WorkspaceSession`.
 /// Uses PDFium's zero-parse page size inspection (`FPDF_GetPageSizeByIndexF`) when available,
-/// falling back to `lopdf` only when PDFium is unavailable.
+/// falling back to `lopdf` only when PDFium is unavailable: a file PDFium cannot open would show blank pages.
 pub fn prepare_ingest_files(
     paths: &[PathBuf],
     cache_dir: &Path,
@@ -415,23 +416,34 @@ fn prepare_file(
     image_margin_mm: f32,
     renderer: &PdfRenderer,
 ) -> Result<PreparedFile> {
-    let conv = ingest_and_convert(path, cache_dir, prefer_native_com, image_margin_mm)?;
-    let inspected = if renderer.is_available() {
-        renderer.inspect_pdf(&conv.pdf_path).ok()
-    } else {
-        None
+    let damaged = || SuperPdfError::Damaged(file_label(path));
+    let prepare = || -> Result<PreparedFile> {
+        let conv = ingest_and_convert(path, cache_dir, prefer_native_com, image_margin_mm)?;
+        let (page_count, dims) = match renderer.inspect_pdf(&conv.pdf_path) {
+            Err(SuperPdfError::RendererUnavailable(_)) => inspect_pdf(&conv.pdf_path)?,
+            Err(_) if conv.pdf_path != path => {
+                // Kept from a conversion that was cut short: the document itself is fine and is converted anew
+                let _ = std::fs::remove_file(&conv.pdf_path);
+                return Err(SuperPdfError::Conversion {
+                    format: "PDF".into(),
+                    message: "이전 변환이 도중에 끊겼습니다. 다시 열어 주세요.".into(),
+                });
+            }
+            inspected => inspected?,
+        };
+        if page_count == 0 {
+            return Err(damaged());
+        }
+        Ok(PreparedFile {
+            orig_path: path.to_path_buf(),
+            conv,
+            page_count,
+            dims,
+            sibling_nav: None,
+        })
     };
-    let (page_count, dims) = match inspected {
-        Some(res) if res.0 > 0 => res,
-        _ => inspect_pdf(&conv.pdf_path)?,
-    };
-    Ok(PreparedFile {
-        orig_path: path.to_path_buf(),
-        conv,
-        page_count,
-        dims,
-        sibling_nav: None,
-    })
+    // A parser that panics on a damaged file counts as a file that cannot be opened
+    catch_unwind(AssertUnwindSafe(prepare)).unwrap_or_else(|_| Err(damaged()))
 }
 
 pub struct WorkspaceSession {
@@ -447,6 +459,7 @@ pub struct WorkspaceSession {
     capabilities: EngineCapabilities,
     last_status: Option<String>,
     converting: usize,
+    open_failures: Vec<String>,
 }
 
 impl WorkspaceSession {
@@ -491,6 +504,7 @@ impl WorkspaceSession {
             capabilities,
             last_status: None,
             converting: 0,
+            open_failures: Vec::new(),
         }
     }
 
@@ -523,6 +537,7 @@ impl WorkspaceSession {
             capabilities: self.capabilities.clone(),
             last_status: None,
             converting: 0,
+            open_failures: Vec::new(),
         })
     }
 
@@ -604,6 +619,7 @@ impl WorkspaceSession {
             capabilities: self.capabilities.clone(),
             last_status: self.last_status.clone(),
             converting: self.converting,
+            open_failures: self.open_failures.clone(),
         }
     }
 
@@ -613,18 +629,39 @@ impl WorkspaceSession {
         self.last_status = None;
     }
 
-    /// Opens a converted document (`None`: it failed) in a tab of its own. While others are still being
-    /// converted the tab in view stays, so the window does not jump from one to the next.
-    pub fn finish_converting(&mut self, prepared: Option<Vec<PreparedFile>>) {
+    /// Opens a converted document in a tab of its own. While others are still being converted the tab in view
+    /// stays, so the window does not jump from one to the next.
+    pub fn finish_converting(&mut self, path: &Path, prepared: Result<Vec<PreparedFile>>) {
         self.converting -= 1;
-        self.last_status = None;
         let in_view = self.active_tab_id.clone().filter(|_| self.converting > 0);
-        if let Some(prepared) = prepared {
-            let _ = self.commit_prepared_files(prepared, DropTargetMode::NewTab);
-        }
+        self.open_in_new_tab(path, prepared);
         if in_view.is_some() {
             self.active_tab_id = in_view;
         }
+    }
+
+    /// Opens a file handed over by Explorer in a tab of its own, or keeps the reason why it cannot be opened for
+    /// the window to show: nobody waits for the result there.
+    pub fn open_in_new_tab(&mut self, path: &Path, prepared: Result<Vec<PreparedFile>>) {
+        let opened = prepared.and_then(|p| self.commit_prepared_files(p, DropTargetMode::NewTab));
+        let Err(error) = opened else {
+            return;
+        };
+        // Otherwise the success message of the file opened before would come up again
+        self.last_status = None;
+        // Some errors end with the name, which comes first here
+        let (name, error) = (file_label(path), error.to_string());
+        let reason = error.strip_suffix(&format!(": {name}")).unwrap_or(&error);
+        let failure = format!("{name} — {reason}");
+        if !self.open_failures.contains(&failure) {
+            self.open_failures.push(failure);
+        }
+    }
+
+    pub fn dismiss_open_failures(&mut self) -> WorkspaceSnapshot {
+        self.open_failures.clear();
+        self.last_status = None;
+        self.snapshot()
     }
 
     pub fn resolve_source_pdf(&self, source_id: &str) -> Option<&Path> {

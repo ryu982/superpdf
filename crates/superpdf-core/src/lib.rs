@@ -1357,16 +1357,82 @@ mod tests {
         };
 
         session.begin_converting(4);
-        let mut documents = documents.into_iter();
-        session.finish_converting(documents.next());
+        let path = std::path::Path::new("document.hwp");
+        let mut documents = documents.into_iter().map(Ok);
+        session.finish_converting(path, documents.next().unwrap());
         assert_eq!(in_view(&session), ("a.png".into(), 1, 3));
-        session.finish_converting(documents.next());
+        session.finish_converting(path, documents.next().unwrap());
         assert_eq!(in_view(&session), ("a.png".into(), 2, 2));
-        session.finish_converting(None);
+        session.finish_converting(path, Err(SuperPdfError::EmptyDocument));
         assert_eq!(in_view(&session), ("a.png".into(), 2, 1));
-        assert_eq!(session.snapshot().last_status, None, "no success message for a failed one");
-        session.finish_converting(documents.next());
+        assert_eq!(session.snapshot().open_failures.len(), 1);
+        session.finish_converting(path, documents.next().unwrap());
         assert_eq!(in_view(&session), ("c.png".into(), 3, 0));
+    }
+
+    #[test]
+    fn files_that_cannot_be_opened_are_named_until_the_notice_is_closed() {
+        let dir = tempdir().unwrap();
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        if !session.capabilities().pdfium_available {
+            return;
+        }
+        let mut open = |name: &str, content: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            let (cache, _, margin, renderer) = session.ingest_params();
+            let prepared = prepare_ingest_files(&[path.clone()], &cache, false, margin, &renderer);
+            session.open_in_new_tab(&path, prepared);
+            session.snapshot()
+        };
+        let png = dir.path().join("sample.png");
+        make_sample_png(&png);
+        let png = std::fs::read(png).unwrap();
+        let pdf = |kids: &str, handler: &str, trailer: &str| {
+            format!(
+                "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+                 2 0 obj<</Type/Pages/Kids[{kids}]/Count {}>>endobj\n\
+                 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\n\
+                 4 0 obj<</Filter/{handler}/V 1/R 2/P -4/O<{key}>/U<{key}>>>endobj\n\
+                 trailer<</Size 5/Root 1 0 R{trailer}>>\n%%EOF",
+                kids.len() / 5,
+                key = "00".repeat(32),
+            )
+        };
+
+        assert!(open("good.png", &png).last_status.is_some());
+        assert_eq!(open("good.pdf", pdf("3 0 R", "", "").as_bytes()).tabs.len(), 2);
+        let damaged = open("damaged.pdf", b"%PDF-1.7\nnot a pdf at all");
+        assert_eq!(damaged.last_status, None, "not the success message of the file before");
+        open("damaged.pdf", b"%PDF-1.7\nnot a pdf at all");
+        open("no pages.pdf", pdf("", "", "").as_bytes());
+        for handler in ["Standard", "Certificate"] {
+            let protected = pdf("3 0 R", handler, "/Encrypt 4 0 R/ID[<00><00>]");
+            open(&format!("{handler}.pdf"), protected.as_bytes());
+        }
+        open("broken.png", &png[..png.len() / 2]);
+
+        let snap = open("another.png", &png);
+        assert_eq!(snap.tabs.len(), 3);
+        let expected = [
+            "damaged.pdf — 파일이 손상되었거나 형식이 맞지 않아 열 수 없습니다",
+            "no pages.pdf — 파일이 손상되었거나 형식이 맞지 않아 열 수 없습니다",
+            "Standard.pdf — 암호화된 파일입니다. 암호를 해제한 뒤 다시 시도해 주세요",
+            "Certificate.pdf — 암호화된 파일입니다. 암호를 해제한 뒤 다시 시도해 주세요",
+        ];
+        assert_eq!(snap.open_failures[..4], expected);
+        assert!(snap.open_failures[4].starts_with("broken.png — 이미지 처리 오류"));
+        assert_eq!(snap.open_failures.len(), 5);
+        assert!(session.dismiss_open_failures().open_failures.is_empty());
+
+        // A conversion cut short: the document opens again at the second try
+        let converted = session.resolve_source_pdf(&snap.tabs[0].pages[0].source_id).unwrap();
+        std::fs::write(converted, b"%PDF-1.7 cut").unwrap();
+        let mut ingest = || session.ingest_files(&[dir.path().join("good.png")], DropTargetMode::NewTab);
+        assert!(ingest().unwrap_err().to_string().contains("다시 열어 주세요"));
+        assert_eq!(ingest().unwrap().tabs.len(), 4);
     }
 
     #[test]

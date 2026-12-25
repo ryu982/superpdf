@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { api, isTauri, pageRenderUrl, stampImageUrl } from './lib/api';
@@ -9,7 +9,7 @@
   import StampModal from './lib/StampModal.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
   import { PictureLoader } from './lib/pictures';
-  import { rowAt, rowsToMount } from './lib/windowing';
+  import { rowAt, rowsToMount, scrollToKeepRow } from './lib/windowing';
   import type {
     BookmarkItem,
     CompressionPreset,
@@ -45,7 +45,7 @@
     | 'true_redaction'
     | 'visual_mosaic';
 
-  const SETTINGS_STORAGE_KEY = 'superpdf_settings_v3';
+  const SETTINGS_STORAGE_KEY = 'superpdf_settings_v4';
 
   function defaultSettings(): AppSettings {
     return {
@@ -71,7 +71,7 @@
       maskChar: '*',
       partialMasking: true,
       dontAskDefaultViewer: false,
-      continuousScroll: false,
+      continuousScroll: true,
       autoCheckUpdates: true,
       silentAutoUpdate: true,
       skippedUpdateVersion: '',
@@ -82,12 +82,16 @@
   function loadSettings(): AppSettings {
     const base = defaultSettings();
     try {
+      const saved = localStorage.getItem(SETTINGS_STORAGE_KEY);
       const raw =
-        localStorage.getItem(SETTINGS_STORAGE_KEY) ??
+        saved ??
+        localStorage.getItem('superpdf_settings_v3') ??
         localStorage.getItem('superdf_settings_v3') ??
         localStorage.getItem('superpdf_settings_v2');
       if (!raw) return base;
       const parsed = JSON.parse(raw);
+      // Up to v3 this was off by default and saved as off without anyone having chosen it
+      if (!saved) delete parsed.continuousScroll;
       return {
         ...base,
         ...parsed,
@@ -131,6 +135,7 @@
     },
     lastStatus: null,
     converting: 0,
+    openFailures: [],
   });
 
   // ezPDF 3.0 Ribbon & Layout State
@@ -149,7 +154,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.22');
+  let appVersion = $state('0.3.23');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -414,6 +419,7 @@
   const pagesPerSpread = $derived(
     viewMode === 'three_page' ? 3 : viewMode === 'two_page' ? 2 : 1,
   );
+  const continuousShown = $derived(settings.continuousScroll && viewMode !== 'grid');
 
   const currentSpreadStart = $derived.by(() => {
     if (!activeTab || activeTab.pages.length === 0) return 0;
@@ -464,6 +470,7 @@
   });
 
   // Continuous view and grid: all pages in one scroll area, `stackCols` pages to a row
+  const VIEWPORT_PAD_PX = 24;
   const STACK_GAP_PX = 20;
   const GRID_LABEL_PX = 28;
   const stackCols = $derived(
@@ -681,6 +688,39 @@
         void resetPagedViewportScroll();
       }
     }
+  });
+
+  // Zooming, resizing the window or opening a side panel changes the height of every page in the continuous view. The
+  // page being read keeps its place: decided before the pages get their new size, so that it stays in the document
+  let stackShown: { tabId: string; cols: number; widthPx: number; tops: number[] } | null = null;
+  let stackScrollTo = $state<number | null>(null);
+  $effect.pre(() => {
+    const before = stackShown;
+    const now =
+      continuousShown && activeTab?.pages.length
+        ? { tabId: activeTab.id, cols: stackCols, widthPx: stackPageWidthPx, tops: stackTops }
+        : null;
+    stackShown = now;
+    if (!now || before?.tabId !== now.tabId || before.cols !== now.cols) return;
+    untrack(() => {
+      const top =
+        VIEWPORT_PAD_PX +
+        scrollToKeepRow(
+          before.tops,
+          now.tops,
+          now.widthPx / before.widthPx,
+          viewportScrollTop - VIEWPORT_PAD_PX,
+          viewportHeightPx,
+          Math.floor(selectedPageIdx / now.cols),
+        );
+      if (Math.abs(top - viewportScrollTop) >= 1) viewportScrollTop = stackScrollTo = top;
+    });
+  });
+  $effect(() => {
+    if (stackScrollTo === null) return;
+    programmaticScrollUntil = performance.now() + 260;
+    scrollViewportTo(stackScrollTo);
+    stackScrollTo = null;
   });
 
   $effect(() => {
@@ -989,8 +1029,8 @@
     programmaticScrollUntil = performance.now() + 260;
     await tick();
     const rowTop = stackTops[Math.floor(targetIdx / stackCols)];
-    // The viewport has 24px of padding; leave 20px of it above the page
-    if (rowTop !== undefined) scrollViewportTo(24 + rowTop - 20);
+    // Leave 20px above the page
+    if (rowTop !== undefined) scrollViewportTo(VIEWPORT_PAD_PX + rowTop - 20);
   }
 
   function setPageViewMode(mode: 'single' | 'two_page' | 'three_page') {
@@ -1004,17 +1044,17 @@
     }
   }
 
-  function toggleContinuousScroll() {
-    const next = !settings.continuousScroll;
+  function setContinuousScroll(next: boolean) {
     settings.continuousScroll = next;
     if (viewMode === 'grid') {
       viewMode = lastPageViewMode;
+      void (next ? scrollToPageInContinuous(selectedPageIdx) : resetPagedViewportScroll());
     }
-    if (next) {
-      notify(`연속 스크롤 켜짐 (${pagesPerSpread}페이지 보기)`);
-    } else {
-      notify(`연속 스크롤 꺼짐 — 휠 스크롤 시 ${pagesPerSpread}페이지 단위로 넘어갑니다`);
-    }
+    notify(
+      next
+        ? '연속해서 넘기기 — 페이지를 이어서 스크롤합니다'
+        : `화면 단위로 넘기기 — 휠을 돌리면 ${pagesPerSpread}페이지씩 넘어갑니다`,
+    );
   }
 
   function markLeftPaneInteraction() {
@@ -2607,6 +2647,7 @@
         selectionAnchorIdx = targetIdx;
       }
       applySnapshot(next);
+      if (continuousShown) void scrollToPageInContinuous(targetIdx);
     }
   }
 
@@ -2872,7 +2913,11 @@
         unlistenSnapshot = fn;
         // A file may have arrived after the first snapshot but before this listener was in place
         const now = await api.getSnapshot();
-        if (now.tabs.length !== snapshot.tabs.length || now.converting !== snapshot.converting) {
+        if (
+          now.tabs.length !== snapshot.tabs.length ||
+          now.converting !== snapshot.converting ||
+          now.openFailures.length !== snapshot.openFailures.length
+        ) {
           applySnapshot(now);
         }
       });
@@ -2895,11 +2940,7 @@
       });
 
       listen<void>('superpdf://restored-from-tray', () => {
-        const wasHidden = isHiddenInTray;
         isHiddenInTray = false;
-        if (wasHidden && settings.continuousScroll && activeTab && activeTab.pages.length > 0) {
-          void scrollToPageInContinuous(selectedPageIdx);
-        }
       }).then((fn) => {
         unlistenRestoredTray = fn;
       });
@@ -4225,19 +4266,31 @@
               <button onclick={() => setPageViewMode('three_page')} class={`ribbon-btn ${viewMode === 'three_page' ? 'ribbon-btn-active' : ''}`} title={`3쪽 나란히 보기 (${settings.shortcuts.view3Page})`}>
                 <span class="ribbon-icon font-bold">3</span><span>3페이지</span>
               </button>
-              <button
-                onclick={toggleContinuousScroll}
-                class={`ribbon-btn ${settings.continuousScroll && viewMode !== 'grid' ? 'ribbon-btn-active' : ''}`}
-                aria-pressed={settings.continuousScroll}
-                title={settings.continuousScroll ? '연속 스크롤 켜짐 (클릭하여 끄기 — 페이지 단위 넘김)' : '연속 스크롤 꺼짐 — 페이지 단위 넘김 (클릭하여 켜기)'}
-              >
-                <span class="ribbon-icon">☰</span><span>연속 {settings.continuousScroll ? 'ON' : 'OFF'}</span>
-              </button>
               <button onclick={() => (viewMode = 'grid')} class={`ribbon-btn ${viewMode === 'grid' ? 'ribbon-btn-active' : ''}`}>
                 <span class="ribbon-icon">⊞</span><span>그리드</span>
               </button>
             </div>
-            <div class="ribbon-group-label">한 화면 페이지 수 · 스크롤</div>
+            <div class="ribbon-group-label">한 화면 페이지 수</div>
+          </div>
+
+          <div class="ribbon-group">
+            <div class="flex items-center gap-0.5">
+              {#each [
+                { on: true, icon: '☰', label: '연속', title: '연속해서 넘기기 — 모든 페이지를 이어서 스크롤합니다' },
+                { on: false, icon: '▭', label: '화면 단위', title: '화면 단위로 넘기기 — 휠을 돌리면 보이는 페이지 수만큼 넘어갑니다' },
+              ] as way}
+                {@const active = settings.continuousScroll === way.on && viewMode !== 'grid'}
+                <button
+                  onclick={() => setContinuousScroll(way.on)}
+                  class={`ribbon-btn ${active ? 'ribbon-btn-active' : ''}`}
+                  aria-pressed={active}
+                  title={way.title}
+                >
+                  <span class="ribbon-icon">{way.icon}</span><span>{way.label}</span>
+                </button>
+              {/each}
+            </div>
+            <div class="ribbon-group-label">넘기기 방식</div>
           </div>
 
           <div class="ribbon-group">
@@ -5104,7 +5157,7 @@
 
         {:else if settings.continuousScroll}
           <div
-            class="relative mx-auto shrink-0"
+            class="relative m-auto shrink-0"
             style={`width: ${stackPageWidthPx * stackCols + (stackCols - 1) * (stackCols === 3 ? 12 : 16)}px; height: ${stackTops[stackTops.length - 1] - STACK_GAP_PX}px;`}
           >
             {#each stackRows as row (row.pages[0].page.nodeId)}
@@ -5155,6 +5208,28 @@
             <div class="w-4 h-4 rounded-full border-2 border-ez-red border-t-transparent animate-spin"></div>
             <span>한글·Word 문서 {snapshot.converting}개 변환 중...</span>
           </div>
+        </div>
+      {/if}
+
+      {#if snapshot.openFailures.length > 0}
+        <div
+          role="alert"
+          class="absolute top-16 inset-x-4 mx-auto max-w-lg z-40 bg-white rounded-lg px-4 py-3 shadow-2xl border border-rose-300 text-xs text-slate-800"
+        >
+          <div class="flex items-center justify-between gap-3">
+            <strong class="text-rose-700">파일 {snapshot.openFailures.length}개를 열지 못했습니다</strong>
+            <button
+              onclick={async () => applySnapshot(await api.dismissOpenFailures())}
+              class="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-100 font-semibold shrink-0"
+            >
+              닫기
+            </button>
+          </div>
+          <ul class="mt-2 max-h-40 overflow-y-auto thin-scroll space-y-1 break-keep break-words">
+            {#each snapshot.openFailures as failure}
+              <li>{failure}</li>
+            {/each}
+          </ul>
         </div>
       {/if}
 
@@ -6080,10 +6155,10 @@
         <button onclick={() => setPageViewMode('two_page')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'two_page' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`2페이지 나란히 보기 (${settings.shortcuts.view2Page})`}>2</button>
         <button onclick={() => setPageViewMode('three_page')} class={`px-1.5 h-5 rounded-sm font-bold transition ${viewMode === 'three_page' ? 'bg-white/25' : 'hover:bg-white/15 opacity-85'}`} title={`3페이지 나란히 보기 (${settings.shortcuts.view3Page})`}>3</button>
         <button
-          onclick={toggleContinuousScroll}
-          class={`px-1.5 h-5 rounded-sm flex items-center gap-1 transition text-[10px] font-bold ${settings.continuousScroll && viewMode !== 'grid' ? 'bg-white/30 text-white ring-1 ring-white/50' : 'hover:bg-white/15 opacity-80'}`}
-          aria-pressed={settings.continuousScroll}
-          title={settings.continuousScroll ? '연속 스크롤 켜짐 (클릭하여 끄기 — 페이지 단위 넘김)' : '연속 스크롤 꺼짐 — 페이지 단위 넘김 (클릭하여 연속 스크롤 켜기)'}
+          onclick={() => setContinuousScroll(!continuousShown)}
+          class={`px-1.5 h-5 rounded-sm flex items-center gap-1 transition text-[10px] font-bold ${continuousShown ? 'bg-white/30 text-white ring-1 ring-white/50' : 'hover:bg-white/15 opacity-80'}`}
+          aria-pressed={continuousShown}
+          title={continuousShown ? '연속해서 넘기기 켜짐 (클릭하면 화면 단위로 넘기기)' : '연속해서 넘기기'}
         >
           <span>☰</span><span>연속</span>
         </button>
