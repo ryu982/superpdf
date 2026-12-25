@@ -52,6 +52,13 @@ impl HistoryManager {
         self.redo_stack.shrink_to_fit();
     }
 
+    pub fn tabs_mut(&mut self) -> impl Iterator<Item = &mut DocumentTab> {
+        self.undo_stack
+            .iter_mut()
+            .chain(&mut self.redo_stack)
+            .flat_map(|entry| &mut entry.tabs)
+    }
+
     pub fn referenced_source_ids(&self) -> HashSet<String> {
         let mut ids = HashSet::new();
         for entry in self.undo_stack.iter().chain(self.redo_stack.iter()) {

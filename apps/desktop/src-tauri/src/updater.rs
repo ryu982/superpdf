@@ -936,7 +936,7 @@ fn acquire_update_mutex(timeout_ms: u32) -> Option<OwnedMutex> {
 }
 
 #[cfg(target_os = "windows")]
-fn find_pids_for_exe(target_exe: &Path) -> Vec<u32> {
+pub fn find_pids_for_exe(target_exe: &Path) -> Vec<u32> {
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const INVALID_HANDLE_VALUE: isize = -1;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;

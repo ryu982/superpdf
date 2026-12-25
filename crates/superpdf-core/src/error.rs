@@ -23,6 +23,9 @@ pub enum SuperPdfError {
     #[error("파일이 손상되었거나 형식이 맞지 않아 열 수 없습니다: {0}")]
     Damaged(String),
 
+    #[error("다른 프로그램이 원본 파일을 바꿔 지금은 저장할 수 없습니다. 새 내용이 화면에 나타나면 다시 저장해 주세요: {0}")]
+    ChangedOnDisk(String),
+
     #[error("대상 탭 또는 페이지를 찾을 수 없습니다: {0}")]
     NotFound(String),
 

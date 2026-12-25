@@ -154,7 +154,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.23');
+  let appVersion = $state('0.3.24');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -810,7 +810,7 @@
   $effect(() => {
     const tabId = activeTab?.id;
     const pageCount = activeTab?.pages.length ?? 0;
-    const key = tabId ? `${tabId}:${pageCount}` : '';
+    const key = tabId ? `${tabId}:${pageCount}:${activeTab?.pages[0]?.nodeId}` : '';
     if (!tabId || pageCount === 0 || !isTauri()) {
       bookmarks = [];
       bookmarksLoadedKey = '';
@@ -3546,7 +3546,7 @@
         ></div>
       {:else if layer.kind === 'true_redaction'}
         <div
-          class="absolute flex items-center justify-center text-xs text-amber-300 font-mono pointer-events-none"
+          class="absolute flex items-center justify-center overflow-hidden text-xs text-amber-300 font-mono pointer-events-none"
           style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%; background:${layer.fill_hex};`}
         >
           {layer.replacement_label ?? ''}
@@ -5217,7 +5217,7 @@
           class="absolute top-16 inset-x-4 mx-auto max-w-lg z-40 bg-white rounded-lg px-4 py-3 shadow-2xl border border-rose-300 text-xs text-slate-800"
         >
           <div class="flex items-center justify-between gap-3">
-            <strong class="text-rose-700">파일 {snapshot.openFailures.length}개를 열지 못했습니다</strong>
+            <strong class="text-rose-700">확인이 필요한 파일 {snapshot.openFailures.length}개</strong>
             <button
               onclick={async () => applySnapshot(await api.dismissOpenFailures())}
               class="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-100 font-semibold shrink-0"

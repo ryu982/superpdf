@@ -61,6 +61,9 @@ pub struct SourceDocument {
     pub page_count: u32,
     pub conversion_ms: u64,
     pub notice: Option<String>,
+    /// Size and time of the original file when it was opened.
+    #[serde(skip)]
+    pub file_stat: (u64, u128),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -194,7 +197,7 @@ pub enum EditLayer {
     },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NormalizedRect {
     pub x_pct: f32,
@@ -203,7 +206,114 @@ pub struct NormalizedRect {
     pub h_pct: f32,
 }
 
+impl NormalizedRect {
+    /// The same place on a page turned clockwise by this many degrees.
+    pub fn turned(self, degrees: u16) -> Self {
+        let Self {
+            x_pct: x,
+            y_pct: y,
+            w_pct: w,
+            h_pct: h,
+        } = self;
+        let (x_pct, y_pct, w_pct, h_pct) = match degrees {
+            90 => (1.0 - y - h, x, h, w),
+            180 => (1.0 - x - w, 1.0 - y - h, w, h),
+            270 => (y, 1.0 - x - w, h, w),
+            _ => (x, y, w, h),
+        };
+        Self {
+            x_pct,
+            y_pct,
+            w_pct,
+            h_pct,
+        }
+    }
+}
+
 impl EditLayer {
+    /// Turns a mark clockwise along with its page, `width` by `height` as shown so far, so that it stays on what it
+    /// covers. Stamps and text stay upright and as large as they are, an evidence number has its fixed place.
+    pub fn turn(&mut self, degrees: u16, (width, height): (f32, f32)) {
+        let (mut text_w, mut text_h);
+        let (x, y, w, h, is_upright) = match self {
+            EditLayer::Highlight {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                ..
+            }
+            | EditLayer::RectOutline {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                ..
+            }
+            | EditLayer::VisualMosaic {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                ..
+            }
+            | EditLayer::TrueRedaction {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                ..
+            } => (x_pct, y_pct, w_pct, h_pct, false),
+            EditLayer::Stamp {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                ..
+            }
+            | EditLayer::ImageStamp {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                ..
+            } => (x_pct, y_pct, w_pct, h_pct, true),
+            EditLayer::TextInsert {
+                x_pct,
+                y_pct,
+                text,
+                font_size_pt,
+                ..
+            } => {
+                let letters: f32 = text
+                    .chars()
+                    .map(|c| if c.is_ascii() { 0.6 } else { 1.0 })
+                    .sum();
+                text_w = letters * *font_size_pt / width;
+                text_h = 1.3 * *font_size_pt / height;
+                (x_pct, y_pct, &mut text_w, &mut text_h, true)
+            }
+            EditLayer::StickyNote { x_pct, y_pct, .. } => {
+                (text_w, text_h) = (148.0 / width, 24.0 / height);
+                (x_pct, y_pct, &mut text_w, &mut text_h, true)
+            }
+            EditLayer::EvidenceStamp { .. } => return,
+        };
+        let new = NormalizedRect {
+            x_pct: *x,
+            y_pct: *y,
+            w_pct: *w,
+            h_pct: *h,
+        }
+        .turned(degrees);
+        (*x, *y, *w, *h) = (new.x_pct, new.y_pct, new.w_pct, new.h_pct);
+        if is_upright && degrees % 180 == 90 {
+            (*w, *h) = (new.h_pct * width / height, new.w_pct * height / width);
+            *x = (new.x_pct + (new.w_pct - *w) / 2.0).clamp(0.0, (1.0 - *w).max(0.0));
+            *y = (new.y_pct + (new.h_pct - *h) / 2.0).clamp(0.0, (1.0 - *h).max(0.0));
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             EditLayer::TextInsert { id, .. }
@@ -218,11 +328,34 @@ impl EditLayer {
         }
     }
 
+    /// What a mosaic or a blackout hides.
+    pub fn cover(&self) -> Option<NormalizedRect> {
+        match *self {
+            EditLayer::VisualMosaic {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                ..
+            }
+            | EditLayer::TrueRedaction {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                ..
+            } => Some(NormalizedRect {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn requires_pixel_sanitization(&self) -> bool {
-        matches!(
-            self,
-            EditLayer::VisualMosaic { .. } | EditLayer::TrueRedaction { .. }
-        )
+        self.cover().is_some()
     }
 
     pub fn is_vector_overlay(&self) -> bool {
@@ -424,7 +557,8 @@ pub struct WorkspaceSnapshot {
     pub last_status: Option<String>,
     /// Hancom and Word documents still being converted.
     pub converting: usize,
-    /// Files from Explorer that could not be opened, each with the reason, until the reader closes the notice.
+    /// Files that could not be opened or changed while being edited, each with the reason, until the reader closes
+    /// the notice.
     pub open_failures: Vec<String>,
 }
 

@@ -2,12 +2,12 @@ use crate::convert::builtin_doc::{find_korean_truetype_font, EmbeddedKoreanFont}
 use crate::convert::image_conv::mm_to_pt;
 use crate::error::{Result, SuperPdfError};
 use crate::model::{format_evidence_tokens, CorporateFooter, EditLayer, PageNode, PageRole};
+use crate::pdf_ops::{copy_into, Source};
 use crate::render::parse_hex_rgb;
 use crate::stamps::stamp_png_path;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use lopdf::content::{Content as LopdfContent, Operation};
-use lopdf::{dictionary, Document, Object, Stream};
+use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 use pdf_writer::types::{BlendMode, CidFontType, FontFlags, SystemInfo, UnicodeCmap};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str};
 use std::io::Write;
@@ -532,202 +532,71 @@ pub fn build_overlay_pdf_bytes(
     Ok(Some(pdf.finish()))
 }
 
-/// Stamps a 1-page vector overlay PDF onto the single page of `target_doc` as an isolated Form XObject,
-/// avoiding any font/ExtGState resource name collision with the original PDF.
-pub fn stamp_overlay_pdf_onto_single_page(
-    target_doc: &mut Document,
+/// Stamps a 1-page vector overlay PDF of this size onto a page as an isolated Form XObject, avoiding any font/ExtGState
+/// resource name collision with the original PDF. `place` is where it goes on the sheet.
+pub(crate) fn stamp_overlay_pdf_onto_page(
+    target: &mut Document,
+    page_id: ObjectId,
     overlay_pdf_bytes: &[u8],
-    page_w: f32,
-    page_h: f32,
+    (w, h): (f32, f32),
+    place: [f32; 6],
 ) -> Result<()> {
-    let Some((_, &target_page_id)) = target_doc.get_pages().iter().next() else {
-        return Ok(());
+    let failed = |e: lopdf::Error| SuperPdfError::Pdf(format!("오버레이 PDF 파싱 실패: {e}"));
+    let overlay = Source::new(Document::load_mem(overlay_pdf_bytes).map_err(failed)?);
+    let drawn = overlay
+        .doc
+        .get_dictionary(overlay.pages[0])
+        .map_err(failed)?;
+    let drawing = drawn
+        .get_deref(b"Contents", &overlay.doc)
+        .and_then(Object::as_stream);
+    let drawing = drawing.map_err(failed)?.content.clone();
+    let resources = drawn.get(b"Resources").cloned().unwrap_or(Object::Null);
+    let resources = copy_into(target, &overlay, &mut Default::default(), resources);
+    let form = target.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => vec![0.into(), 0.into(), w.into(), h.into()],
+            "Matrix" => place.map(Object::from).to_vec(),
+            "Resources" => resources,
+        },
+        drawing,
+    ));
+
+    // Pages share their resources, so this one gets lists of its own
+    let own = |dict: &Dictionary, key| {
+        dict.get_deref(key, target)
+            .and_then(Object::as_dict)
+            .cloned()
+            .unwrap_or_default()
     };
+    let mut page = target.get_dictionary(page_id).map_err(failed)?.clone();
+    let mut resources = own(&page, b"Resources");
+    let mut drawings = own(&resources, b"XObject");
+    // A page that was marked before has one already
+    let name = (0..)
+        .map(|n| format!("SDFOv{n}"))
+        .find(|n| !drawings.has(n.as_bytes()))
+        .unwrap();
+    drawings.set(name.clone(), form);
+    resources.set("XObject", drawings);
+    page.set("Resources", resources);
 
-    let mut overlay_doc = Document::load_mem(overlay_pdf_bytes)
-        .map_err(|e| SuperPdfError::Pdf(format!("오버레이 PDF 파싱 실패: {e}")))?;
-    let start_id = target_doc.max_id + 1;
-    overlay_doc.renumber_objects_with(start_id);
-    target_doc.max_id = overlay_doc.max_id + 1;
-
-    let Some((_, &ov_page_id)) = overlay_doc.get_pages().iter().next() else {
-        return Ok(());
+    let mut contents = match page.get(b"Contents") {
+        Ok(contents) => match target.dereference(contents) {
+            Ok((_, Object::Array(parts))) => parts.clone(),
+            _ => vec![contents.clone()],
+        },
+        Err(_) => Vec::new(),
     };
-    let ov_page_dict = overlay_doc
-        .get_object(ov_page_id)
-        .map_err(|e| SuperPdfError::Pdf(e.to_string()))?
-        .as_dict()
-        .map_err(|e| SuperPdfError::Pdf(e.to_string()))?
-        .clone();
-
-    let ov_content_ref = ov_page_dict
-        .get(b"Contents")
-        .and_then(|o| o.as_reference())
-        .map_err(|e| SuperPdfError::Pdf(format!("오버레이 Contents 없음: {e}")))?;
-
-    let ov_stream_bytes = overlay_doc
-        .get_object(ov_content_ref)
-        .and_then(|o| o.as_stream())
-        .map_err(|e| SuperPdfError::Pdf(format!("오버레이 스트림 없음: {e}")))?
-        .content
-        .clone();
-
-    let ov_resources = ov_page_dict
-        .get(b"Resources")
-        .cloned()
-        .unwrap_or_else(|_| Object::Dictionary(dictionary! {}));
-
-    // Copy all supporting objects (fonts, CMaps, ExtGState) except Catalog/Pages/Page/Contents
-    for (oid, obj) in overlay_doc.objects {
-        if oid == ov_page_id || oid == ov_content_ref {
-            continue;
-        }
-        let tname = obj.type_name().unwrap_or(b"");
-        if tname == b"Catalog" || tname == b"Pages" {
-            continue;
-        }
-        target_doc.objects.insert(oid, obj);
-    }
-
-    // Create self-contained Form XObject with its own isolated Resources
-    let form_dict = dictionary! {
-        "Type" => "XObject",
-        "Subtype" => "Form",
-        "FormType" => 1,
-        "BBox" => vec![
-            Object::Real(0.0),
-            Object::Real(0.0),
-            Object::Real(page_w),
-            Object::Real(page_h),
-        ],
-        "Resources" => ov_resources,
-    };
-    let form_xobj_id = target_doc.add_object(Stream::new(form_dict, ov_stream_bytes));
-
-    // Attach `/SDFOv` to target page's `/Resources /XObject` (safely resolving indirect dicts)
-    let xobj_name = b"SDFOv".to_vec();
-    let res_ref_or_inline = target_doc
-        .get_object(target_page_id)
-        .ok()
-        .and_then(|o| o.as_dict().ok())
-        .and_then(|d| d.get(b"Resources").ok().cloned());
-
-    match res_ref_or_inline {
-        Some(Object::Reference(res_id)) => {
-            let xobj_ref = target_doc
-                .get_object(res_id)
-                .ok()
-                .and_then(|o| o.as_dict().ok())
-                .and_then(|d| d.get(b"XObject").ok().cloned());
-            match xobj_ref {
-                Some(Object::Reference(xid)) => {
-                    if let Ok(Object::Dictionary(xd)) = target_doc.get_object_mut(xid) {
-                        xd.set(xobj_name, Object::Reference(form_xobj_id));
-                    }
-                }
-                Some(Object::Dictionary(mut xd)) => {
-                    xd.set(xobj_name, Object::Reference(form_xobj_id));
-                    if let Ok(Object::Dictionary(rd)) = target_doc.get_object_mut(res_id) {
-                        rd.set("XObject", Object::Dictionary(xd));
-                    }
-                }
-                _ => {
-                    if let Ok(Object::Dictionary(rd)) = target_doc.get_object_mut(res_id) {
-                        rd.set(
-                            "XObject",
-                            Object::Dictionary(dictionary! { "SDFOv" => Object::Reference(form_xobj_id) }),
-                        );
-                    }
-                }
-            }
-        }
-        Some(Object::Dictionary(mut rd)) => {
-            let xobj_val = rd.get(b"XObject").ok().cloned();
-            match xobj_val {
-                Some(Object::Reference(xid)) => {
-                    if let Ok(Object::Dictionary(xd)) = target_doc.get_object_mut(xid) {
-                        xd.set(xobj_name, Object::Reference(form_xobj_id));
-                    }
-                }
-                Some(Object::Dictionary(mut xd)) => {
-                    xd.set(xobj_name, Object::Reference(form_xobj_id));
-                    rd.set("XObject", Object::Dictionary(xd));
-                }
-                _ => {
-                    rd.set(
-                        "XObject",
-                        Object::Dictionary(dictionary! { "SDFOv" => Object::Reference(form_xobj_id) }),
-                    );
-                }
-            }
-            if let Ok(Object::Dictionary(pd)) = target_doc.get_object_mut(target_page_id) {
-                pd.set("Resources", Object::Dictionary(rd));
-            }
-        }
-        _ => {
-            if let Ok(Object::Dictionary(pd)) = target_doc.get_object_mut(target_page_id) {
-                pd.set(
-                    "Resources",
-                    Object::Dictionary(dictionary! {
-                        "XObject" => dictionary! { "SDFOv" => Object::Reference(form_xobj_id) }
-                    }),
-                );
-            }
-        }
-    }
-
-    // Wrap existing page content in save/restore and invoke `/SDFOv Do` on top
-    let wrap_save = target_doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
-    let invoke_bytes = LopdfContent {
-        operations: vec![
-            Operation::new("Q", vec![]),
-            Operation::new("q", vec![]),
-            Operation::new("Do", vec![Object::Name(b"SDFOv".to_vec())]),
-            Operation::new("Q", vec![]),
-        ],
-    }
-    .encode()
-    .map_err(|e| SuperPdfError::Pdf(e.to_string()))?;
-    let draw_ov = target_doc.add_object(Stream::new(dictionary! {}, invoke_bytes));
-
-    let existing_contents = target_doc
-        .get_object(target_page_id)
-        .ok()
-        .and_then(|o| o.as_dict().ok())
-        .and_then(|d| d.get(b"Contents").ok().cloned());
-
-    let new_contents = match existing_contents {
-        Some(Object::Reference(existing_id)) => Object::Array(vec![
-            Object::Reference(wrap_save),
-            Object::Reference(existing_id),
-            Object::Reference(draw_ov),
-        ]),
-        Some(Object::Array(existing_arr)) => {
-            let mut arr = Vec::with_capacity(existing_arr.len() + 2);
-            arr.push(Object::Reference(wrap_save));
-            arr.extend(existing_arr);
-            arr.push(Object::Reference(draw_ov));
-            Object::Array(arr)
-        }
-        _ => {
-            let direct = LopdfContent {
-                operations: vec![
-                    Operation::new("q", vec![]),
-                    Operation::new("Do", vec![Object::Name(b"SDFOv".to_vec())]),
-                    Operation::new("Q", vec![]),
-                ],
-            }
-            .encode()
-            .map_err(|e| SuperPdfError::Pdf(e.to_string()))?;
-            let direct_id = target_doc.add_object(Stream::new(dictionary! {}, direct));
-            Object::Reference(direct_id)
-        }
-    };
-
-    if let Ok(Object::Dictionary(pd)) = target_doc.get_object_mut(target_page_id) {
-        pd.set("Contents", new_contents);
-    }
-
+    let before = Stream::new(dictionary! {}, b"q\n".to_vec());
+    let after = Stream::new(dictionary! {}, format!("\nQ q /{name} Do Q\n").into_bytes());
+    contents.insert(0, target.add_object(before).into());
+    contents.push(target.add_object(after).into());
+    page.set("Contents", contents);
+    target.objects.insert(page_id, page.into());
     Ok(())
 }
 

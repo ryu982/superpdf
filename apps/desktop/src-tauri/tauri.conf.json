@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SuperPDF",
   "mainBinaryName": "SuperPDF",
-  "version": "0.3.23",
+  "version": "0.3.24",
   "identifier": "in.cheong.superpdf",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' http://superpdf.localhost https://superpdf.localhost; img-src 'self' data: blob: http://superpdf.localhost https://superpdf.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      "csp": "default-src 'self' http://superpdf.localhost https://superpdf.localhost; connect-src ipc: http://ipc.localhost; img-src 'self' data: blob: http://superpdf.localhost https://superpdf.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'"
     }
   },
   "bundle": {

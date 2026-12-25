@@ -3,7 +3,7 @@ pub mod doc_export;
 pub mod image_conv;
 pub mod win_com;
 
-use crate::error::{Result, SuperPdfError};
+use crate::error::{file_label, Result, SuperPdfError};
 use crate::model::{ConversionTier, FileFormat};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -132,6 +132,12 @@ pub fn ingest_and_convert(
     }
 
     drop(file);
+    // Word would ask for the password in a window of its own, with every document behind this one waiting
+    if format == FileFormat::Docx
+        && cfb::open(input_path).is_ok_and(|package| package.is_stream("/EncryptedPackage"))
+    {
+        return Err(SuperPdfError::EncryptedFile(file_label(input_path)));
+    }
     std::fs::create_dir_all(cache_dir)?;
 
     // Compute BLAKE3 content hash (include layout spec for images so changing margin invalidates cache)

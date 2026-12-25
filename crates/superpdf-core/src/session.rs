@@ -12,7 +12,7 @@ use crate::pdf_ops::{
     self, export_tab_to_pdf, extract_tab_text, inspect_pdf, parse_page_range_expr,
 };
 use crate::pii::scan_text_for_pii;
-use crate::render::PdfRenderer;
+use crate::render::{file_stat, is_unchanged, PdfRenderer};
 use crate::stamps;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -26,6 +26,8 @@ pub struct PreparedFile {
     pub conv: crate::convert::ConversionResult,
     pub page_count: u32,
     pub dims: Vec<(f32, f32)>,
+    /// Size and time of the original file just before it was read.
+    pub file_stat: (u64, u128),
     /// Place of a standalone image among the images in its folder.
     pub sibling_nav: Option<SiblingImageNav>,
 }
@@ -44,6 +46,32 @@ impl SourceBackup {
         }
         std::fs::copy(&self.original, &self.copy)?;
         Ok(())
+    }
+}
+
+/// Deletes what only earlier runs needed: documents as they were before being saved over, with everything that was
+/// blacked out since, pasted pictures, and files made for printing and exporting.
+pub fn remove_old_copies(cache_dir: &Path) {
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let copies = ["orig_backing_", "paste_", "print_job_", "sel_export_"];
+    for (folder, names) in [
+        (cache_dir, &copies[..]),
+        (std::env::temp_dir().as_path(), &["superpdf_com_"]),
+    ] {
+        for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let name = file.file_name();
+            if !names
+                .iter()
+                .any(|start| name.to_string_lossy().starts_with(start))
+            {
+                continue;
+            }
+            // A copy has the time of change of its original
+            let made = file.metadata().and_then(|about| about.created());
+            if made.is_ok_and(|made| made.elapsed().is_ok_and(|age| age > day)) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
     }
 }
 
@@ -141,19 +169,7 @@ fn collect_pages_visual_content(
             (p.width_pt.max(72.0), p.height_pt.max(72.0))
         };
 
-        let mut fallback_text = String::new();
-        if renderer.is_available() {
-            if let Ok(ext) = renderer.extract_page_text_boxes(&src.pdf_backing_path, p.source_page_index) {
-                fallback_text = ext.full_text;
-            }
-        }
-        if fallback_text.is_empty() {
-            if let Ok(doc) = lopdf::Document::load(&src.pdf_backing_path) {
-                if let Ok(txt) = doc.extract_text(&[p.source_page_index + 1]) {
-                    fallback_text = txt;
-                }
-            }
-        }
+        let fallback_text = pdf_ops::readable_text(p, &src.pdf_backing_path, renderer);
 
         let (png_bytes, img_px) = if renderer.is_available() {
             let target_w = ((eff_w_pt / 72.0) * 180.0).round().clamp(900.0, 2200.0) as u32;
@@ -418,7 +434,14 @@ fn prepare_file(
 ) -> Result<PreparedFile> {
     let damaged = || SuperPdfError::Damaged(file_label(path));
     let prepare = || -> Result<PreparedFile> {
-        let conv = ingest_and_convert(path, cache_dir, prefer_native_com, image_margin_mm)?;
+        let file_stat = file_stat(path);
+        let conv = ingest_and_convert(path, cache_dir, prefer_native_com, image_margin_mm)
+            .map_err(|e| match e {
+                // What a parser stumbled over, in English, is of no use to the reader
+                SuperPdfError::Conversion { .. } | SuperPdfError::Image(_) => damaged(),
+                SuperPdfError::Io(io) if io.raw_os_error().is_none() => damaged(),
+                e => e,
+            })?;
         let (page_count, dims) = match renderer.inspect_pdf(&conv.pdf_path) {
             Err(SuperPdfError::RendererUnavailable(_)) => inspect_pdf(&conv.pdf_path)?,
             Err(_) if conv.pdf_path != path => {
@@ -439,6 +462,7 @@ fn prepare_file(
             conv,
             page_count,
             dims,
+            file_stat,
             sibling_nav: None,
         })
     };
@@ -873,6 +897,7 @@ impl WorkspaceSession {
             conv,
             page_count,
             dims,
+            file_stat,
             ..
         } = file;
         let file_name = orig_path
@@ -915,6 +940,7 @@ impl WorkspaceSession {
                 page_count,
                 conversion_ms: conv.elapsed_ms,
                 notice: conv.notice,
+                file_stat,
             },
         );
         nodes
@@ -1140,6 +1166,13 @@ impl WorkspaceSession {
         let mut count = 0;
         for p in &mut tab.pages {
             if node_ids.iter().any(|id| id == &p.node_id) {
+                let shown = match p.rotation % 180 {
+                    90 => (p.height_pt, p.width_pt),
+                    _ => (p.width_pt, p.height_pt),
+                };
+                p.layers
+                    .iter_mut()
+                    .for_each(|layer| layer.turn(delta_deg % 360, shown));
                 p.rotation = (p.rotation + delta_deg) % 360;
                 count += 1;
             }
@@ -1711,7 +1744,7 @@ impl WorkspaceSession {
                 continue;
             };
             if let Some(page) = tab.pages.iter_mut().find(|p| p.node_id == m.page_node_id) {
-                let layer = if use_mosaic {
+                let mut layer = if use_mosaic {
                     EditLayer::VisualMosaic {
                         id: Uuid::new_v4().to_string(),
                         x_pct: x,
@@ -1731,6 +1764,8 @@ impl WorkspaceSession {
                         replacement_label: Some(m.mask_preview.clone()),
                     }
                 };
+                // It was looked for on the page as it is in the file
+                layer.turn(page.rotation, (page.width_pt, page.height_pt));
                 page.layers.push(layer);
                 applied += 1;
             }
@@ -1857,6 +1892,116 @@ impl WorkspaceSession {
             if let Some(src) = self.sources.get_mut(&backup.source_id) {
                 src.pdf_backing_path = backup.copy;
             }
+        }
+    }
+
+    /// PDFs in the tabs whose pages are read from the reader's own file.
+    pub fn files_in_use(&self) -> HashSet<PathBuf> {
+        let shown: HashSet<&str> = self
+            .tabs
+            .iter()
+            .flat_map(|t| &t.pages)
+            .map(|p| p.source_id.as_str())
+            .collect();
+        self.sources
+            .values()
+            .filter(|src| {
+                shown.contains(src.id.as_str()) && src.pdf_backing_path == src.original_path
+            })
+            .map(|src| src.original_path.clone())
+            .collect()
+    }
+
+    /// Whether another program saved over an open file, given what the file looks like now.
+    pub fn is_outdated(&self, path: &Path, now: (u64, u128)) -> bool {
+        let gone = now == (0, 0);
+        !gone
+            && self
+                .sources
+                .values()
+                .any(|src| src.pdf_backing_path == path && !is_unchanged(src.file_stat, now))
+    }
+
+    /// Saving a tab between a change by another program and `take_new_version` would write the new file back with the
+    /// pages of the old one.
+    pub fn refuse_outdated_files(&self) -> Result<()> {
+        for path in self.files_in_use() {
+            if self.is_outdated(&path, file_stat(&path)) {
+                return Err(SuperPdfError::ChangedOnDisk(file_label(&path)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes over what another program saved under the name of an open PDF, whose pages would be half old, half new
+    /// otherwise. Order, rotation and edits stay; pages the file no longer has go, added ones follow its former last.
+    pub fn take_new_version(&mut self, file: PreparedFile) {
+        let mut new_ids: HashMap<String, String> = HashMap::new();
+        let mut taken = false;
+        let mut edited = false;
+        for src in self.sources.values_mut().filter(|src| {
+            src.pdf_backing_path == file.conv.pdf_path
+                && !is_unchanged(src.file_stat, file.file_stat)
+        }) {
+            taken = true;
+            let from_file = |p: &PageNode| p.source_id == src.id;
+            for tab in self.tabs.iter_mut() {
+                if tab.pages.iter().any(from_file) {
+                    // Saved under another name, the document on disk still has the old pages
+                    tab.dirty |= tab.save_path.as_deref() != Some(src.original_path.as_path());
+                    edited |= tab.dirty;
+                }
+            }
+            for tab in self.tabs.iter_mut().chain(self.history.tabs_mut()) {
+                let former_last = tab
+                    .pages
+                    .iter()
+                    .rposition(|p| from_file(p) && p.source_page_index + 1 == src.page_count);
+                if let Some(at) = former_last {
+                    let last = &tab.pages[at];
+                    let added: Vec<PageNode> = (src.page_count..file.page_count)
+                        .map(|idx| PageNode {
+                            node_id: Uuid::new_v4().to_string(),
+                            source_page_index: idx,
+                            rotation: 0,
+                            role: PageRole::General,
+                            layers: Vec::new(),
+                            ..last.clone()
+                        })
+                        .collect();
+                    tab.pages.splice(at + 1..at + 1, added);
+                }
+                tab.pages
+                    .retain(|p| !from_file(p) || p.source_page_index < file.page_count);
+                for page in tab.pages.iter_mut().filter(|p| from_file(p)) {
+                    // Under the old name the window would go on showing the pictures it already has
+                    page.node_id = new_ids
+                        .entry(page.node_id.clone())
+                        .or_insert_with(|| Uuid::new_v4().to_string())
+                        .clone();
+                    if let Some(&(w, h)) = file.dims.get(page.source_page_index as usize) {
+                        (page.width_pt, page.height_pt) = (w, h);
+                    }
+                }
+            }
+            src.page_count = file.page_count;
+            src.content_hash = file.conv.content_hash.clone();
+            src.file_stat = file.file_stat;
+        }
+        if !taken {
+            return;
+        }
+
+        let name = file_label(&file.orig_path);
+        self.last_status = Some(format!(
+            "{name} — 다른 프로그램에서 저장한 새 내용을 불러왔습니다 ({}쪽)",
+            file.page_count
+        ));
+        let notice = format!(
+            "{name} — 편집하는 동안 다른 프로그램이 이 파일을 바꿔 새 내용을 불러왔습니다. 모자이크·도장·증거번호 등 편집한 위치가 맞는지 확인한 뒤 저장해 주세요"
+        );
+        if edited && !self.open_failures.contains(&notice) {
+            self.open_failures.push(notice);
         }
     }
 

@@ -32,7 +32,8 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
-fn atomic_write_via_temp<F>(output_path: &Path, writer: F) -> Result<()>
+/// Writes a file next to `output_path` and only then puts it in place, so that a failure leaves the old file as it was.
+pub(crate) fn atomic_write_via_temp<F>(output_path: &Path, writer: F) -> Result<()>
 where
     F: FnOnce(&Path) -> Result<()>,
 {
@@ -57,14 +58,18 @@ where
         return Err(e);
     }
 
-    if std::fs::rename(&tmp_path, output_path).is_err() {
-        if output_path.exists() {
-            let _ = std::fs::remove_file(output_path);
-        }
-        std::fs::rename(&tmp_path, output_path).map_err(|e| {
+    if let Err(e) = std::fs::rename(&tmp_path, output_path) {
+        // Open elsewhere, on a network drive for instance. The old file makes way, but is put back if this fails too
+        let mut old_path = tmp_path.clone().into_os_string();
+        old_path.push(".old");
+        let is_replaced = std::fs::rename(output_path, &old_path).is_ok()
+            && std::fs::rename(&tmp_path, output_path).is_ok();
+        if !is_replaced {
+            let _ = std::fs::rename(&old_path, output_path);
             let _ = std::fs::remove_file(&tmp_path);
-            SuperPdfError::Io(e)
-        })?;
+            return Err(SuperPdfError::Io(e));
+        }
+        let _ = std::fs::remove_file(&old_path);
     }
     Ok(())
 }

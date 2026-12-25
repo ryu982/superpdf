@@ -13,7 +13,7 @@ pub mod stamps;
 pub use error::{Result, SuperPdfError};
 pub use image_meta::{inspect_image_detailed, ImageDetailedInfo, ImageExifInfo, ImageGpsInfo};
 pub use model::*;
-pub use render::{MosaicRect, PageTile, PdfRenderer, RenderedBmp};
+pub use render::{file_stat, MosaicRect, PageTile, PdfRenderer, RenderedBmp};
 pub use session::{
     prepare_ingest_files, run_selected_pages_export, PreparedFile, SelectedExportJob,
     WorkspaceSession,
@@ -23,7 +23,8 @@ pub use session::{
 mod tests {
     use super::*;
     use image::{ImageFormat, Rgb, RgbImage};
-    use std::io::Write;
+    use lopdf::dictionary;
+    use std::io::{Read, Write};
     use tempfile::tempdir;
 
     fn make_sample_png(path: &std::path::Path) {
@@ -1413,6 +1414,24 @@ mod tests {
             open(&format!("{handler}.pdf"), protected.as_bytes());
         }
         open("broken.png", &png[..png.len() / 2]);
+        open("broken.docx", b"PK\x03\x04 not a document");
+        open("broken.hwpx", b"not a document");
+        open("broken.hwp", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+        // What Word makes of a document with a password: another kind of file altogether
+        let mut protected = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+        protected.create_stream("/EncryptedPackage").unwrap();
+        open("protected.docx", &protected.into_inner().into_inner());
+        let mut protected = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, content) in [
+            ("META-INF/manifest.xml", &b"<odf:encryption-data/>"[..]),
+            ("Contents/section0.xml", &b"\xFF\xFE\x00"[..]),
+        ] {
+            protected
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            protected.write_all(content).unwrap();
+        }
+        open("protected.hwpx", &protected.finish().unwrap().into_inner());
 
         let snap = open("another.png", &png);
         assert_eq!(snap.tabs.len(), 3);
@@ -1421,10 +1440,14 @@ mod tests {
             "no pages.pdf — 파일이 손상되었거나 형식이 맞지 않아 열 수 없습니다",
             "Standard.pdf — 암호화된 파일입니다. 암호를 해제한 뒤 다시 시도해 주세요",
             "Certificate.pdf — 암호화된 파일입니다. 암호를 해제한 뒤 다시 시도해 주세요",
+            "broken.png — 파일이 손상되었거나 형식이 맞지 않아 열 수 없습니다",
+            "broken.docx — 파일이 손상되었거나 형식이 맞지 않아 열 수 없습니다",
+            "broken.hwpx — 파일이 손상되었거나 형식이 맞지 않아 열 수 없습니다",
+            "broken.hwp — 파일이 손상되었거나 형식이 맞지 않아 열 수 없습니다",
+            "protected.docx — 암호화된 파일입니다. 암호를 해제한 뒤 다시 시도해 주세요",
+            "protected.hwpx — 암호화된 파일입니다. 암호를 해제한 뒤 다시 시도해 주세요",
         ];
-        assert_eq!(snap.open_failures[..4], expected);
-        assert!(snap.open_failures[4].starts_with("broken.png — 이미지 처리 오류"));
-        assert_eq!(snap.open_failures.len(), 5);
+        assert_eq!(snap.open_failures, expected);
         assert!(session.dismiss_open_failures().open_failures.is_empty());
 
         // A conversion cut short: the document opens again at the second try
@@ -1433,6 +1456,806 @@ mod tests {
         let mut ingest = || session.ingest_files(&[dir.path().join("good.png")], DropTargetMode::NewTab);
         assert!(ingest().unwrap_err().to_string().contains("다시 열어 주세요"));
         assert_eq!(ingest().unwrap().tabs.len(), 4);
+    }
+
+    fn session_with_pdfium(dir: &std::path::Path) -> Option<WorkspaceSession> {
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let session = WorkspaceSession::new(dir.join("cache"), &[pdfium_dir]);
+        session.capabilities().pdfium_available.then_some(session)
+    }
+
+    fn save_as(session: &mut WorkspaceSession, tab_id: &str, path: &std::path::Path) {
+        let options = ExportOptions {
+            output_path: path.to_path_buf(),
+            strip_metadata: true,
+            normalize_a4: false,
+            compression: CompressionPreset::Balanced,
+            redact_dpi: 200,
+            include_brief: true,
+            corporate_footer: None,
+        };
+        session.export_tab(tab_id, &options).unwrap();
+    }
+
+    fn picture(session: &WorkspaceSession, path: &std::path::Path, page: u32) -> RgbImage {
+        let png = session
+            .renderer()
+            .render_page_png(path, page, 0, 400)
+            .unwrap();
+        image::load_from_memory(&png).unwrap().to_rgb8()
+    }
+
+    fn numbers(values: [i64; 4]) -> Vec<lopdf::Object> {
+        values.map(Into::into).to_vec()
+    }
+
+    /// A PDF with these pages (what is drawn on each, what else it says), below a page tree that also says something.
+    fn pdf_of(pages: &[(&[u8], lopdf::Dictionary)], tree: lopdf::Dictionary) -> lopdf::Document {
+        let mut pdf = lopdf::Document::with_version("1.4");
+        let parent = pdf.new_object_id();
+        let mut kids: Vec<lopdf::Object> = Vec::new();
+        for (drawing, more) in pages {
+            let drawing = pdf.add_object(lopdf::Stream::new(dictionary! {}, drawing.to_vec()));
+            let mut page =
+                dictionary! {"Type" => "Page", "Parent" => parent, "Contents" => drawing};
+            page.extend(more);
+            kids.push(pdf.add_object(page).into());
+        }
+        let mut root =
+            dictionary! {"Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids};
+        root.extend(&tree);
+        pdf.objects.insert(parent, root.into());
+        let catalog = pdf.add_object(dictionary! {"Type" => "Catalog", "Pages" => parent});
+        pdf.trailer.set("Root", catalog);
+        pdf
+    }
+
+    #[test]
+    fn saved_pages_look_as_on_screen() {
+        let dir = tempdir().unwrap();
+        let Some(mut session) = session_with_pdfium(dir.path()) else {
+            return;
+        };
+        let bytes = |mut pdf: lopdf::Document| {
+            let mut bytes = Vec::new();
+            pdf.save_to(&mut bytes).unwrap();
+            bytes
+        };
+        let square = b"50 50 100 100 re f";
+        let small = || dictionary! {"MediaBox" => numbers([0, 0, 200, 200])};
+        let sound = bytes(pdf_of(&[(square, small())], dictionary! {}));
+        let index = sound.windows(9).rposition(|w| w == b"startxref").unwrap();
+        let damaged = [&sound[..index], b"startxref\n9\n%%EOF"].concat();
+
+        // Opens without a password, but only the owner may change it (40-bit RC4)
+        let key = |hex: &str| {
+            let bytes = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+            lopdf::Object::string_literal(bytes.collect::<Vec<u8>>())
+        };
+        let mut restricted = pdf_of(&[], small());
+        let coded = b"\x54\x55\xCF\x6F\xF0\xAC\x4E\xB0\x92\xC6\xE2\x00\xFE\xBF\xFA\xF1\x22\x5C";
+        // The key of a drawing depends on its object number, which is 1
+        restricted
+            .objects
+            .insert((9, 0), restricted.objects[&(1, 0)].clone());
+        restricted.objects.insert(
+            (1, 0),
+            lopdf::Stream::new(dictionary! {}, coded.to_vec()).into(),
+        );
+        let page = dictionary! {"Type" => "Page", "Parent" => (9, 0), "Contents" => (1, 0)};
+        restricted.max_id = 9;
+        let page = restricted.add_object(page);
+        let tree = restricted
+            .get_object_mut((9, 0))
+            .and_then(|o| o.as_dict_mut())
+            .unwrap();
+        tree.set("Kids", vec![page.into()]);
+        tree.set("Count", 1);
+        let root = restricted.add_object(dictionary! {"Type" => "Catalog", "Pages" => (9, 0)});
+        restricted.trailer.set("Root", root);
+        let encryption = restricted.add_object(dictionary! {
+            "Filter" => "Standard", "V" => 1, "R" => 2, "P" => -60,
+            "O" => key("c92422687facee686e373f10b5c7d04738053152f7e2ee30e11c69ec442576ab"),
+            "U" => key("f7565e0584efd883b34ab0abfcb4e297e6c35003013a21709a5f4dff441650ec")
+        });
+        restricted.trailer.set("Encrypt", encryption);
+        let id = lopdf::Object::string_literal([0]);
+        restricted.trailer.set("ID", vec![id.clone(), id]);
+
+        // The drawing is longer than it says
+        let mut longer = sound.clone();
+        let length = longer.windows(10).position(|w| w == b"/Length 18").unwrap();
+        longer[length..length + 10].copy_from_slice(b"/Length 11");
+
+        // Size, rotation and the drawing `X` are only given above the pages, and there is a hidden layer
+        let drawing = b"/X Do /OC /Hidden BDC 0 0 300 500 re f EMC";
+        let mut shared = pdf_of(
+            &[(drawing, dictionary! {}), (drawing, small())],
+            dictionary! {},
+        );
+        let cross = shared.add_object(lopdf::Stream::new(
+            dictionary! {"Type" => "XObject", "Subtype" => "Form", "BBox" => numbers([0, 0, 500, 500])},
+            b"0 0.6 0 rg 20 30 40 150 re f".to_vec(),
+        ));
+        let hidden = shared.add_object(
+            dictionary! {"Type" => "OCG", "Name" => lopdf::Object::string_literal("Hidden")},
+        );
+        let tree = shared
+            .get_object_mut((1, 0))
+            .and_then(|o| o.as_dict_mut())
+            .unwrap();
+        tree.set("MediaBox", numbers([0, 0, 300, 500]));
+        tree.set("Rotate", 90);
+        tree.set("Resources", dictionary! {
+            "XObject" => dictionary! {"X" => cross}, "Properties" => dictionary! {"Hidden" => hidden}
+        });
+        let list = || vec![lopdf::Object::Reference(hidden)];
+        shared.catalog_mut().unwrap().set(
+            "OCProperties",
+            dictionary! {
+                "OCGs" => list(), "D" => dictionary! {"OFF" => list()}
+            },
+        );
+
+        let documents = [
+            ("sound", sound),
+            ("damaged", damaged),
+            ("longer", longer),
+            ("restricted", bytes(restricted)),
+            ("shared", bytes(shared)),
+        ];
+        let mut paths = Vec::new();
+        let mut on_screen = Vec::new();
+        for (name, bytes) in &documents {
+            let path = dir.path().join(format!("{name}.pdf"));
+            std::fs::write(&path, bytes).unwrap();
+            let pages = if *name == "shared" { 2 } else { 1 };
+            let looks: Vec<_> = (0..pages).map(|n| picture(&session, &path, n)).collect();
+            let color = if *name == "shared" {
+                [0, 153, 0]
+            } else {
+                [0, 0, 0]
+            };
+            assert!(
+                looks.iter().all(|look| look.pixels().any(|p| p.0 == color)),
+                "{name}"
+            );
+            let snap = session
+                .ingest_files(&[path.clone()], DropTargetMode::NewTab)
+                .unwrap();
+            let saved = dir.path().join(format!("{name} saved.pdf"));
+            save_as(&mut session, &snap.active_tab_id.unwrap(), &saved);
+            for (n, look) in looks.iter().enumerate() {
+                assert!(*look == picture(&session, &saved, n as u32), "{name} {n}");
+            }
+            paths.push(path);
+            on_screen.extend(looks);
+        }
+        // All in one file, with one page there twice
+        let snap = session
+            .ingest_files(&paths, DropTargetMode::NewTab)
+            .unwrap();
+        let tab = snap.active_tab_id.unwrap();
+        let last = snap
+            .tabs
+            .last()
+            .unwrap()
+            .pages
+            .last()
+            .unwrap()
+            .node_id
+            .clone();
+        session.duplicate_pages(&tab, &[last]).unwrap();
+        on_screen.push(on_screen.last().unwrap().clone());
+        let saved = dir.path().join("all saved.pdf");
+        save_as(&mut session, &tab, &saved);
+        assert_eq!(
+            session.renderer().page_count(&saved).unwrap(),
+            on_screen.len()
+        );
+        for (n, look) in on_screen.iter().enumerate() {
+            assert!(*look == picture(&session, &saved, n as u32), "all {n}");
+        }
+    }
+
+    /// Where something of this color is, as shares of the picture: left, top, right, bottom.
+    fn place_of(picture: &RgbImage, color: fn(&Rgb<u8>) -> bool) -> [f32; 4] {
+        let (w, h) = (picture.width() as f32, picture.height() as f32);
+        let mut place = [1.0f32, 1.0, 0.0, 0.0];
+        for (x, y, _) in picture.enumerate_pixels().filter(|(_, _, p)| color(p)) {
+            let (x, y) = (x as f32, y as f32);
+            place = [
+                place[0].min(x / w),
+                place[1].min(y / h),
+                place[2].max((x + 1.0) / w),
+                place[3].max((y + 1.0) / h),
+            ];
+        }
+        place
+    }
+
+    #[test]
+    fn marks_are_saved_where_they_were_put() {
+        let dir = tempdir().unwrap();
+        let Some(mut session) = session_with_pdfium(dir.path()) else {
+            return;
+        };
+        let frame = |x_pct, y_pct, w_pct, h_pct, color_hex: &str| EditLayer::RectOutline {
+            id: color_hex.into(),
+            x_pct,
+            y_pct,
+            w_pct,
+            h_pct,
+            color_hex: color_hex.into(),
+            stroke_pt: 1.0,
+        };
+        let is_near = |place: [f32; 4], wanted: [f32; 4]| {
+            place.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 0.015)
+        };
+        let red = |p: &Rgb<u8>| p.0[0] > 180 && p.0[1] < 90 && p.0[2] < 90;
+        let blue = |p: &Rgb<u8>| p.0[2] > 180 && p.0[0] < 90 && p.0[1] < 90;
+        let mut wrong = Vec::new();
+        for of_document in [0, 90, 180, 270] {
+            for of_reader in [0, 90, 180, 270] {
+                let name = format!("{of_document} {of_reader}");
+                let path = dir.path().join(format!("{name}.pdf"));
+                // Only a part of the sheet is shown, and the sheet does not begin at zero
+                let page = dictionary! {
+                    "Rotate" => of_document,
+                    "MediaBox" => numbers([-50, -20, 400, 600]),
+                    "CropBox" => numbers([10, 30, 310, 430])
+                };
+                let mut pdf = pdf_of(&[(b"0.5 g 100 100 20 20 re f", page)], dictionary! {});
+                pdf.save(&path).unwrap();
+                let snap = session
+                    .ingest_files(&[path], DropTargetMode::NewTab)
+                    .unwrap();
+                let tab = snap.active_tab_id.unwrap();
+                let node = snap.tabs.last().unwrap().pages[0].node_id.clone();
+                session
+                    .rotate_pages(&tab, &[node.clone()], of_reader)
+                    .unwrap();
+                session
+                    .add_layer(&tab, &node, frame(0.1, 0.2, 0.3, 0.1, "#FF0000"))
+                    .unwrap();
+                let saved = dir.path().join(format!("{name} saved.pdf"));
+                save_as(&mut session, &tab, &saved);
+
+                // Marked again some other day
+                let snap = session
+                    .ingest_files(&[saved.clone()], DropTargetMode::NewTab)
+                    .unwrap();
+                let tab = snap.active_tab_id.unwrap();
+                let node = snap.tabs.last().unwrap().pages[0].node_id.clone();
+                session
+                    .add_layer(&tab, &node, frame(0.6, 0.7, 0.2, 0.2, "#0000FF"))
+                    .unwrap();
+                let again = dir.path().join(format!("{name} again.pdf"));
+                save_as(&mut session, &tab, &again);
+
+                for (file, color, place) in [
+                    (&saved, red as fn(&Rgb<u8>) -> bool, [0.1, 0.2, 0.4, 0.3]),
+                    (&again, red, [0.1, 0.2, 0.4, 0.3]),
+                    (&again, blue, [0.6, 0.7, 0.8, 0.9]),
+                ] {
+                    let found = place_of(&picture(&session, file, 0), color);
+                    if !is_near(found, place) {
+                        wrong.push(format!(
+                            "{:?}: {found:.2?} instead of {place:?}",
+                            file.file_stem().unwrap()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn covers_stay_on_private_data_however_the_page_is_turned() {
+        let dir = tempdir().unwrap();
+        let Some(mut session) = session_with_pdfium(dir.path()) else {
+            return;
+        };
+        // Letters are grey, the cover is blue
+        let is_letter = |p: &Rgb<u8>| p.0[0] < 128 && p.0[2].abs_diff(p.0[0]) < 10;
+        let is_cover = |p: &Rgb<u8>| p.0[0] < 128 && !is_letter(p);
+        let mut wrong = Vec::new();
+        for of_document in [0, 90, 180, 270] {
+            let path = dir.path().join(format!("{of_document}.pdf"));
+            let font =
+                dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"};
+            // Only a part of the sheet is shown, and the sheet does not begin at zero
+            let page = dictionary! {
+                "Rotate" => of_document,
+                "MediaBox" => numbers([-50, -20, 400, 600]),
+                "CropBox" => numbers([10, 30, 310, 430]),
+                "Resources" => dictionary! {"Font" => dictionary! {"F" => font}}
+            };
+            let number = b"BT /F 14 Tf 60 300 Td (900101-1234567) Tj ET";
+            pdf_of(&[(number, page)], dictionary! {})
+                .save(&path)
+                .unwrap();
+            for of_reader in [0, 90, 180, 270] {
+                for turned_at in ["first", "once found", "once covered"] {
+                    let snap = session
+                        .ingest_files(&[path.clone()], DropTargetMode::NewTab)
+                        .unwrap();
+                    let tab = snap.active_tab_id.unwrap();
+                    let node = [snap.tabs.last().unwrap().pages[0].node_id.clone()];
+                    let turn_at = |session: &mut WorkspaceSession, now| {
+                        if turned_at == now {
+                            session.rotate_pages(&tab, &node, of_reader).unwrap();
+                        }
+                    };
+                    let look = |session: &WorkspaceSession| {
+                        let (png, _, _) = session
+                            .render_composited_page_png(&tab, &node[0], 400, None)
+                            .unwrap();
+                        let look = image::load_from_memory(&png).unwrap().to_rgb8();
+                        let count =
+                            |is: &dyn Fn(&Rgb<u8>) -> bool| look.pixels().filter(|p| is(p)).count();
+                        (count(&is_letter), count(&is_cover))
+                    };
+                    turn_at(&mut session, "first");
+                    let found = session.scan_tab_pii(&tab).unwrap();
+                    turn_at(&mut session, "once found");
+                    let before = look(&session);
+                    session.apply_pii_layers(&tab, &found, false).unwrap();
+                    turn_at(&mut session, "once covered");
+                    let after = look(&session);
+                    if before.0 < 50
+                        || before.1 != 0
+                        || after.0 != 0
+                        || !(500..9000).contains(&after.1)
+                    {
+                        wrong.push(format!(
+                            "{of_document} {of_reader} {turned_at}: {before:?} {after:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn stamps_stay_upright_when_their_page_is_turned() {
+        let stamp = |x_pct, y_pct, w_pct, h_pct| EditLayer::Stamp {
+            id: String::new(),
+            x_pct,
+            y_pct,
+            w_pct,
+            h_pct,
+            label: String::new(),
+            color_hex: String::new(),
+            vertical: false,
+        };
+        let place = |layer: &EditLayer| match layer {
+            EditLayer::Stamp {
+                x_pct,
+                y_pct,
+                w_pct,
+                h_pct,
+                ..
+            } => [x_pct, y_pct, w_pct, h_pct].map(|v| (v * 1000.0).round() as i32),
+            _ => unreachable!(),
+        };
+        // 120 x 40 pt with the middle at 0.7, 0.875
+        let mut layer = stamp(0.6, 0.85, 0.2, 0.05);
+        layer.turn(90, (600.0, 800.0));
+        assert_eq!(place(&layer), [50, 667, 150, 67]);
+        layer.turn(270, (800.0, 600.0));
+        assert_eq!(place(&layer), [600, 850, 200, 50]);
+        // Not beyond the edge of the page
+        let mut layer = stamp(0.3, 0.95, 0.4, 0.05);
+        layer.turn(90, (600.0, 800.0));
+        assert_eq!(place(&layer), [0, 467, 300, 67]);
+    }
+
+    #[test]
+    fn what_was_taken_out_is_not_in_the_saved_file() {
+        let dir = tempdir().unwrap();
+        let Some(mut session) = session_with_pdfium(dir.path()) else {
+            return;
+        };
+        let small = || dictionary! {"MediaBox" => numbers([0, 0, 200, 200])};
+        let photo_only: &[u8] = b"90 0 0 90 0 100 cm /Photo Do";
+        let empty: &[u8] = b"";
+        let mut pdf = pdf_of(
+            &[(photo_only, small()), (empty, small()), (empty, small())],
+            dictionary! {},
+        );
+        let mut photo = Vec::new();
+        let red = RgbImage::from_pixel(8, 8, Rgb([200, 0, 0]));
+        image::codecs::jpeg::JpegEncoder::new(&mut photo)
+            .encode_image(&red)
+            .unwrap();
+        photo.splice(2..2, *b"\xFF\xE1\x00\x14Exif\0\0secret place");
+        photo.extend(b"secret film");
+        let photo = pdf.add_object(lopdf::Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 8, "Height" => 8,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode"
+            },
+            photo,
+        ));
+        // One form field on each page, all below a common one; the third consists of two objects
+        let form = pdf.new_object_id();
+        let pages: Vec<_> = pdf.get_pages().into_values().collect();
+        let mut fields: Vec<lopdf::Object> = Vec::new();
+        for (n, page) in pages.iter().enumerate() {
+            let place = dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "Rect" => numbers([20, 20, 180, 60]), "P" => *page
+            };
+            let mut field = dictionary! {
+                "FT" => "Tx", "Parent" => form, "T" => lopdf::Object::string_literal(format!("T{n}")),
+                "V" => lopdf::Object::string_literal(format!("secret {n}"))
+            };
+            let field = if n < 2 {
+                field.extend(&place);
+                let field = pdf.add_object(field);
+                pdf.get_object_mut(*page)
+                    .and_then(|p| p.as_dict_mut())
+                    .unwrap()
+                    .set("Annots", vec![field.into()]);
+                field
+            } else {
+                let field = pdf.add_object(field);
+                let mut place = place;
+                place.set("Parent", field);
+                let place = pdf.add_object(place);
+                pdf.get_object_mut(*page)
+                    .and_then(|p| p.as_dict_mut())
+                    .unwrap()
+                    .set("Annots", vec![place.into()]);
+                pdf.get_object_mut(field)
+                    .and_then(|f| f.as_dict_mut())
+                    .unwrap()
+                    .set("Kids", vec![place.into()]);
+                field
+            };
+            fields.push(field.into());
+        }
+        pdf.objects.insert(
+            form,
+            dictionary! {"T" => lopdf::Object::string_literal("form"), "Kids" => fields}.into(),
+        );
+        let resources = dictionary! {"XObject" => dictionary! {"Photo" => photo}};
+        pdf.get_object_mut(pages[0])
+            .and_then(|p| p.as_dict_mut())
+            .unwrap()
+            .set("Resources", resources);
+        let about =
+            pdf.add_object(dictionary! {"Author" => lopdf::Object::string_literal("the author")});
+        pdf.trailer.set("Info", about);
+        let about = pdf.add_object(lopdf::Stream::new(
+            dictionary! {"Type" => "Metadata"},
+            b"about the author".to_vec(),
+        ));
+        let catalog = pdf.catalog_mut().unwrap();
+        catalog.set("Metadata", about);
+        catalog.set("AcroForm", dictionary! {"Fields" => vec![form.into()]});
+        let attached = pdf.add_object(lopdf::Stream::new(dictionary! {}, b"secret file".to_vec()));
+        let attached = pdf
+            .add_object(dictionary! {"Type" => "Filespec", "EF" => dictionary! {"F" => attached}});
+        let files =
+            dictionary! {"Names" => vec![lopdf::Object::string_literal("a.hwp"), attached.into()]};
+        let catalog = pdf.catalog_mut().unwrap();
+        catalog.set("AF", vec![attached.into()]);
+        catalog.set("Names", dictionary! {"EmbeddedFiles" => files});
+        let path = dir.path().join("form.pdf");
+        pdf.save(&path).unwrap();
+
+        let contents = |path: &std::path::Path| {
+            let mut pdf = lopdf::Document::load(path).unwrap();
+            pdf.decompress();
+            let mut bytes = Vec::new();
+            pdf.save_to(&mut bytes).unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let words = [
+            "secret 0",
+            "secret 1",
+            "secret 2",
+            "the author",
+            "secret place",
+            "secret film",
+            "secret file",
+        ];
+        assert!(words.iter().all(|w| contents(&path).contains(w)));
+        let snap = session
+            .ingest_files(&[path], DropTargetMode::NewTab)
+            .unwrap();
+        let tab = snap.active_tab_id.unwrap();
+        let nodes: Vec<_> = snap.tabs[0]
+            .pages
+            .iter()
+            .map(|p| p.node_id.clone())
+            .collect();
+        let blackout = EditLayer::TrueRedaction {
+            id: "r".into(),
+            x_pct: 0.0,
+            y_pct: 0.5,
+            w_pct: 1.0,
+            h_pct: 0.5,
+            fill_hex: "#000000".into(),
+            replacement_label: None,
+        };
+        session.add_layer(&tab, &nodes[1], blackout).unwrap();
+        session.delete_pages(&tab, &nodes[2..]).unwrap();
+        let saved = dir.path().join("form saved.pdf");
+        save_as(&mut session, &tab, &saved);
+        let left: Vec<_> = words
+            .into_iter()
+            .filter(|w| contents(&saved).contains(w))
+            .collect();
+        assert_eq!(left, ["secret 0"]);
+        assert!(
+            picture(&session, &saved, 0)
+                .pixels()
+                .any(|p| p.0[0] > 180 && p.0[1] < 30),
+            "the photo"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn copies_of_earlier_runs_are_deleted() {
+        use std::os::windows::fs::FileTimesExt;
+        use std::time::{Duration, SystemTime};
+        let dir = tempdir().unwrap();
+        let hours_ago = |hours: u64| SystemTime::now() - Duration::from_secs(hours * 60 * 60);
+        for (name, made, changed) in [
+            ("orig_backing_a_b.pdf", 25, 1),
+            ("paste_1_2_a.png", 25, 25),
+            ("orig_backing_c_d.pdf", 1, 999),
+            ("0123456789abcdef.pdf", 999, 999),
+        ] {
+            let times = std::fs::FileTimes::new()
+                .set_created(hours_ago(made))
+                .set_modified(hours_ago(changed));
+            std::fs::File::create(dir.path().join(name))
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+        session::remove_old_copies(dir.path());
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|f| f.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["0123456789abcdef.pdf", "orig_backing_c_d.pdf"]);
+    }
+
+    #[test]
+    fn covered_text_does_not_get_out_as_text() {
+        let dir = tempdir().unwrap();
+        let Some(mut session) = session_with_pdfium(dir.path()) else {
+            return;
+        };
+        session.set_prefer_native_com(false);
+        let font = dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"};
+        let page = dictionary! {
+            "MediaBox" => numbers([0, 0, 400, 500]), "Rotate" => 90,
+            "Resources" => dictionary! {"Font" => dictionary! {"F" => font}}
+        };
+        let lines = b"BT /F 14 Tf 60 300 Td (900101-1234567) Tj 0 -40 Td (may be read) Tj ET";
+        let path = dir.path().join("page.pdf");
+        pdf_of(&[(lines, page)], dictionary! {})
+            .save(&path)
+            .unwrap();
+        let snap = session
+            .ingest_files(&[path], DropTargetMode::NewTab)
+            .unwrap();
+        let tab = snap.active_tab_id.unwrap();
+        let nodes = [snap.tabs[0].pages[0].node_id.clone()];
+        session.rotate_pages(&tab, &nodes, 180).unwrap();
+        let texts = |session: &mut WorkspaceSession| {
+            let hwpx = dir.path().join("page.hwpx");
+            session
+                .export_selected_pages(
+                    &tab,
+                    &nodes,
+                    ExportDocFormat::Hwpx,
+                    hwpx.clone(),
+                    true,
+                    false,
+                    CompressionPreset::Balanced,
+                    None,
+                )
+                .unwrap();
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(hwpx).unwrap()).unwrap();
+            let mut preview = String::new();
+            zip.by_name("Preview/PrvText.txt")
+                .unwrap()
+                .read_to_string(&mut preview)
+                .unwrap();
+            [preview, session.extract_tab_all_text(&tab).unwrap()]
+        };
+        assert!(texts(&mut session)
+            .iter()
+            .all(|t| t.contains("1234567") && t.contains("may be read")));
+        let found = session.scan_tab_pii(&tab).unwrap();
+        session.apply_pii_layers(&tab, &found, true).unwrap();
+        let left = texts(&mut session);
+        assert!(
+            left.iter()
+                .all(|t| !t.contains("1234") && t.contains("may be read")),
+            "{left:?}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_file_that_cannot_be_replaced_stays_as_it_is() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        let Some(mut session) = session_with_pdfium(dir.path()) else {
+            return;
+        };
+        let folder = dir.path().join("documents");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("a.pdf");
+        let small = dictionary! {"MediaBox" => numbers([0, 0, 200, 200])};
+        pdf_of(&[(b"", small)], dictionary! {}).save(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let snap = session
+            .ingest_files(&[path.clone()], DropTargetMode::NewTab)
+            .unwrap();
+        let tab = snap.active_tab_id.unwrap();
+        let options = ExportOptions {
+            output_path: path.clone(),
+            strip_metadata: true,
+            normalize_a4: false,
+            compression: CompressionPreset::Balanced,
+            redact_dpi: 200,
+            include_brief: true,
+            corporate_footer: None,
+        };
+        // Reading may be shared with other programs, or also moving and deleting
+        for (share, is_saved) in [(1, false), (1 | 4, true)] {
+            let elsewhere = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(&path);
+            let result = session.export_tab(&tab, &options);
+            assert_eq!(result.is_ok(), is_saved, "{result:?}");
+            drop(elsewhere);
+            assert_eq!(std::fs::read(&path).unwrap() != before, is_saved);
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_pdf_saved_over_by_another_program_is_shown_anew_with_its_edits() {
+        let dir = tempdir().unwrap();
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        if !session.capabilities().pdfium_available {
+            return;
+        }
+        let path = dir.path().join("report.pdf");
+        let write = |pages: i64, width: i64| {
+            let mut pdf = lopdf::Document::with_version("1.4");
+            let parent = pdf.new_object_id();
+            let size: Vec<lopdf::Object> = [0, 0, width, 200].map(Into::into).to_vec();
+            let page = dictionary! {"Type" => "Page", "Parent" => parent, "MediaBox" => size};
+            let kids: Vec<lopdf::Object> = (0..pages)
+                .map(|_| pdf.add_object(page.clone()).into())
+                .collect();
+            let tree = dictionary! {"Type" => "Pages", "Count" => pages, "Kids" => kids};
+            pdf.objects.insert(parent, tree.into());
+            let root = pdf.add_object(dictionary! {"Type" => "Catalog", "Pages" => parent});
+            pdf.trailer.set("Root", root);
+            pdf.save(&path).unwrap();
+        };
+        let take = |session: &mut WorkspaceSession| {
+            let refused = session.refuse_outdated_files().unwrap_err().to_string();
+            assert!(refused.contains("지금은 저장할 수 없습니다"), "{refused}");
+            let (cache, com, margin, renderer) = session.ingest_params();
+            let files = prepare_ingest_files(&[path.clone()], &cache, com, margin, &renderer);
+            files
+                .unwrap()
+                .into_iter()
+                .for_each(|file| session.take_new_version(file));
+            session.refuse_outdated_files().unwrap();
+            session.snapshot()
+        };
+        let ids = |tab: &DocumentTab| {
+            tab.pages
+                .iter()
+                .map(|p| p.node_id.clone())
+                .collect::<Vec<_>>()
+        };
+        let numbers = |tab: &DocumentTab| {
+            tab.pages
+                .iter()
+                .map(|p| (p.source_page_index, p.width_pt as u32))
+                .collect::<Vec<_>>()
+        };
+
+        write(3, 100);
+        let opened = session
+            .ingest_files(&[path.clone()], DropTargetMode::NewTab)
+            .unwrap()
+            .tabs;
+        write(2, 110);
+        let shown = take(&mut session);
+        assert_eq!(numbers(&shown.tabs[0]), [(0, 110), (1, 110)]);
+        assert!(ids(&shown.tabs[0])
+            .iter()
+            .all(|id| !ids(&opened[0]).contains(id)));
+        assert!(
+            !shown.tabs[0].dirty && shown.open_failures.is_empty(),
+            "nothing to check"
+        );
+
+        // Edited: page 2 comes first, turned
+        let (tab, pages) = (shown.tabs[0].id.clone(), ids(&shown.tabs[0]));
+        session.reorder_page(&tab, 1, 0).unwrap();
+        session.rotate_pages(&tab, &pages[1..], 90).unwrap();
+        write(4, 120);
+        let shown = take(&mut session);
+        assert_eq!(
+            numbers(&shown.tabs[0]),
+            [(1, 120), (2, 120), (3, 120), (0, 120)]
+        );
+        assert_eq!(
+            shown.tabs[0]
+                .pages
+                .iter()
+                .map(|p| p.rotation)
+                .collect::<Vec<_>>(),
+            [90, 0, 0, 0]
+        );
+        assert!(shown.tabs[0].dirty);
+        assert!(shown.open_failures[0].starts_with("report.pdf — 편집하는 동안"));
+
+        // Undo stays within the new version
+        let undone = session.undo();
+        assert_eq!(
+            numbers(&undone.tabs[0]),
+            [(1, 120), (2, 120), (3, 120), (0, 120)]
+        );
+        assert_eq!(undone.tabs[0].pages[0].rotation, 0);
+        assert_eq!(
+            undone.tabs[0].pages[0].node_id,
+            shown.tabs[0].pages[0].node_id
+        );
+
+        // Saved under another name: the document there still has the old pages
+        let saved = session.export_tab(
+            &tab,
+            &ExportOptions {
+                output_path: dir.path().join("copy.pdf"),
+                strip_metadata: false,
+                normalize_a4: false,
+                compression: CompressionPreset::Balanced,
+                redact_dpi: 200,
+                include_brief: true,
+                corporate_footer: None,
+            },
+        );
+        assert_eq!(saved.unwrap().page_count, 4);
+        assert!(!session.snapshot().tabs[0].dirty);
+        write(1, 130);
+        let shown = take(&mut session);
+        assert_eq!(numbers(&shown.tabs[0]), [(0, 130)]);
+        assert!(shown.tabs[0].dirty);
     }
 
     #[test]

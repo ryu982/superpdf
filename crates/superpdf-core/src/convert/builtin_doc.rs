@@ -1,4 +1,4 @@
-use crate::error::{Result, SuperPdfError};
+use crate::error::{file_label, Result, SuperPdfError};
 use flate2::read::DeflateDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -96,12 +96,7 @@ fn parse_hwp5_blocks(path: &Path) -> Result<Vec<DocBlock>> {
     let is_compressed = (flags & 0x01) != 0;
     let is_encrypted = (flags & 0x02) != 0;
     if is_encrypted {
-        return Err(SuperPdfError::EncryptedFile(
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file.hwp")
-                .to_string(),
-        ));
+        return Err(SuperPdfError::EncryptedFile(file_label(path)));
     }
 
     // Collect BodyText/Section* streams sorted by numeric index
@@ -237,6 +232,13 @@ fn parse_hwpx_blocks(path: &Path) -> Result<Vec<DocBlock>> {
         format: "HWPX".into(),
         message: format!("HWPX ZIP 패키지를 열 수 없습니다: {e}"),
     })?;
+    let mut manifest = String::new();
+    if let Ok(mut entry) = zip.by_name("META-INF/manifest.xml") {
+        let _ = entry.read_to_string(&mut manifest);
+    }
+    if manifest.contains("encryption-data") {
+        return Err(SuperPdfError::EncryptedFile(file_label(path)));
+    }
 
     let mut section_names: Vec<(u32, String)> = Vec::new();
     for i in 0..zip.len() {

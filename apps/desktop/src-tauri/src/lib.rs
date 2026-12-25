@@ -8,17 +8,18 @@ use base64::Engine;
 use flate2::read::ZlibDecoder;
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use superpdf_core::{
-    inspect_image_detailed, prepare_ingest_files, run_selected_pages_export, BookmarkItem,
-    CompressionPreset, CorporateFooter, DropTargetMode, EditLayer, ExportDocFormat, ExportOptions,
-    ExportReport, ImageDetailedInfo, MosaicRect, NormalizedRect, PageRole, PageTile, PdfRenderer,
-    PiiMatch, RegisteredStamp, SearchHit, SelectedExportReport, WorkspaceSession, WorkspaceSnapshot,
+    file_stat, inspect_image_detailed, prepare_ingest_files, run_selected_pages_export,
+    BookmarkItem, CompressionPreset, CorporateFooter, DropTargetMode, EditLayer, ExportDocFormat,
+    ExportOptions, ExportReport, ImageDetailedInfo, MosaicRect, NormalizedRect, PageRole, PageTile,
+    PdfRenderer, PiiMatch, RegisteredStamp, SearchHit, SelectedExportReport, SuperPdfError,
+    WorkspaceSession, WorkspaceSnapshot,
 };
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -357,6 +358,49 @@ fn open_in_new_tabs(app: &tauri::AppHandle, paths: &[PathBuf], show_window: bool
     });
 }
 
+/// Shows an open PDF anew once another program has saved over it.
+fn follow_changed_files(app: tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let mut last_seen: HashMap<PathBuf, (u64, u128)> = HashMap::new();
+    let mut unreadable: HashMap<PathBuf, (u64, u128)> = HashMap::new();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if state.hidden_in_tray.load(Ordering::SeqCst) {
+            continue;
+        }
+        let in_use = state.session.lock().files_in_use();
+        last_seen.retain(|path, _| in_use.contains(path));
+        unreadable.retain(|path, _| in_use.contains(path));
+        for path in in_use {
+            let now = file_stat(&path);
+            // Until it looks the same twice it is still being written
+            let settled = last_seen.insert(path.clone(), now) == Some(now);
+            if !settled
+                || unreadable.get(&path) == Some(&now)
+                || !state.session.lock().is_outdated(&path, now)
+            {
+                continue;
+            }
+            let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
+            let paths = [path.clone()];
+            match prepare_ingest_files(&paths, &cache_dir, prefer_com, margin_mm, &renderer) {
+                Ok(files) => {
+                    let mut session = state.session.lock();
+                    files.into_iter().for_each(|f| session.take_new_version(f));
+                    drop(session);
+                    announce_opened_files(&app, &state, false);
+                }
+                // The other program does not let go of it yet
+                Err(SuperPdfError::Io(_)) => {}
+                // Not a complete PDF: the next change may make it one
+                Err(_) => {
+                    unreadable.insert(path, now);
+                }
+            }
+        }
+    }
+}
+
 /// Runs a slow read-only job on a copy of one tab, so the window and every other tab stay usable.
 async fn on_detached_tab<T: Send + 'static>(
     state: State<'_, AppState>,
@@ -374,9 +418,15 @@ async fn on_detached_tab<T: Send + 'static>(
         .map_err(|e| e.to_string())
 }
 
-/// Moves open documents off `output_path` before it is overwritten. The file copy, slow for large PDFs,
+/// Moves open documents off `output_path` before the tab is written to it. The file copy, slow for large PDFs,
 /// runs without the session lock.
-fn back_up_open_sources(state: &AppState, output_path: &Path) -> superpdf_core::Result<()> {
+fn back_up_open_sources(
+    state: &AppState,
+    tab_id: &str,
+    output_path: &Path,
+) -> superpdf_core::Result<()> {
+    let tab = state.session.lock().detach_tab(tab_id)?;
+    tab.refuse_outdated_files()?;
     let backups = state.session.lock().source_backups_for(output_path);
     for backup in &backups {
         backup.create()?;
@@ -947,7 +997,7 @@ async fn export_tab(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _saving = state.save_lock.lock();
-        back_up_open_sources(&state, &options.output_path)?;
+        back_up_open_sources(&state, &tab_id, &options.output_path)?;
         let saved = state.session.lock().detach_tab(&tab_id)?;
         let report = saved.write_active_tab(&options)?;
         state
@@ -1502,7 +1552,7 @@ async fn export_selected_pages(
         let state = app.state::<AppState>();
         let output_path = PathBuf::from(output_path);
         if format == ExportDocFormat::Pdf {
-            back_up_open_sources(&state, &output_path)?;
+            back_up_open_sources(&state, &tab_id, &output_path)?;
         }
         let job = state.session.lock().prepare_selected_pages_export(
             &tab_id,
@@ -2043,6 +2093,24 @@ pub fn run() {
                 } else if !instant_preview::is_active() {
                     show_main_window_from_tray(&ipc_app);
                 }
+            });
+
+            let watching_app = app.handle().clone();
+            std::thread::spawn(move || {
+                // Another copy of the program may still need what it made days ago
+                #[cfg(target_os = "windows")]
+                if std::env::current_exe()
+                    .is_ok_and(|exe| updater::find_pids_for_exe(&exe).is_empty())
+                {
+                    let cache_dir = watching_app
+                        .state::<AppState>()
+                        .session
+                        .lock()
+                        .ingest_params()
+                        .0;
+                    superpdf_core::session::remove_old_copies(&cache_dir);
+                }
+                follow_changed_files(watching_app)
             });
 
             // Handle any slow Office CLI files (HWP/HWPX/DOCX) asynchronously without blocking startup

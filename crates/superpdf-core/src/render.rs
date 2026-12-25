@@ -168,6 +168,7 @@ impl TileCache {
     fn clear(&mut self) {
         self.lru.clear();
         self.total_bytes = 0;
+        self.drawn_from.clear();
     }
 
     fn total_bytes(&self) -> usize {
@@ -345,9 +346,14 @@ impl PdfRenderer {
         }
         let (mut rgb, w, h) =
             self.render_page_rgb(pdf_path, page_index, rotation, key.target_width)?;
+        let drawn_from = self.tile_cache.lock().drawn_from.get(pdf_path).copied();
         apply_mosaic_rgb(&mut rgb, w, h, mosaics);
         let tile = encode_tile(&rgb, w, h)?;
-        self.tile_cache.lock().put(key, tile.clone());
+        let mut cache = self.tile_cache.lock();
+        // Not if the file changed meanwhile: this is a page of the old one
+        if cache.drawn_from.get(pdf_path) == drawn_from.as_ref() {
+            cache.put(key, tile.clone());
+        }
         Ok(tile)
     }
 
@@ -515,6 +521,22 @@ impl PdfRenderer {
         render_doc_page_rgba(&doc, page_index, rotation, clamped_width)
     }
 
+    pub fn page_count(&self, pdf_path: &Path) -> Result<usize> {
+        self.with_doc(pdf_path, |doc| Ok(doc.pages().len() as usize))
+    }
+
+    /// All pages written out anew by PDFium, without encryption and with a sound index.
+    pub fn clean_copy(&self, pdf_path: &Path) -> Result<Vec<u8>> {
+        self.with_engine_and_doc(pdf_path, |pdfium, doc| {
+            let copy = || -> std::result::Result<Vec<u8>, PdfiumError> {
+                let mut copy = pdfium.create_new_pdf()?;
+                copy.pages_mut().append(doc)?;
+                copy.save_to_bytes()
+            };
+            copy().map_err(|e| SuperPdfError::Pdf(format!("PDFium 문서 복사 실패: {e}")))
+        })
+    }
+
     /// Renders a PDF page at high DPI and permanently burns `VisualMosaic` and `TrueRedaction` layers
     /// into raw RGB bytes so sensitive text/image data is 100% irrecoverable.
     pub fn render_sanitized_rgb(
@@ -569,8 +591,14 @@ impl PdfRenderer {
                 .get(page_index as u16)
                 .map_err(|e| SuperPdfError::Pdf(format!("PDFium 페이지 접근 실패: {e}")))?;
 
-            let page_w = page.width().value.max(1.0);
-            let page_h = page.height().value.max(1.0);
+            // Letters are placed on the sheet, of which the page may show only a part, and that turned
+            let part = page.boundaries().bounding();
+            let part = part
+                .map_err(|e| SuperPdfError::Pdf(format!("페이지 크기 확인 실패: {e}")))?
+                .bounds;
+            let (left, top) = (part.left().value, part.top().value);
+            let (part_w, part_h) = (part.width().value.max(1.0), part.height().value.max(1.0));
+            let turned = page.rotation().map_or(0, |r| r.as_degrees() as u16);
 
             let text_obj = page
                 .text()
@@ -580,29 +608,28 @@ impl PdfRenderer {
             let mut chars = Vec::new();
             for ch_obj in text_obj.chars().iter() {
                 if let Some(ch) = ch_obj.unicode_char() {
-                    let (x_pct, y_pct, w_pct, h_pct) = match ch_obj.tight_bounds() {
-                        Ok(rect) => {
-                            let left = (rect.left().value / page_w).clamp(0.0, 1.0);
-                            let right = (rect.right().value / page_w).clamp(0.0, 1.0);
+                    let place = ch_obj
+                        .tight_bounds()
+                        .map_or(NormalizedRect::default(), |rect| {
+                            let across = |x: f32| ((x - left) / part_w).clamp(0.0, 1.0);
                             // PDF origin is bottom-left; flip Y to top-left 0..1
-                            let top = (1.0 - (rect.top().value / page_h)).clamp(0.0, 1.0);
-                            let bottom = (1.0 - (rect.bottom().value / page_h)).clamp(0.0, 1.0);
-                            (
-                                left,
-                                top,
-                                (right - left).max(0.002),
-                                (bottom - top).max(0.004),
-                            )
-                        }
-                        Err(_) => (0.0, 0.0, 0.0, 0.0),
-                    };
+                            let down = |y: f32| ((top - y) / part_h).clamp(0.0, 1.0);
+                            let (x, y) = (across(rect.left().value), down(rect.top().value));
+                            NormalizedRect {
+                                x_pct: x,
+                                y_pct: y,
+                                w_pct: (across(rect.right().value) - x).max(0.002),
+                                h_pct: (down(rect.bottom().value) - y).max(0.004),
+                            }
+                            .turned(turned)
+                        });
                     full_text.push(ch);
                     chars.push(CharBox {
                         ch,
-                        x_pct,
-                        y_pct,
-                        w_pct,
-                        h_pct,
+                        x_pct: place.x_pct,
+                        y_pct: place.y_pct,
+                        w_pct: place.w_pct,
+                        h_pct: place.h_pct,
                     });
                 }
             }
@@ -690,6 +717,13 @@ impl PdfRenderer {
     where
         F: FnOnce(&PdfDocument<'static>) -> Result<T>,
     {
+        self.with_engine_and_doc(pdf_path, |_, doc| f(doc))
+    }
+
+    fn with_engine_and_doc<F, T>(&self, pdf_path: &Path, f: F) -> Result<T>
+    where
+        F: FnOnce(&'static Pdfium, &PdfDocument<'static>) -> Result<T>,
+    {
         self.ensure_engine_loaded();
         let mut guard = global_engine_lock().lock();
         let engine = guard.as_mut().ok_or_else(|| {
@@ -735,7 +769,7 @@ impl PdfRenderer {
         }
 
         let cached = engine.open_docs.get(&key).unwrap();
-        f(&cached.doc)
+        f(engine.pdfium, &cached.doc)
     }
 }
 
@@ -751,7 +785,13 @@ fn open_shared_read_file(path: &Path) -> Result<std::fs::File> {
     opts.open(path).map_err(SuperPdfError::Io)
 }
 
-fn file_stat(path: &Path) -> (u64, u128) {
+/// Whether a file is still the one it was. USB sticks round the time of a new file by up to two seconds.
+pub(crate) fn is_unchanged(before: (u64, u128), now: (u64, u128)) -> bool {
+    before.0 == now.0 && before.1.abs_diff(now.1) < 3_000_000_000
+}
+
+/// Size and time of a file, zero for one that is not there.
+pub fn file_stat(path: &Path) -> (u64, u128) {
     match std::fs::metadata(path) {
         Ok(m) => {
             let len = m.len();
