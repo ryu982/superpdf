@@ -4,7 +4,7 @@ name: Windows app check
 on:
   push:
     branches: [claude/zealous-cannon-khsd4h]
-    paths: ['.github/scripts/**', '.github/workflows/app-check.yml']
+    paths: ['.github/scripts/**', '.github/SHA256SUMS', '.github/workflows/app-check.yml']
 
 permissions:
   actions: read
@@ -12,6 +12,7 @@ permissions:
 
 env:
   PYTHONUTF8: 1
+  BUILD: 51966456950
 
 defaults:
   run:
@@ -27,10 +28,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run=$(gh run list --workflow windows-build.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-          gh run download "$run" -n SuperPDF -D new
+          gh run download "$BUILD" -n SuperPDF -D new
           gh release download v0.3.24 -D last
-          find new last -type f
+          tr -d '\r' < .github/SHA256SUMS | sha256sum -c -
       - name: Larger screen
         continue-on-error: true
         shell: powershell
@@ -55,18 +55,26 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $setup = (Get-ChildItem new -Recurse -Filter *-setup.exe).FullName
           $msi = (Get-ChildItem new -Recurse -Filter *.msi).FullName
+          $portable = (Get-ChildItem new -Recurse -Filter SuperPDF.exe).FullName
+          $fromMsi = "$env:ProgramFiles\SuperPDF\SuperPDF.exe"
           $installed = "$env:LOCALAPPDATA\SuperPDF\SuperPDF.exe"
+          function Version($file) { if (Test-Path $file) { (Get-Item $file).VersionInfo.ProductVersion } else { 'none' } }
+          function Differs($a, $b) { @(cmd /c fc /b $a $b | Select-String '^[0-9A-F]{8}:' | Select-Object -First 100).Count }
           $lines = @()
+          # First, as it goes where a copy is already installed
+          $p = Start-Process msiexec "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          $byMsi = Version $fromMsi
+          $lines += "MSI: exit code $($p.ExitCode), $byMsi"
+          $p = Start-Process msiexec "/x `"$msi`" /qn /norestart" -Wait -PassThru
+          $lines += "MSI removed: exit code $($p.ExitCode), $(Version $fromMsi)"
           # The last release brought up to date the way the program does it by itself
           $p = Start-Process last\SuperPDF_0.3.24_x64-setup.exe '/S' -Wait -PassThru
-          $lines += "v0.3.24 installed: exit code $($p.ExitCode), $((Get-Item $installed).VersionInfo.ProductVersion)"
+          $lines += "v0.3.24 installed: exit code $($p.ExitCode), $(Version $installed), bytes unlike the portable one: $(Differs $installed last\SuperPDF.exe)"
           $p = Start-Process $setup '/S /UPDATE' -Wait -PassThru
-          $now = (Get-Item $installed).VersionInfo.ProductVersion
-          $lines += "updated: exit code $($p.ExitCode), $now, the same file as the portable one: $((Get-FileHash $installed).Hash -eq (Get-FileHash (Get-ChildItem new -Recurse -Filter SuperPDF.exe).FullName).Hash)"
-          $p = Start-Process msiexec "/i `"$msi`" /qn /norestart" -Wait -PassThru
-          $lines += "MSI: exit code $($p.ExitCode), $((Get-Item "$env:ProgramFiles\SuperPDF\SuperPDF.exe" -ErrorAction SilentlyContinue).VersionInfo.ProductVersion)"
+          $now = Version $installed
+          $lines += "updated: exit code $($p.ExitCode), $now, bytes unlike the portable one: $(Differs $installed $portable)"
           $lines | python .github/scripts/note.py 'Installers'
-          if ($now -ne '0.4.0') { exit 1 }
+          if ($now -ne '0.4.0' -or $byMsi -ne '0.4.0') { exit 1 }
       - name: The updated program starts
         run: |
           code=0; ONLY_START=1 node .github/scripts/app_check.mjs "$LOCALAPPDATA/SuperPDF/SuperPDF.exe" 0.4.0 > start.log 2>&1 || code=$?

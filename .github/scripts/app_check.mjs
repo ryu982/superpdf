@@ -314,13 +314,15 @@ const sections = {
     const folder = await explorer();
     const all = async () => (await snap()).tabs.reduce((sum, t) => sum + t.pages.length, 0);
     const before = await all();
-    await press(await win('item', folder, 'contract').then((p) => p.map(Number)));
+    const item = (await win('item', folder, 'contract')).map(Number);
+    await click(item); // Both files are still selected, and would come along
+    await press(item);
     await move(await at(page.locator('main'), 0.5, 0.5), 60);
     await sleep(500);
     await release();
     await waitFor('pages', async () => (await all()) > before);
     await sleep(2500);
-    check('3 more pages', (await all()) - before, 3);
+    check('one file: 3 more pages', (await all()) - before, 3);
   },
 };
 
