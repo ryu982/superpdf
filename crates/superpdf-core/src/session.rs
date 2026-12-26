@@ -1048,6 +1048,21 @@ impl WorkspaceSession {
         });
     }
 
+    /// Moves a tab to another place among the tabs. The documents themselves stay as they are.
+    pub fn move_tab(&mut self, tab_id: &str, to_index: usize) -> Result<WorkspaceSnapshot> {
+        let Some(from) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Err(SuperPdfError::NotFound(tab_id.into()));
+        };
+        let to = to_index.min(self.tabs.len() - 1);
+        if from != to {
+            self.push_undo("탭 순서 변경");
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(to, tab);
+        }
+        self.last_status = None;
+        Ok(self.snapshot())
+    }
+
     pub fn rename_tab(&mut self, tab_id: &str, new_title: &str) -> Result<WorkspaceSnapshot> {
         let trimmed = new_title.trim();
         if trimmed.is_empty() {

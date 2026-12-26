@@ -661,6 +661,19 @@ fn set_active_tab(state: State<'_, AppState>, tab_id: String) -> Result<(), Stri
 }
 
 #[tauri::command]
+fn move_tab(
+    state: State<'_, AppState>,
+    tab_id: String,
+    to_index: usize,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .session
+        .lock()
+        .move_tab(&tab_id, to_index)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn close_tab(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -2313,6 +2326,7 @@ pub fn run() {
             ingest_clipboard_bytes,
             new_tab,
             set_active_tab,
+            move_tab,
             close_tab,
             rename_tab,
             reorder_page,

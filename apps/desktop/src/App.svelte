@@ -226,6 +226,11 @@
   let dropZoneHover = $state<'page_panel' | 'merge' | 'new_tab'>('merge');
   let dropFileNames = $state<string[]>([]);
 
+  // Tab being moved along the strip: where it was pressed and where the mouse is, and its id once it is dragged
+  let tabStripEl = $state<HTMLDivElement | null>(null);
+  let tabPress: { id: string; startX: number; x: number } | null = null;
+  let draggedTabId = $state<string | null>(null);
+
   // Thumbnail drag-to-reorder, multi-page selection (Ctrl/Shift), right-click menu & move modal
   let draggingIdx = $state<number | null>(null);
   let dragOverIdx = $state<number | null>(null);
@@ -1942,6 +1947,67 @@
     if (target) await activateTab(target.id);
   }
 
+  // Tabs follow the mouse by hand instead of with `draggable`: on Windows the window takes every drag for files from
+  // Explorer (`dragDropEnabled`) and tells the page nothing about it
+  function onTabMouseDown(e: MouseEvent, tabId: string) {
+    if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
+    tabPress = { id: tabId, startX: e.clientX, x: e.clientX };
+  }
+
+  function onTabMouseMove(e: MouseEvent) {
+    if (!tabPress) return;
+    if (!(e.buttons & 1)) {
+      void dropTab(); // Let go where the page did not hear of it
+      return;
+    }
+    tabPress.x = e.clientX;
+    // The mouse is seldom perfectly still in a click
+    if (draggedTabId || Math.abs(tabPress.x - tabPress.startX) < 6) return;
+    draggedTabId = tabPress.id;
+    requestAnimationFrame(followTabDrag);
+  }
+
+  function followTabDrag(now: number, before = now) {
+    if (!tabPress || !tabStripEl) return;
+    // Held at an end of the strip, the tab goes on to where the other tabs are out of view
+    const strip = tabStripEl.getBoundingClientRect();
+    const scrollPx = (now - before) * 0.6;
+    if (tabPress.x < strip.left + 24) tabStripEl.scrollLeft -= scrollPx;
+    else if (tabPress.x > strip.right - 24) tabStripEl.scrollLeft += scrollPx;
+    placeDraggedTab(tabPress.x);
+    requestAnimationFrame((next) => followTabDrag(next, now));
+  }
+
+  /** Puts the dragged tab behind the tabs whose middle is left of the mouse. */
+  function placeDraggedTab(mouseX: number) {
+    const tabs = snapshot.tabs;
+    const from = tabs.findIndex((t) => t.id === draggedTabId);
+    const to = tabs.filter((_, i) => {
+      const box = tabStripEl?.children[i]?.getBoundingClientRect();
+      return i !== from && box && box.left + box.width / 2 < mouseX;
+    }).length;
+    if (from < 0 || from === to) return;
+    const moved = tabs.filter((_, i) => i !== from);
+    moved.splice(to, 0, tabs[from]);
+    snapshot = { ...snapshot, tabs: moved };
+  }
+
+  async function dropTab() {
+    const press = tabPress;
+    tabPress = null;
+    if (!press || !draggedTabId) return;
+    placeDraggedTab(press.x);
+    // Not at once: the click that comes with letting go must not switch to the tab
+    setTimeout(() => (draggedTabId = null));
+    const to = snapshot.tabs.findIndex((t) => t.id === press.id);
+    if (to < 0) return; // Closed meanwhile
+    const next = await api.moveTab(press.id, to).catch((e) => {
+      notify(String(e), true);
+      return api.getSnapshot();
+    });
+    applySnapshot(next);
+  }
+
   async function setActivePageRole(role: PageRole) {
     if (!activeTab || !activePage) return;
     const next = await api.setPagesRole(activeTab.id, [activePage.nodeId], role).catch((e) => {
@@ -3353,11 +3419,13 @@
     };
 
     const onWindowMouseMove = (e: MouseEvent) => {
+      onTabMouseMove(e);
       if (!drawStart || !drawTargetEl) return;
       drawCurrent = toNormalizedCoords(e, drawTargetEl);
     };
 
     const onWindowMouseUp = () => {
+      void dropTab();
       if (!drawStart) return;
       void finishActiveDraw();
     };
@@ -3787,16 +3855,19 @@
       <button onclick={handleRedo} disabled={!snapshot.canRedo} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`다시 실행 (${settings.shortcuts.redo})`}>↷</button>
     </div>
 
-    <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+Tab cycle) -->
-    <div class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
+    <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+Tab cycle, drag to reorder) -->
+    <div bind:this={tabStripEl} class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
       {#each snapshot.tabs as tab, tabIdx (tab.id)}
         <div
-          class={`group flex items-center gap-1.5 px-2.5 py-0.5 min-h-[24px] rounded-t border cursor-pointer transition shrink-0 ${
+          class={`group flex items-center gap-1.5 px-2.5 py-0.5 min-h-[24px] rounded-t border transition shrink-0 select-none ${
+            draggedTabId ? 'cursor-grabbing' : 'cursor-pointer'
+          } ${
             activeTab?.id === tab.id
               ? 'bg-white border-ez-line border-b-white text-slate-900 font-semibold shadow-sm'
               : 'bg-slate-200/60 border-transparent text-slate-600 hover:bg-slate-200'
-          }`}
-          onclick={() => activateTab(tab.id)}
+          } ${draggedTabId === tab.id ? 'ring-2 ring-inset ring-ez-red/70' : ''}`}
+          onmousedown={(e) => onTabMouseDown(e, tab.id)}
+          onclick={() => { if (!draggedTabId) void activateTab(tab.id); }}
           onauxclick={(e) => {
             if (e.button === 1) {
               e.preventDefault();
@@ -3806,7 +3877,7 @@
           role="tab"
           tabindex="0"
           onkeydown={(e) => e.key === 'Enter' && activateTab(tab.id)}
-          title={`${tab.title}${tab.dirty && tab.pages.length > 0 ? ' (수정됨 · 저장 필요)' : ''} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
+          title={`${tab.title}${tab.dirty && tab.pages.length > 0 ? ' (수정됨 · 저장 필요)' : ''} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}끌어서 순서 변경 · 중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
         >
           <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.dirty && tab.pages.length > 0 ? 'bg-amber-500' : tab.siblingImageNav ? 'bg-emerald-500' : 'bg-ez-red'}`}></span>
           <span class="max-w-[175px] truncate">{tab.title}</span>

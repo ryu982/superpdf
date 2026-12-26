@@ -1510,6 +1510,34 @@ mod tests {
     }
 
     #[test]
+    fn tabs_can_be_put_in_another_order() {
+        let dir = tempdir().unwrap();
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        for name in ["a.png", "b.png", "c.png"] {
+            make_sample_png(&dir.path().join(name));
+            session.ingest_files(&[dir.path().join(name)], DropTargetMode::NewTab).unwrap();
+        }
+        let titles = |snap: &WorkspaceSnapshot| snap.tabs.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
+        let before = session.snapshot();
+        let [a, _, c] = [0, 1, 2].map(|i| before.tabs[i].id.clone());
+
+        let snap = session.move_tab(&a, 1).unwrap();
+        assert_eq!(titles(&snap), ["b.png", "a.png", "c.png"]);
+        assert_eq!(snap.active_tab_id.as_ref(), Some(&c), "the document in view stays in view");
+        assert_eq!(snap.last_status, None, "not the message of the file opened before");
+        assert!(!session.has_unsaved_changes());
+        assert_eq!(titles(&session.move_tab(&c, 0).unwrap()), ["c.png", "b.png", "a.png"]);
+        assert_eq!(titles(&session.move_tab(&c, 99).unwrap()), ["b.png", "a.png", "c.png"]);
+
+        // Let go where it was, there is nothing to undo
+        session.move_tab(&a, 1).unwrap();
+        assert_eq!(titles(&session.undo()), ["c.png", "b.png", "a.png"]);
+        assert_eq!(titles(&session.undo()), ["b.png", "a.png", "c.png"]);
+        assert_eq!(titles(&session.undo()), ["a.png", "b.png", "c.png"]);
+        assert!(session.move_tab("closed", 0).is_err());
+    }
+
+    #[test]
     fn files_that_cannot_be_opened_are_named_until_the_notice_is_closed() {
         let dir = tempdir().unwrap();
         let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
