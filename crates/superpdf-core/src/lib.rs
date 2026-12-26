@@ -15,8 +15,8 @@ pub use image_meta::{inspect_image_detailed, ImageDetailedInfo, ImageExifInfo, I
 pub use model::*;
 pub use render::{file_stat, MosaicRect, PageTile, PdfRenderer, RenderedBmp};
 pub use session::{
-    prepare_ingest_files, run_selected_pages_export, PreparedFile, SelectedExportJob,
-    WorkspaceSession,
+    prepare_ingest_files, run_selected_pages_export, write_pasted_file, PreparedFile,
+    SelectedExportJob, WorkspaceSession,
 };
 
 #[cfg(test)]
@@ -1372,6 +1372,144 @@ mod tests {
     }
 
     #[test]
+    fn a_new_page_turns_into_the_file_opened_there() {
+        let dir = tempdir().unwrap();
+        let png = dir.path().join("photo.png");
+        make_sample_png(&png);
+        make_sample_png(&dir.path().join("photo2.png"));
+        let pdf = dir.path().join("contract.pdf");
+        pdf_of(&[(b"", dictionary! {}), (b"", dictionary! {})], dictionary! {}).save(&pdf).unwrap();
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        session.ingest_files(&[png.clone()], DropTargetMode::NewTab).unwrap();
+
+        let snap = session.new_tab();
+        assert_eq!(snap.tabs.len(), 2);
+        assert_eq!(snap.active_tab_id.as_ref(), Some(&snap.tabs[1].id));
+        assert_eq!((snap.tabs[1].title.as_str(), snap.tabs[1].pages.len()), ("새 페이지", 0));
+        assert_eq!(snap.last_status, None, "not the message of the file opened before");
+        assert!(!session.has_unsaved_changes());
+
+        let blank = snap.tabs[1].id.clone();
+        let snap = session.ingest_files(&[pdf.clone()], DropTargetMode::NewTab).unwrap();
+        assert_eq!(snap.tabs.len(), 2, "no empty tab stays behind");
+        let opened = &snap.tabs[1];
+        assert_eq!((&opened.id, opened.title.as_str()), (&blank, "contract.pdf"));
+        assert_eq!((opened.pages.len(), opened.dirty), (2, false));
+        assert_eq!(opened.save_path.as_ref(), Some(&pdf));
+
+        // The next one gets a tab of its own, as before
+        let snap = session.ingest_files(&[png.clone()], DropTargetMode::NewTab).unwrap();
+        assert_eq!(snap.tabs.len(), 3);
+        session.undo();
+
+        let snap = session.undo();
+        assert!(snap.tabs[1].is_blank());
+        assert_eq!(snap.tabs[1].title, "새 페이지");
+        assert_eq!(session.undo().tabs.len(), 1);
+
+        // Opened by Explorer, a picture also steps through its folder there
+        session.new_tab();
+        let (cache, com, margin, renderer) = session.ingest_params();
+        let prepared = prepare_ingest_files(&[png.clone()], &cache, com, margin, &renderer);
+        session.open_in_new_tab(&png, prepared);
+        let snap = session.snapshot();
+        assert_eq!((snap.tabs.len(), snap.tabs[1].title.as_str()), (2, "photo.png"));
+        assert_eq!(snap.tabs[1].sibling_image_nav.as_ref().unwrap().total_count, 2);
+    }
+
+    #[test]
+    fn what_is_pasted_into_a_new_page_makes_up_a_new_document() {
+        let dir = tempdir().unwrap();
+        let png = dir.path().join("photo.png");
+        make_sample_png(&png);
+        make_sample_png(&dir.path().join("photo2.png"));
+        let pdf = dir.path().join("contract.pdf");
+        pdf_of(&[(b"", dictionary! {})], dictionary! {}).save(&pdf).unwrap();
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+
+        session.new_tab();
+        let snap = session.ingest_files(&[pdf.clone()], DropTargetMode::MergeEnd).unwrap();
+        assert_eq!((snap.tabs.len(), snap.tabs[0].title.as_str()), (1, "contract.pdf"));
+        assert!(!snap.tabs[0].dirty, "nothing is lost when it is closed");
+        let snap = session.ingest_files(&[png.clone()], DropTargetMode::MergeEnd).unwrap();
+        assert_eq!((snap.tabs[0].pages.len(), snap.tabs[0].dirty), (2, true));
+        assert_eq!(snap.tabs[0].save_path, None, "saving must not replace the contract");
+
+        session.new_tab();
+        let snap = session.ingest_files(&[png.clone()], DropTargetMode::MergeEnd).unwrap();
+        assert_eq!(snap.tabs[1].title, "photo.pdf");
+        assert!(snap.tabs[1].sibling_image_nav.is_none(), "Delete would remove the photo itself");
+
+        // Emptied again, it starts anew. A saved document stays the document it is
+        let nodes = |tab: &DocumentTab| tab.pages.iter().map(|p| p.node_id.clone()).collect::<Vec<_>>();
+        session.delete_pages(&snap.tabs[1].id, &nodes(&snap.tabs[1])).unwrap();
+        let snap = session.ingest_files(&[pdf.clone()], DropTargetMode::MergeEnd).unwrap();
+        assert_eq!((snap.tabs.len(), snap.tabs[1].title.as_str()), (2, "contract.pdf"));
+        let snap = session.ingest_files(&[pdf.clone()], DropTargetMode::NewTab).unwrap();
+        session.delete_pages(&snap.tabs[2].id, &nodes(&snap.tabs[2])).unwrap();
+        let snap = session.ingest_files(&[png.clone()], DropTargetMode::MergeEnd).unwrap();
+        assert_eq!((snap.tabs.len(), snap.tabs[2].title.as_str()), (3, "contract.pdf"));
+        assert_eq!((snap.tabs[2].dirty, snap.tabs[2].save_path.as_ref()), (true, Some(&pdf)));
+    }
+
+    #[test]
+    fn pasted_data_goes_by_its_plain_name() {
+        let dir = tempdir().unwrap();
+        let png = dir.path().join("photo.png");
+        make_sample_png(&png);
+        let png = std::fs::read(png).unwrap();
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+
+        for tabs in 1..=2 {
+            session.new_tab();
+            let snap = session
+                .ingest_raw_bytes(&png, "붙여넣은 이미지.png", DropTargetMode::MergeEnd)
+                .unwrap();
+            assert_eq!(snap.tabs.len(), tabs);
+            let tab = &snap.tabs[tabs - 1];
+            assert_eq!(tab.title, "붙여넣은 이미지.pdf");
+            assert_eq!(tab.pages[0].source_name, "붙여넣은 이미지.png");
+            assert!(tab.dirty && tab.save_path.is_none());
+            assert!(session.resolve_page_original_image_path(&tab.id, &tab.pages[0].node_id).is_some());
+        }
+
+        let failed = session.ingest_raw_bytes(b"?", "a/b:c.png", DropTargetMode::MergeEnd);
+        let error = failed.unwrap_err().to_string();
+        assert!(error.contains("a_b_c.png") && !error.contains("paste_"), "{error}");
+    }
+
+    #[test]
+    fn converted_files_go_to_the_tab_they_were_added_to() {
+        let dir = tempdir().unwrap();
+        let png = dir.path().join("photo.png");
+        make_sample_png(&png);
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        let prepared = || {
+            let (cache, com, margin, renderer) = session.ingest_params();
+            prepare_ingest_files(&[png.clone()], &cache, com, margin, &renderer).unwrap()
+        };
+        let conversions = [prepared(), prepared(), prepared()];
+        let [first, second, third] = conversions;
+
+        // The reader has gone back to another document before the conversion is through
+        let other = session.ingest_files(&[png.clone()], DropTargetMode::NewTab).unwrap().tabs[0].id.clone();
+        session.new_tab();
+        let added_to = session.active_tab_id();
+        session.set_active_tab(&other).unwrap();
+        let snap = session.commit_to_tab(added_to.as_deref(), first, DropTargetMode::MergeEnd).unwrap();
+        assert_eq!(snap.tabs.iter().map(|t| t.pages.len()).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(snap.active_tab_id, added_to);
+        assert!(!snap.tabs[0].dirty);
+
+        // Its tab is gone, or there was none
+        session.close_tab(added_to.as_deref().unwrap()).unwrap();
+        let snap = session.commit_to_tab(added_to.as_deref(), second, DropTargetMode::MergeEnd).unwrap();
+        assert_eq!((snap.tabs.len(), snap.tabs[0].pages.len()), (2, 1));
+        let snap = session.commit_to_tab(None, third, DropTargetMode::MergeEnd).unwrap();
+        assert_eq!((snap.tabs.len(), snap.tabs[1].pages.len()), (3, 1));
+    }
+
+    #[test]
     fn files_that_cannot_be_opened_are_named_until_the_notice_is_closed() {
         let dir = tempdir().unwrap();
         let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2013,7 +2151,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn copies_of_earlier_runs_are_deleted() {
-        use std::os::windows::fs::FileTimesExt;
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
         use std::time::{Duration, SystemTime};
         let dir = tempdir().unwrap();
         let hours_ago = |hours: u64| SystemTime::now() - Duration::from_secs(hours * 60 * 60);
@@ -2031,6 +2169,17 @@ mod tests {
                 .set_times(times)
                 .unwrap();
         }
+        let pasted = write_pasted_file(dir.path(), "a.png", b"").unwrap();
+        let yesterday = std::fs::FileTimes::new()
+            .set_created(hours_ago(25))
+            .set_modified(hours_ago(25));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS, to open a folder
+            .open(pasted.parent().unwrap())
+            .unwrap()
+            .set_times(yesterday)
+            .unwrap();
         session::remove_old_copies(dir.path());
         let mut left: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()

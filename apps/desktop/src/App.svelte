@@ -1835,13 +1835,10 @@
   }
 
   async function handleCloseActiveTab() {
-    const allPagesClosed =
-      snapshot.tabs.length === 0 || snapshot.tabs.every((t) => t.pages.length === 0);
-    if (allPagesClosed) {
+    if (!activeTab) {
       await hideWindowToTray();
       return;
     }
-    if (!activeTab) return;
     await requestCloseTab(activeTab.id);
   }
 
@@ -2003,6 +2000,15 @@
       return;
     }
     await copyWholePageToClipboard(false);
+  }
+
+  /** Shows an empty page to paste or drop something into. Files are only asked for with its own button. */
+  async function openNewPage() {
+    const next = await api.newTab().catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
   }
 
   async function pickAndIngestFiles(
@@ -2593,22 +2599,6 @@
     applySnapshot(await api.redo());
   }
 
-  // Try Win32 CF_HDROP Explorer clipboard first (HWP/HWPX/DOCX/PDF/Image files copied in Explorer!)
-  async function tryPasteFromOsExplorerClipboard(): Promise<boolean> {
-    if (!isTauri()) return false;
-    try {
-      const next = await api.pasteOsClipboardFiles('merge_end');
-      if (next) {
-        applySnapshot(next);
-        return true;
-      }
-    } catch (e) {
-      notify(String(e), true);
-      return true;
-    }
-    return false;
-  }
-
   // Thumbnail drag reorder
   function onThumbDragStart(e: DragEvent, idx: number) {
     draggingIdx = idx;
@@ -2995,7 +2985,7 @@
       });
     }
 
-    const onKeyDown = async (e: KeyboardEvent) => {
+    const onKeyDown = (e: KeyboardEvent) => {
       if (showSettingsModal || showUpdateModal || showPrintModal) {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') e.preventDefault();
         return; // Modals handle their own recording/ESC
@@ -3127,17 +3117,6 @@
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      // Ctrl+V for Windows Explorer copied HWP/HWPX/DOCX/PDF/Image files (CF_HDROP!)
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
-        const handledExplorerFiles = await tryPasteFromOsExplorerClipboard();
-        if (handledExplorerFiles) {
-          e.preventDefault();
-          return;
-        }
-        // Otherwise let browser `paste` event fire for screenshots or copied internal page
-        return;
-      }
-
       if (matchesShortcut(e, sc.openFile)) {
         e.preventDefault();
         void pickAndIngestFiles('new_tab');
@@ -3221,6 +3200,8 @@
 
     const onPaste = async (e: ClipboardEvent) => {
       if (!isTauri()) return;
+      // As with the keys: nothing goes into the document behind these windows
+      if (showSettingsModal || showUpdateModal || showPrintModal || showStampModal) return;
       const tag = (document.activeElement as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
@@ -3234,13 +3215,17 @@
         }
       }
 
+      // Once the copied page is gone (its tab was closed, say), its picture on the clipboard is what there is to paste
+      const source = snapshot.tabs.find((t) => t.id === copiedPageRef?.tabId);
+      const copied = source?.pages.some((p) => p.nodeId === copiedPageRef?.nodeId) ? copiedPageRef : null;
+
       // If the Windows clipboard still holds our own whole-page Ctrl+C (unchanged sequence number),
       // paste the lossless page node (preserving vector quality & all layers including mosaic!)
-      if (copiedPageRef && activeTab) {
+      if (copied && activeTab) {
         const curSeq = await api.getClipboardSequenceNumber().catch(() => 0);
-        if (curSeq !== 0 && curSeq === copiedPageRef.clipboardSeq) {
+        if (curSeq !== 0 && curSeq === copied.clipboardSeq) {
           const next = await api
-            .pasteCopiedPage(copiedPageRef.tabId, copiedPageRef.nodeId, activeTab.id, selectedPageIdx)
+            .pasteCopiedPage(copied.tabId, copied.nodeId, activeTab.id, selectedPageIdx)
             .catch((err) => {
               notify(String(err), true);
               return null;
@@ -3250,31 +3235,31 @@
         }
       }
 
-      if (files.length > 0) {
+      await runBusy('클립보드 자료 변환·페이지 추가 중...', async () => {
+        // Files copied in Explorer (CF_HDROP) come by their path. The web view may hand over a copy of them as well:
+        // `files` is for everything else, or they would be pasted twice
+        const fromExplorer = await api.pasteOsClipboardFiles('merge_end');
+        if (fromExplorer) {
+          applySnapshot(fromExplorer);
+          return;
+        }
+
         for (const file of files) {
-          const buf = await file.arrayBuffer();
-          const bytes = new Uint8Array(buf);
+          const bytes = new Uint8Array(await file.arrayBuffer());
           let binary = '';
           for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-          const b64 = btoa(binary);
-          const hint = file.name || `clipboard_${Date.now()}.png`;
-          const next = await runBusy('클립보드 자료 A4 변환·페이지 추가 중...', () =>
-            api.ingestClipboardBytes(b64, hint, 'merge_end'),
-          );
-          if (next) applySnapshot(next);
+          // Screenshots and copied pictures have no name of their own: the web view calls them all image.png
+          const name = file.name && file.name !== 'image.png' ? file.name : '붙여넣은 이미지.png';
+          applySnapshot(await api.ingestClipboardBytes(btoa(binary), name, 'merge_end'));
         }
-        return;
-      }
+        if (files.length > 0) return;
 
-      if (copiedPageRef && activeTab) {
-        const next = await api
-          .pasteCopiedPage(copiedPageRef.tabId, copiedPageRef.nodeId, activeTab.id, selectedPageIdx)
-          .catch((err) => {
-            notify(String(err), true);
-            return null;
-          });
-        if (next) applySnapshot(next);
-      }
+        if (copied && activeTab) {
+          applySnapshot(await api.pasteCopiedPage(copied.tabId, copied.nodeId, activeTab.id, selectedPageIdx));
+          return;
+        }
+        notify('붙여넣을 문서나 이미지가 클립보드에 없습니다.');
+      });
     };
 
     const onWheel = (e: WheelEvent) => {
@@ -3828,9 +3813,11 @@
           {#if tab.dirty && tab.pages.length > 0}
             <span class="text-amber-600 font-black -ml-1" title="저장되지 않은 변경 사항 있음">*</span>
           {/if}
-          <span class="text-slate-400 tabular-nums">
-            {tab.siblingImageNav ? `${tab.siblingImageNav.currentIndex + 1}/${tab.siblingImageNav.totalCount}` : `${tab.pages.length}p`}
-          </span>
+          {#if tab.pages.length > 0}
+            <span class="text-slate-400 tabular-nums">
+              {tab.siblingImageNav ? `${tab.siblingImageNav.currentIndex + 1}/${tab.siblingImageNav.totalCount}` : `${tab.pages.length}p`}
+            </span>
+          {/if}
           <button
             class="w-4 h-4 rounded hover:bg-slate-300/70 flex items-center justify-center opacity-50 group-hover:opacity-100"
             title={`탭 닫기 (${settings.shortcuts.closeTab})`}
@@ -3842,9 +3829,9 @@
         </div>
       {/each}
       <button
-        onclick={() => pickAndIngestFiles('new_tab')}
+        onclick={openNewPage}
         class="qa-btn rounded hover:bg-slate-200/80 text-slate-500 hover:text-slate-900 flex items-center justify-center shrink-0"
-        title="새 탭으로 파일 열기"
+        title="새 페이지"
       >＋</button>
     </div>
 
@@ -5062,7 +5049,25 @@
         class="flex-1 overflow-auto thin-scroll p-6 flex flex-col gap-5 relative"
       >
 
-        {#if !activeTab || activeTab.pages.length === 0}
+        {#if activeTab && activeTab.pages.length === 0}
+          <!-- A click on the page itself does nothing: files are asked for with the button only -->
+          <div class="m-auto h-full min-h-[360px] aspect-[210/297] shrink-0 bg-white a4-shadow p-6 flex flex-col items-center justify-center gap-5 text-center text-slate-500">
+            <div class="text-sm leading-relaxed">
+              <div class="text-base font-bold text-slate-800 mb-1.5">빈 페이지</div>
+              복사한 문서나 이미지를<br />
+              <kbd class="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-slate-700">Ctrl+V</kbd> 로 바로 붙여넣으세요
+            </div>
+            <button
+              onclick={() => pickAndIngestFiles('new_tab')}
+              class="px-4 py-2 rounded bg-ez-red hover:bg-ez-redHover text-white text-xs font-bold shadow-sm transition"
+              title={`파일 열기 (${settings.shortcuts.openFile})`}
+            >📂 파일 열기</button>
+            <div class="text-[11px] leading-relaxed text-slate-400">
+              PDF · HWP · HWPX · DOCX · 이미지<br />파일을 끌어다 놓아도 됩니다
+            </div>
+          </div>
+
+        {:else if !activeTab}
           <button
             onclick={() => pickAndIngestFiles('merge_end')}
             class="m-auto w-full max-w-xl rounded-xl border-2 border-dashed border-slate-500 hover:border-ez-red bg-white/[0.04] hover:bg-white/[0.08] p-12 text-center text-slate-200 transition flex flex-col items-center gap-3"

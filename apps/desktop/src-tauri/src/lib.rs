@@ -16,10 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use superpdf_core::{
     file_stat, inspect_image_detailed, prepare_ingest_files, run_selected_pages_export,
-    BookmarkItem, CompressionPreset, CorporateFooter, DropTargetMode, EditLayer, ExportDocFormat,
-    ExportOptions, ExportReport, ImageDetailedInfo, MosaicRect, NormalizedRect, PageRole, PageTile,
-    PdfRenderer, PiiMatch, RegisteredStamp, SearchHit, SelectedExportReport, SuperPdfError,
-    WorkspaceSession, WorkspaceSnapshot,
+    write_pasted_file, BookmarkItem, CompressionPreset, CorporateFooter, DropTargetMode, EditLayer,
+    ExportDocFormat, ExportOptions, ExportReport, ImageDetailedInfo, MosaicRect, NormalizedRect,
+    PageRole, PageTile, PdfRenderer, PiiMatch, RegisteredStamp, SearchHit, SelectedExportReport,
+    SuperPdfError, WorkspaceSession, WorkspaceSnapshot,
 };
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -598,6 +598,7 @@ async fn ingest_files(
         return Ok(state.session.lock().snapshot());
     }
 
+    let tab_id = state.session.lock().active_tab_id();
     let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
         prepare_ingest_files(&path_bufs, &cache_dir, prefer_com, margin_mm, &renderer)
@@ -609,7 +610,7 @@ async fn ingest_files(
     state
         .session
         .lock()
-        .commit_prepared_files(prepared, target)
+        .commit_to_tab(tab_id.as_deref(), prepared, target)
         .map_err(|e| e.to_string())
 }
 
@@ -628,18 +629,11 @@ async fn ingest_clipboard_bytes(
     } else {
         DropTargetMode::MergeEnd
     };
+    let tab_id = state.session.lock().active_tab_id();
     let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
-        std::fs::create_dir_all(&cache_dir)?;
-        let safe_name =
-            filename_hint.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_file = cache_dir.join(format!("paste_{}_{}_{}", std::process::id(), nonce, safe_name));
-        std::fs::write(&tmp_file, &bytes)?;
-        prepare_ingest_files(&[tmp_file], &cache_dir, prefer_com, margin_mm, &renderer)
+        let file = write_pasted_file(&cache_dir, &filename_hint, &bytes)?;
+        prepare_ingest_files(&[file], &cache_dir, prefer_com, margin_mm, &renderer)
     })
     .await
     .map_err(|e| format!("클립보드 변환 작업 오류: {e}"))?
@@ -648,8 +642,13 @@ async fn ingest_clipboard_bytes(
     state
         .session
         .lock()
-        .commit_prepared_files(prepared, target)
+        .commit_to_tab(tab_id.as_deref(), prepared, target)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn new_tab(state: State<'_, AppState>) -> WorkspaceSnapshot {
+    state.session.lock().new_tab()
 }
 
 #[tauri::command]
@@ -1100,6 +1099,7 @@ async fn paste_os_clipboard_files(
         _ => DropTargetMode::MergeEnd,
     };
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let tab_id = state.session.lock().active_tab_id();
     let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
         prepare_ingest_files(&path_bufs, &cache_dir, prefer_com, margin_mm, &renderer)
@@ -1111,7 +1111,7 @@ async fn paste_os_clipboard_files(
     state
         .session
         .lock()
-        .commit_prepared_files(prepared, target)
+        .commit_to_tab(tab_id.as_deref(), prepared, target)
         .map(Some)
         .map_err(|e| e.to_string())
 }
@@ -2311,6 +2311,7 @@ pub fn run() {
             notify_ui_ready,
             ingest_files,
             ingest_clipboard_bytes,
+            new_tab,
             set_active_tab,
             close_tab,
             rename_tab,

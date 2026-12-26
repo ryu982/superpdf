@@ -460,6 +460,13 @@ pub struct DocumentTab {
     pub sibling_image_nav: Option<SiblingImageNav>,
 }
 
+impl DocumentTab {
+    /// An empty tab without a file of its own to save to: whatever is put into it next makes it a new document.
+    pub fn is_blank(&self) -> bool {
+        self.pages.is_empty() && self.save_path.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DropTargetMode {
