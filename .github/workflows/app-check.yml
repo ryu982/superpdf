@@ -1,0 +1,74 @@
+# Uses the programs of the last build as people do, on Windows. Publishes nothing.
+name: Windows app check
+
+on:
+  push:
+    branches: [claude/zealous-cannon-khsd4h]
+    paths: ['.github/scripts/**', '.github/workflows/app-check.yml']
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  PYTHONUTF8: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Programs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh run list --workflow windows-build.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$run" -n SuperPDF -D new
+          gh release download v0.3.24 -D last
+          find new last -type f
+      - name: Larger screen
+        continue-on-error: true
+        shell: powershell
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+      - name: In use
+        run: |
+          npm install --no-save --prefix .github/scripts playwright-core@1.63.0
+          code=0; node .github/scripts/app_check.mjs "$(find new -name SuperPDF.exe)" 0.4.0 last/SuperPDF.exe > use.log 2>&1 || code=$?
+          { [ -s app_check.txt ] && cat app_check.txt || cat use.log; } | python .github/scripts/note.py "In use: exit code $code"
+          [ $code = 0 ] || tail -n 30 use.log | python .github/scripts/note.py "Log"
+          exit $code
+      - name: Picture of a drag
+        if: always()
+        run: "[ ! -f drag.jpg ] || python .github/scripts/note.py drag.jpg"
+      - name: Picture of a failure
+        if: always()
+        run: "[ ! -f failure.jpg ] || python .github/scripts/note.py failure.jpg"
+      - name: Installers
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Get-ChildItem new -Recurse -Filter *-setup.exe).FullName
+          $msi = (Get-ChildItem new -Recurse -Filter *.msi).FullName
+          $installed = "$env:LOCALAPPDATA\SuperPDF\SuperPDF.exe"
+          $lines = @()
+          # The last release brought up to date the way the program does it by itself
+          $p = Start-Process last\SuperPDF_0.3.24_x64-setup.exe '/S' -Wait -PassThru
+          $lines += "v0.3.24 installed: exit code $($p.ExitCode), $((Get-Item $installed).VersionInfo.ProductVersion)"
+          $p = Start-Process $setup '/S /UPDATE' -Wait -PassThru
+          $now = (Get-Item $installed).VersionInfo.ProductVersion
+          $lines += "updated: exit code $($p.ExitCode), $now, the same file as the portable one: $((Get-FileHash $installed).Hash -eq (Get-FileHash (Get-ChildItem new -Recurse -Filter SuperPDF.exe).FullName).Hash)"
+          $p = Start-Process msiexec "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          $lines += "MSI: exit code $($p.ExitCode), $((Get-Item "$env:ProgramFiles\SuperPDF\SuperPDF.exe" -ErrorAction SilentlyContinue).VersionInfo.ProductVersion)"
+          $lines | python .github/scripts/note.py 'Installers'
+          if ($now -ne '0.4.0') { exit 1 }
+      - name: The updated program starts
+        run: |
+          code=0; ONLY_START=1 node .github/scripts/app_check.mjs "$LOCALAPPDATA/SuperPDF/SuperPDF.exe" 0.4.0 > start.log 2>&1 || code=$?
+          tail -n 12 start.log | python .github/scripts/note.py "Updated program: exit code $code"
+          exit $code

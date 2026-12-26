@@ -4,6 +4,7 @@ name: Windows build
 on:
   push:
     branches: [claude/zealous-cannon-khsd4h]
+    paths: ['apps/**', 'crates/**', 'Cargo.*']
 
 permissions:
   contents: read
