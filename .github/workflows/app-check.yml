@@ -1,4 +1,5 @@
-# Uses the programs of the last build as people do, on Windows. Publishes nothing.
+# Uses the built programs as people do, on Windows. Publishes them as v0.4.0 only if all is well,
+# then sees whether copies of the last release bring themselves up to date.
 name: Windows app check
 
 on:
@@ -77,6 +78,54 @@ jobs:
           if ($now -ne '0.4.0' -or $byMsi -ne '0.4.0') { exit 1 }
       - name: The updated program starts
         run: |
-          code=0; ONLY_START=1 node .github/scripts/app_check.mjs "$LOCALAPPDATA/SuperPDF/SuperPDF.exe" 0.4.0 > start.log 2>&1 || code=$?
+          code=0; MODE=start node .github/scripts/app_check.mjs "$LOCALAPPDATA/SuperPDF/SuperPDF.exe" 0.4.0 > start.log 2>&1 || code=$?
           tail -n 12 start.log | python .github/scripts/note.py "Updated program: exit code $code"
+          exit $code
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Release v0.4.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$BUILD" -n SuperPDF -D new
+          sha256sum -c .github/SHA256SUMS
+          gh release create v0.4.0 --target 6f34de6e69fa4b034d716c48f74a98bd55b99c89 --latest \
+            --title 'SuperPDF v0.4.0' --notes-file .github/release-notes.md \
+            new/SuperPDF.exe new/bundle/nsis/SuperPDF_0.4.0_x64-setup.exe new/bundle/msi/SuperPDF_0.4.0_x64_ko-KR.msi
+
+  update:
+    needs: publish
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [installed, portable]
+    steps:
+      - uses: actions/checkout@v5
+      - name: The last release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.3.24 -D last
+      - if: matrix.copy == 'installed'
+        shell: powershell
+        run: |
+          Start-Process last\SuperPDF_0.3.24_x64-setup.exe '/S' -Wait
+          "PROGRAM=$env:LOCALAPPDATA\SuperPDF\SuperPDF.exe" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - if: matrix.copy == 'portable'
+        run: echo "PROGRAM=last/SuperPDF.exe" >> "$GITHUB_ENV"
+      - name: Updates itself
+        run: |
+          npm install --no-save --prefix .github/scripts playwright-core@1.63.0
+          code=0; MODE=update node .github/scripts/app_check.mjs "$PROGRAM" 0.4.0 > update.log 2>&1 || code=$?
+          tail -n 40 update.log | python .github/scripts/note.py "Updates itself (${{ matrix.copy }}): exit code $code"
+          [ ! -f failure.jpg ] || python .github/scripts/note.py failure.jpg
           exit $code

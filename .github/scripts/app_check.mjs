@@ -1,8 +1,10 @@
 // Drives the built program on Windows with the real mouse and keyboard, and with files from Explorer:
 // node app_check.mjs PROGRAM VERSION [PROGRAM OF THE LAST RELEASE]
-// With ONLY_START=1 it only sees whether the program starts and shows its documents.
+// With MODE=start it only sees whether the program starts and shows its documents.
+// With MODE=update PROGRAM is a copy of the last release, which has to bring itself up to VERSION.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import zlib from 'node:zlib';
@@ -138,7 +140,10 @@ async function start(exe, ...paths) {
   browser = await waitFor('program', () => chromium.connectOverCDP('http://127.0.0.1:9222').catch(() => null), 60000);
   page = await waitFor('page', () => browser.contexts()[0]?.pages()[0]);
   page.setDefaultTimeout(8000);
-  page.on('pageerror', (e) => say(`FAIL error in the page: ${e.message}`));
+  page.on('pageerror', (e) => {
+    failed++;
+    say(`FAIL error in the page: ${e.message}`);
+  });
   await page.getByRole('tab').nth(paths.length - 1).waitFor({ timeout: 30000 });
   await page.getByRole('button', { name: '나중에' }).click({ timeout: 6000 }).catch(() => {}); // Not the default viewer
   const [handle] = await waitFor('window', async () => (await windowsOf('SuperPDF')).find(([, , title]) => title));
@@ -350,6 +355,22 @@ async function run(name, section) {
   }
 }
 
+const powershell = (command) => spawnSync('powershell', ['-NoProfile', '-Command', command]).stdout.toString().trim();
+
+async function updatesItself() {
+  await start(program, file('contract.pdf'));
+  say(`     version ${await ask('get_app_version')}`);
+  await page.getByText(`v${version} 준비됨`).waitFor({ timeout: 90000 });
+  say('     the new version is ready');
+  await ask('quit_app').catch(() => {}); // Gone before it can answer
+  await waitFor('new version', () => powershell(`(Get-Item '${path.resolve(program)}').VersionInfo.ProductVersion`) === version, 90000);
+  await waitFor('end of the update', () => powershell('@(Get-Process SuperPDF_*).Count') === '0', 60000);
+  await start(program, file('contract.pdf'));
+  check('version after closing it', await ask('get_app_version'), version);
+  check('documents', await titles(), ['contract.pdf']);
+}
+
+const { MODE } = process.env;
 screenHeight = Number((await win('screen'))[0].split('x')[1]);
 if (lastRelease) {
   await run('The last release, for its settings', async () => {
@@ -358,12 +379,18 @@ if (lastRelease) {
   });
   await stop();
 }
-await run('Start', async () => {
-  await start(program, file('contract.pdf'), file('long.pdf'));
-  check('version', await ask('get_app_version'), version);
-  check('documents', await titles(), ['contract.pdf', 'long.pdf']);
-});
-if (!failed && !process.env.ONLY_START) for (const [name, section] of Object.entries(sections)) await run(name, section);
+if (MODE === 'update') {
+  await run('Updates itself', updatesItself);
+  const updaterLog = path.join(os.tmpdir(), 'SuperPDF_Update', 'updater.log');
+  if (failed && fs.existsSync(updaterLog)) say(fs.readFileSync(updaterLog, 'utf8').slice(-1500));
+} else {
+  await run('Start', async () => {
+    await start(program, file('contract.pdf'), file('long.pdf'));
+    check('version', await ask('get_app_version'), version);
+    check('documents', await titles(), ['contract.pdf', 'long.pdf']);
+  });
+}
+if (!failed && !MODE) for (const [name, section] of Object.entries(sections)) await run(name, section);
 await stop();
 say(failed ? `${failed} FAILED` : 'all passed');
 helper.stdin.end();
