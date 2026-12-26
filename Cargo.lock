@@ -3357,7 +3357,7 @@ dependencies = [
 
 [[package]]
 name = "superpdf-core"
-version = "0.3.24"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "cfb 0.10.0",
@@ -3383,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "superpdf-desktop"
-version = "0.3.24"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",

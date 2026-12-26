@@ -69,10 +69,26 @@ pub fn remove_old_copies(cache_dir: &Path) {
             // A copy has the time of change of its original
             let made = file.metadata().and_then(|about| about.created());
             if made.is_ok_and(|made| made.elapsed().is_ok_and(|age| age > day)) {
-                let _ = std::fs::remove_file(file.path());
+                let path = file.path();
+                let _ = if path.is_dir() {
+                    std::fs::remove_dir_all(path)
+                } else {
+                    std::fs::remove_file(path)
+                };
             }
         }
     }
+}
+
+/// Keeps pasted data as a file to convert it from. The folder around it is what makes it unique: the file itself has
+/// the plain name, which the tab, error messages and the saved PDF take over.
+pub fn write_pasted_file(cache_dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let folder = cache_dir.join(format!("paste_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&folder)?;
+    let safe_name = name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let file = folder.join(safe_name);
+    std::fs::write(&file, bytes)?;
+    Ok(file)
 }
 
 /// The standalone image a quick-viewer tab shows, taken out of the session so that listing its folder
@@ -761,6 +777,21 @@ impl WorkspaceSession {
         self.commit_prepared_files(prepared, target_mode)
     }
 
+    /// Commits files to `tab_id`, the tab in view when their conversion began: the reader may be in another document
+    /// by now. If the tab was closed meanwhile they are opened in one of their own.
+    pub fn commit_to_tab(
+        &mut self,
+        tab_id: Option<&str>,
+        prepared: Vec<PreparedFile>,
+        target_mode: DropTargetMode,
+    ) -> Result<WorkspaceSnapshot> {
+        let target_mode = match tab_id {
+            Some(id) if self.set_active_tab(id).is_ok() => target_mode,
+            _ => DropTargetMode::NewTab,
+        };
+        self.commit_prepared_files(prepared, target_mode)
+    }
+
     /// Commits already-prepared files into the workspace session (fast in-memory step).
     pub fn commit_prepared_files(
         &mut self,
@@ -800,7 +831,7 @@ impl WorkspaceSession {
 
         // Opening a single existing disk file into a fresh tab starts clean (`dirty = false`).
         // If it is a native PDF on disk, remember its path as the direct Ctrl+S target!
-        let (new_tab_dirty, new_tab_save_path) = if file_count == 1 {
+        let (new_tab_dirty, mut new_tab_save_path) = if file_count == 1 {
             if let Some((ref orig_path, fmt)) = first_orig_info {
                 let is_ephemeral = orig_path.starts_with(&self.cache_dir);
                 if is_ephemeral {
@@ -818,12 +849,37 @@ impl WorkspaceSession {
         };
 
         let added_count = new_nodes.len();
-        let target_tab_id = match target_mode {
-            DropTargetMode::NewTab => {
+        let title = first_title.unwrap_or_else(|| "새 문서.pdf".into());
+        // What is added to a tab, a new page included, is part of the document there and not the file itself: saving
+        // must not replace that file, nor the Delete key remove it as it does in the image viewer
+        if target_mode != DropTargetMode::NewTab && self.active_tab_mut().is_some() {
+            new_tab_save_path = None;
+            sibling_nav = None;
+        }
+        let target_tab_id = match (target_mode, self.active_tab_mut()) {
+            (_, Some(tab)) if tab.is_blank() => {
+                tab.title = title;
+                tab.pages = new_nodes;
+                tab.dirty = new_tab_dirty;
+                tab.save_path = new_tab_save_path;
+                tab.id.clone()
+            }
+            (DropTargetMode::MergeEnd, Some(tab)) => {
+                tab.pages.extend(new_nodes);
+                tab.dirty = true;
+                tab.id.clone()
+            }
+            (DropTargetMode::MergeAt(idx), Some(tab)) => {
+                let pos = idx.min(tab.pages.len());
+                tab.pages.splice(pos..pos, new_nodes);
+                tab.dirty = true;
+                tab.id.clone()
+            }
+            _ => {
                 let tab_id = Uuid::new_v4().to_string();
                 self.tabs.push(DocumentTab {
                     id: tab_id.clone(),
-                    title: first_title.unwrap_or_else(|| "새 문서.pdf".into()),
+                    title,
                     pages: new_nodes,
                     dirty: new_tab_dirty,
                     save_path: new_tab_save_path,
@@ -831,47 +887,6 @@ impl WorkspaceSession {
                 });
                 self.active_tab_id = Some(tab_id.clone());
                 tab_id
-            }
-            DropTargetMode::MergeEnd => {
-                if let Some(tab) = self.active_tab_mut() {
-                    let id = tab.id.clone();
-                    tab.pages.extend(new_nodes);
-                    tab.dirty = true;
-                    id
-                } else {
-                    let tab_id = Uuid::new_v4().to_string();
-                    self.tabs.push(DocumentTab {
-                        id: tab_id.clone(),
-                        title: first_title.unwrap_or_else(|| "통합문서.pdf".into()),
-                        pages: new_nodes,
-                        dirty: new_tab_dirty,
-                        save_path: new_tab_save_path,
-                        sibling_image_nav: None,
-                    });
-                    self.active_tab_id = Some(tab_id.clone());
-                    tab_id
-                }
-            }
-            DropTargetMode::MergeAt(idx) => {
-                if let Some(tab) = self.active_tab_mut() {
-                    let id = tab.id.clone();
-                    let pos = idx.min(tab.pages.len());
-                    tab.pages.splice(pos..pos, new_nodes);
-                    tab.dirty = true;
-                    id
-                } else {
-                    let tab_id = Uuid::new_v4().to_string();
-                    self.tabs.push(DocumentTab {
-                        id: tab_id.clone(),
-                        title: first_title.unwrap_or_else(|| "통합문서.pdf".into()),
-                        pages: new_nodes,
-                        dirty: new_tab_dirty,
-                        save_path: new_tab_save_path,
-                        sibling_image_nav: None,
-                    });
-                    self.active_tab_id = Some(tab_id.clone());
-                    tab_id
-                }
             }
         };
 
@@ -953,13 +968,30 @@ impl WorkspaceSession {
         filename_hint: &str,
         target_mode: DropTargetMode,
     ) -> Result<WorkspaceSnapshot> {
-        std::fs::create_dir_all(&self.cache_dir)?;
-        let safe_name = filename_hint.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
-        let tmp_file = self
-            .cache_dir
-            .join(format!("paste_{}_{}", Uuid::new_v4(), safe_name));
-        std::fs::write(&tmp_file, bytes)?;
-        self.ingest_files(&[tmp_file], target_mode)
+        let file = write_pasted_file(&self.cache_dir, filename_hint, bytes)?;
+        self.ingest_files(&[file], target_mode)
+    }
+
+    /// Opens an empty tab for the reader to paste, drop or open something into.
+    pub fn new_tab(&mut self) -> WorkspaceSnapshot {
+        self.push_undo("새 페이지");
+        let id = Uuid::new_v4().to_string();
+        self.tabs.push(DocumentTab {
+            id: id.clone(),
+            title: "새 페이지".into(),
+            pages: Vec::new(),
+            dirty: false,
+            save_path: None,
+            sibling_image_nav: None,
+        });
+        self.active_tab_id = Some(id);
+        // Otherwise the message of what was done before would come up again
+        self.last_status = None;
+        self.snapshot()
+    }
+
+    pub fn active_tab_id(&self) -> Option<String> {
+        self.active_tab_id.clone()
     }
 
     pub fn set_active_tab(&mut self, tab_id: &str) -> Result<()> {
@@ -1014,6 +1046,21 @@ impl WorkspaceSession {
                 renderer.evict_document(&path);
             }
         });
+    }
+
+    /// Moves a tab to another place among the tabs. The documents themselves stay as they are.
+    pub fn move_tab(&mut self, tab_id: &str, to_index: usize) -> Result<WorkspaceSnapshot> {
+        let Some(from) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Err(SuperPdfError::NotFound(tab_id.into()));
+        };
+        let to = to_index.min(self.tabs.len() - 1);
+        if from != to {
+            self.push_undo("탭 순서 변경");
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(to, tab);
+        }
+        self.last_status = None;
+        Ok(self.snapshot())
     }
 
     pub fn rename_tab(&mut self, tab_id: &str, new_title: &str) -> Result<WorkspaceSnapshot> {
@@ -1143,7 +1190,7 @@ impl WorkspaceSession {
             .collect();
         tab.dirty = true;
         self.last_status = Some(format!(
-            "{moved_count}페이지를 {insert_pos_1based}번 위치로 이동했습니다."
+            "{moved_count}개 페이지를 {insert_pos_1based}번 위치로 이동했습니다."
         ));
         Ok(self.snapshot())
     }

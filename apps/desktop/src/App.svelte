@@ -8,8 +8,9 @@
   import SettingsModal, { DEFAULT_SHORTCUTS, type AppSettings } from './lib/SettingsModal.svelte';
   import StampModal from './lib/StampModal.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
+  import { dragByMouse, edgeScrollSpeed } from './lib/dragging';
   import { PictureLoader } from './lib/pictures';
-  import { rowAt, rowsToMount, scrollToKeepRow } from './lib/windowing';
+  import { gapAt, rowAt, rowsToMount, scrollToKeepRow } from './lib/windowing';
   import type {
     BookmarkItem,
     CompressionPreset,
@@ -154,7 +155,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.3.24');
+  let appVersion = $state('0.4.0');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -186,6 +187,7 @@
   let viewportHeightPx = $state(800);
   let viewportScrollTop = $state(0);
   let viewportEl = $state<HTMLDivElement | null>(null);
+  let gridEl = $state<HTMLDivElement | null>(null);
   let gridWidthPx = $state(1024);
   let navPaneScrollEl = $state<HTMLDivElement | null>(null);
   let navPaneHeightPx = $state(800);
@@ -226,9 +228,17 @@
   let dropZoneHover = $state<'page_panel' | 'merge' | 'new_tab'>('merge');
   let dropFileNames = $state<string[]>([]);
 
-  // Thumbnail drag-to-reorder, multi-page selection (Ctrl/Shift), right-click menu & move modal
-  let draggingIdx = $state<number | null>(null);
-  let dragOverIdx = $state<number | null>(null);
+  // Tab being dragged along the strip
+  let tabStripEl = $state<HTMLDivElement | null>(null);
+  let draggedTabId = $state<string | null>(null);
+
+  // Pages being dragged to another place, in the thumbnail list or the grid: the one held with the mouse and all that
+  // move with it, and where they go when let go, marked with a line (null where they would stay as they are)
+  let pageDrag = $state.raw<{ heldId: string; nodeIds: Set<string>; inGrid: boolean } | null>(null);
+  let pageDragMouse = $state.raw({ x: 0, y: 0 });
+  let pageDropPlace = $state.raw<{ before: number; left: number; top: number } | null>(null);
+
+  // Multi-page selection (Ctrl/Shift), right-click menu & move modal
   let copiedPageRef = $state<{ tabId: string; nodeId: string; clipboardSeq: number } | null>(null);
   let selectedPageNodeIds = $state<string[]>([]);
   let selectionAnchorIdx = $state<number | null>(null);
@@ -464,9 +474,10 @@
   const thumbLast = $derived(rowAt(thumbTops, navPaneScrollTop + 2 * navPaneHeightPx));
   const thumbRows = $derived.by(() => {
     const pages = activeTab?.pages ?? [];
-    return rowsToMount(thumbTops, thumbFirst, thumbLast, [selectedPageIdx, draggingIdx]).map(
-      (idx) => ({ page: pages[idx], idx }),
-    );
+    return rowsToMount(thumbTops, thumbFirst, thumbLast, [selectedPageIdx]).map((idx) => ({
+      page: pages[idx],
+      idx,
+    }));
   });
 
   // Continuous view and grid: all pages in one scroll area, `stackCols` pages to a row
@@ -503,9 +514,8 @@
   const stackLast = $derived(rowAt(stackTops, viewportScrollTop + 2 * viewportHeightPx));
   const stackRows = $derived.by(() => {
     const pages = activeTab?.pages ?? [];
-    const heldPageIdx = drawStart ? drawTargetPageIdx : draggingIdx;
-    const heldRow = heldPageIdx === null ? null : Math.floor(heldPageIdx / stackCols);
-    return rowsToMount(stackTops, stackFirst, stackLast, [heldRow]).map((row) => ({
+    const drawnRow = drawStart ? Math.floor(drawTargetPageIdx / stackCols) : null;
+    return rowsToMount(stackTops, stackFirst, stackLast, [drawnRow]).map((row) => ({
       top: stackTops[row],
       pages: pages
         .slice(row * stackCols, (row + 1) * stackCols)
@@ -1835,13 +1845,10 @@
   }
 
   async function handleCloseActiveTab() {
-    const allPagesClosed =
-      snapshot.tabs.length === 0 || snapshot.tabs.every((t) => t.pages.length === 0);
-    if (allPagesClosed) {
+    if (!activeTab) {
       await hideWindowToTray();
       return;
     }
-    if (!activeTab) return;
     await requestCloseTab(activeTab.id);
   }
 
@@ -1945,6 +1952,47 @@
     if (target) await activateTab(target.id);
   }
 
+  function onTabMouseDown(e: MouseEvent, tabId: string) {
+    if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
+    dragByMouse(e, {
+      start: () => (draggedTabId = tabId),
+      follow: (x, _y, elapsedMs) => {
+        if (!tabStripEl) return;
+        // Held at an end of the strip, the tab goes on to where the other tabs are out of view
+        const strip = tabStripEl.getBoundingClientRect();
+        tabStripEl.scrollLeft += edgeScrollSpeed(x, strip.left, strip.right) * elapsedMs;
+        placeDraggedTab(x);
+      },
+      end: async (how) => {
+        draggedTabId = null;
+        const to = snapshot.tabs.findIndex((t) => t.id === tabId);
+        if (to < 0) return; // Closed meanwhile
+        const next =
+          how === 'cancelled'
+            ? null
+            : await api.moveTab(tabId, to).catch((err) => {
+                notify(String(err), true);
+                return null;
+              });
+        applySnapshot(next ?? { ...(await api.getSnapshot()), lastStatus: null });
+      },
+    });
+  }
+
+  /** Puts the dragged tab behind the tabs whose middle is left of the mouse. */
+  function placeDraggedTab(mouseX: number) {
+    const tabs = snapshot.tabs;
+    const from = tabs.findIndex((t) => t.id === draggedTabId);
+    const to = tabs.filter((_, i) => {
+      const box = tabStripEl?.children[i]?.getBoundingClientRect();
+      return i !== from && box && box.left + box.width / 2 < mouseX;
+    }).length;
+    if (from < 0 || from === to) return;
+    const moved = tabs.filter((_, i) => i !== from);
+    moved.splice(to, 0, tabs[from]);
+    snapshot = { ...snapshot, tabs: moved };
+  }
+
   async function setActivePageRole(role: PageRole) {
     if (!activeTab || !activePage) return;
     const next = await api.setPagesRole(activeTab.id, [activePage.nodeId], role).catch((e) => {
@@ -2003,6 +2051,15 @@
       return;
     }
     await copyWholePageToClipboard(false);
+  }
+
+  /** Shows an empty page to paste or drop something into. Files are only asked for with its own button. */
+  async function openNewPage() {
+    const next = await api.newTab().catch((e) => {
+      notify(String(e), true);
+      return null;
+    });
+    if (next) applySnapshot(next);
   }
 
   async function pickAndIngestFiles(
@@ -2399,7 +2456,7 @@
     }
   }
 
-  async function movePagesToTargetIndex(nodeIds: string[], targetIndex: number) {
+  async function movePagesToTargetIndex(nodeIds: string[], targetIndex: number, fromLeftPane = false) {
     if (!activeTab || nodeIds.length === 0) return;
     pageContextMenu = null;
     const next = await api.movePages(activeTab.id, nodeIds, targetIndex).catch((err) => {
@@ -2407,6 +2464,7 @@
       return null;
     });
     if (next) {
+      if (fromLeftPane) markLeftPaneInteraction();
       applySnapshot(next);
       const updatedTab = next.tabs.find((t) => t.id === activeTab.id);
       if (updatedTab) {
@@ -2585,67 +2643,95 @@
 
   async function handleUndo() {
     if (!snapshot.canUndo) return;
-    applySnapshot(await api.undo());
+    applyHistoryStep(await api.undo());
   }
 
   async function handleRedo() {
     if (!snapshot.canRedo) return;
-    applySnapshot(await api.redo());
+    applyHistoryStep(await api.redo());
   }
 
-  // Try Win32 CF_HDROP Explorer clipboard first (HWP/HWPX/DOCX/PDF/Image files copied in Explorer!)
-  async function tryPasteFromOsExplorerClipboard(): Promise<boolean> {
-    if (!isTauri()) return false;
-    try {
-      const next = await api.pasteOsClipboardFiles('merge_end');
-      if (next) {
-        applySnapshot(next);
-        return true;
-      }
-    } catch (e) {
-      notify(String(e), true);
-      return true;
-    }
-    return false;
+  /** The selected page stays the current one when undoing or redoing a move puts it elsewhere. */
+  function applyHistoryStep(next: WorkspaceSnapshot) {
+    const tabId = activeTab?.id;
+    const nodeId = activePage?.nodeId ?? '';
+    applySnapshot(next);
+    if (!activeTab || activeTab.id !== tabId || !selectedPageNodeIds.includes(nodeId)) return;
+    const idx = activeTab.pages.findIndex((p) => p.nodeId === nodeId);
+    if (idx < 0 || idx === selectedPageIdx) return;
+    selectedPageIdx = idx;
+    selectionAnchorIdx = idx;
+    if (continuousShown) void scrollToPageInContinuous(idx);
   }
 
-  // Thumbnail drag reorder
-  function onThumbDragStart(e: DragEvent, idx: number) {
-    draggingIdx = idx;
-    if (e.dataTransfer) {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', String(idx));
-    }
+  // Dragging pages to another place, in the thumbnail list or the grid
+  function onThumbMouseDown(e: MouseEvent, page: PageNode, inGrid = false) {
+    if (e.shiftKey) e.preventDefault();
+    if (e.button !== 0 || !activeTab || (e.target as HTMLElement).closest('button')) return;
+    const tabId = activeTab.id;
+    const selected = effectiveSelectedNodeIds;
+    const nodeIds = new Set(selected.includes(page.nodeId) ? selected : [page.nodeId]);
+    dragByMouse(e, {
+      start: () => (pageDrag = { heldId: page.nodeId, nodeIds, inGrid }),
+      follow: (x, y, elapsedMs) => {
+        pageDragMouse = { x, y };
+        const place = inGrid ? gridPlaceAt(x, y, elapsedMs) : thumbPlaceAt(x, y, elapsedMs);
+        // Nowhere to go when another tab came to the front or the pages would stay as they are
+        const at = (activeTab?.pages ?? []).flatMap((p, i) => (nodeIds.has(p.nodeId) ? [i] : []));
+        const [first, last] = [at[0], at[at.length - 1]];
+        const stays = last - first === at.length - 1 && place && place.before >= first && place.before <= last + 1;
+        pageDropPlace = activeTab?.id === tabId && at.length > 0 && !stays ? place : null;
+      },
+      end: (how) => {
+        const place = pageDropPlace;
+        pageDrag = null;
+        pageDropPlace = null;
+        if (how === 'dropped' && place) void dropPages([...nodeIds], place.before, !inGrid);
+      },
+    });
   }
 
-  async function onThumbDrop(e: DragEvent, targetIdx: number) {
-    e.preventDefault();
-    const from = draggingIdx;
-    draggingIdx = null;
-    dragOverIdx = null;
-    if (from === null || from === targetIdx || !activeTab) return;
+  function thumbPlaceAt(x: number, y: number, elapsedMs: number) {
+    if (!navPaneScrollEl || !thumbListEl) return null;
+    const pane = navPaneScrollEl.getBoundingClientRect();
+    navPaneScrollEl.scrollTop += edgeScrollSpeed(y, pane.top, pane.bottom) * elapsedMs;
+    // Taken out of the list, the pages stay where they are
+    if (x > pane.right + 60) return null;
+    const half = THUMB_BELOW_PX / 2;
+    const before = gapAt(thumbTops, y - thumbListEl.getBoundingClientRect().top + half);
+    const end = thumbTops[thumbTops.length - 1] - THUMB_BELOW_PX;
+    return { before, left: 0, top: Math.max(-3, Math.min(end + 3, thumbTops[before] - half)) };
+  }
 
-    const draggedPage = activeTab.pages[from];
-    if (
-      draggedPage &&
-      effectiveSelectedNodeIds.length > 1 &&
-      effectiveSelectedNodeIds.includes(draggedPage.nodeId)
-    ) {
-      const targetIndex = from < targetIdx ? targetIdx + 1 : targetIdx;
-      await movePagesToTargetIndex(effectiveSelectedNodeIds, targetIndex);
+  function gridPlaceAt(x: number, y: number, elapsedMs: number) {
+    if (!viewportEl || !gridEl || !activeTab) return null;
+    const view = viewportEl.getBoundingClientRect();
+    viewportEl.scrollTop += edgeScrollSpeed(y, view.top, view.bottom) * elapsedMs;
+    const grid = gridEl.getBoundingClientRect();
+    const colPx = stackPageWidthPx + STACK_GAP_PX;
+    const row = rowAt(stackTops, y - grid.top);
+    const col = Math.max(0, Math.min(stackCols, Math.round((x - grid.left + STACK_GAP_PX / 2) / colPx)));
+    const before = Math.min(activeTab.pages.length, row * stackCols + col);
+    return { before, left: (before - row * stackCols) * colPx - STACK_GAP_PX / 2, top: stackTops[row] };
+  }
+
+  async function dropPages(nodeIds: string[], before: number, fromLeftPane: boolean) {
+    if (!activeTab) return;
+    if (nodeIds.length > 1) {
+      await movePagesToTargetIndex(nodeIds, before, fromLeftPane);
       return;
     }
-
+    const from = activeTab.pages.findIndex((p) => p.nodeId === nodeIds[0]);
+    const targetIdx = before > from ? before - 1 : before;
     const next = await api.reorderPage(activeTab.id, from, targetIdx).catch((err) => {
       notify(String(err), true);
       return null;
     });
     if (next) {
+      if (fromLeftPane) markLeftPaneInteraction();
       selectedPageIdx = targetIdx;
-      if (draggedPage) {
-        selectedPageNodeIds = [draggedPage.nodeId];
-        selectionAnchorIdx = targetIdx;
-      }
+      selectedPageNodeIds = nodeIds;
+      selectionAnchorIdx = targetIdx;
       applySnapshot(next);
       if (continuousShown) void scrollToPageInContinuous(targetIdx);
     }
@@ -2995,7 +3081,7 @@
       });
     }
 
-    const onKeyDown = async (e: KeyboardEvent) => {
+    const onKeyDown = (e: KeyboardEvent) => {
       if (showSettingsModal || showUpdateModal || showPrintModal) {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') e.preventDefault();
         return; // Modals handle their own recording/ESC
@@ -3127,17 +3213,6 @@
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      // Ctrl+V for Windows Explorer copied HWP/HWPX/DOCX/PDF/Image files (CF_HDROP!)
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
-        const handledExplorerFiles = await tryPasteFromOsExplorerClipboard();
-        if (handledExplorerFiles) {
-          e.preventDefault();
-          return;
-        }
-        // Otherwise let browser `paste` event fire for screenshots or copied internal page
-        return;
-      }
-
       if (matchesShortcut(e, sc.openFile)) {
         e.preventDefault();
         void pickAndIngestFiles('new_tab');
@@ -3221,6 +3296,8 @@
 
     const onPaste = async (e: ClipboardEvent) => {
       if (!isTauri()) return;
+      // As with the keys: nothing goes into the document behind these windows
+      if (showSettingsModal || showUpdateModal || showPrintModal || showStampModal) return;
       const tag = (document.activeElement as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
@@ -3234,13 +3311,17 @@
         }
       }
 
+      // Once the copied page is gone (its tab was closed, say), its picture on the clipboard is what there is to paste
+      const source = snapshot.tabs.find((t) => t.id === copiedPageRef?.tabId);
+      const copied = source?.pages.some((p) => p.nodeId === copiedPageRef?.nodeId) ? copiedPageRef : null;
+
       // If the Windows clipboard still holds our own whole-page Ctrl+C (unchanged sequence number),
       // paste the lossless page node (preserving vector quality & all layers including mosaic!)
-      if (copiedPageRef && activeTab) {
+      if (copied && activeTab) {
         const curSeq = await api.getClipboardSequenceNumber().catch(() => 0);
-        if (curSeq !== 0 && curSeq === copiedPageRef.clipboardSeq) {
+        if (curSeq !== 0 && curSeq === copied.clipboardSeq) {
           const next = await api
-            .pasteCopiedPage(copiedPageRef.tabId, copiedPageRef.nodeId, activeTab.id, selectedPageIdx)
+            .pasteCopiedPage(copied.tabId, copied.nodeId, activeTab.id, selectedPageIdx)
             .catch((err) => {
               notify(String(err), true);
               return null;
@@ -3250,31 +3331,31 @@
         }
       }
 
-      if (files.length > 0) {
+      await runBusy('클립보드 자료 변환·페이지 추가 중...', async () => {
+        // Files copied in Explorer (CF_HDROP) come by their path. The web view may hand over a copy of them as well:
+        // `files` is for everything else, or they would be pasted twice
+        const fromExplorer = await api.pasteOsClipboardFiles('merge_end');
+        if (fromExplorer) {
+          applySnapshot(fromExplorer);
+          return;
+        }
+
         for (const file of files) {
-          const buf = await file.arrayBuffer();
-          const bytes = new Uint8Array(buf);
+          const bytes = new Uint8Array(await file.arrayBuffer());
           let binary = '';
           for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-          const b64 = btoa(binary);
-          const hint = file.name || `clipboard_${Date.now()}.png`;
-          const next = await runBusy('클립보드 자료 A4 변환·페이지 추가 중...', () =>
-            api.ingestClipboardBytes(b64, hint, 'merge_end'),
-          );
-          if (next) applySnapshot(next);
+          // Screenshots and copied pictures have no name of their own: the web view calls them all image.png
+          const name = file.name && file.name !== 'image.png' ? file.name : '붙여넣은 이미지.png';
+          applySnapshot(await api.ingestClipboardBytes(btoa(binary), name, 'merge_end'));
         }
-        return;
-      }
+        if (files.length > 0) return;
 
-      if (copiedPageRef && activeTab) {
-        const next = await api
-          .pasteCopiedPage(copiedPageRef.tabId, copiedPageRef.nodeId, activeTab.id, selectedPageIdx)
-          .catch((err) => {
-            notify(String(err), true);
-            return null;
-          });
-        if (next) applySnapshot(next);
-      }
+        if (copied && activeTab) {
+          applySnapshot(await api.pasteCopiedPage(copied.tabId, copied.nodeId, activeTab.id, selectedPageIdx));
+          return;
+        }
+        notify('붙여넣을 문서나 이미지가 클립보드에 없습니다.');
+      });
     };
 
     const onWheel = (e: WheelEvent) => {
@@ -3760,7 +3841,7 @@
 {/snippet}
 
 <div
-  class="h-screen w-screen flex flex-col overflow-hidden bg-white text-slate-900 ui-text"
+  class={`h-screen w-screen flex flex-col overflow-hidden bg-white text-slate-900 ui-text ${draggedTabId || pageDrag ? 'dragging' : ''}`}
   style={`--ui-icon-px: ${settings.toolbarIconPx}px; --ui-font-px: ${settings.uiFontPx}px;`}
 >
   <!-- ==================== 1. QUICK ACCESS TOOLBAR + MULTI-DOCUMENT TABS ==================== -->
@@ -3802,15 +3883,16 @@
       <button onclick={handleRedo} disabled={!snapshot.canRedo} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`다시 실행 (${settings.shortcuts.redo})`}>↷</button>
     </div>
 
-    <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+Tab cycle) -->
-    <div class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
+    <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+Tab cycle, drag to reorder) -->
+    <div bind:this={tabStripEl} class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
       {#each snapshot.tabs as tab, tabIdx (tab.id)}
         <div
-          class={`group flex items-center gap-1.5 px-2.5 py-0.5 min-h-[24px] rounded-t border cursor-pointer transition shrink-0 ${
+          class={`group flex items-center gap-1.5 px-2.5 py-0.5 min-h-[24px] rounded-t border cursor-pointer transition shrink-0 select-none ${
             activeTab?.id === tab.id
               ? 'bg-white border-ez-line border-b-white text-slate-900 font-semibold shadow-sm'
               : 'bg-slate-200/60 border-transparent text-slate-600 hover:bg-slate-200'
-          }`}
+          } ${draggedTabId === tab.id ? 'ring-2 ring-inset ring-ez-red/70' : ''}`}
+          onmousedown={(e) => onTabMouseDown(e, tab.id)}
           onclick={() => activateTab(tab.id)}
           onauxclick={(e) => {
             if (e.button === 1) {
@@ -3821,16 +3903,18 @@
           role="tab"
           tabindex="0"
           onkeydown={(e) => e.key === 'Enter' && activateTab(tab.id)}
-          title={`${tab.title}${tab.dirty && tab.pages.length > 0 ? ' (수정됨 · 저장 필요)' : ''} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
+          title={`${tab.title}${tab.dirty && tab.pages.length > 0 ? ' (수정됨 · 저장 필요)' : ''} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}끌어서 순서 변경 · 중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
         >
           <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.dirty && tab.pages.length > 0 ? 'bg-amber-500' : tab.siblingImageNav ? 'bg-emerald-500' : 'bg-ez-red'}`}></span>
           <span class="max-w-[175px] truncate">{tab.title}</span>
           {#if tab.dirty && tab.pages.length > 0}
             <span class="text-amber-600 font-black -ml-1" title="저장되지 않은 변경 사항 있음">*</span>
           {/if}
-          <span class="text-slate-400 tabular-nums">
-            {tab.siblingImageNav ? `${tab.siblingImageNav.currentIndex + 1}/${tab.siblingImageNav.totalCount}` : `${tab.pages.length}p`}
-          </span>
+          {#if tab.pages.length > 0}
+            <span class="text-slate-400 tabular-nums">
+              {tab.siblingImageNav ? `${tab.siblingImageNav.currentIndex + 1}/${tab.siblingImageNav.totalCount}` : `${tab.pages.length}p`}
+            </span>
+          {/if}
           <button
             class="w-4 h-4 rounded hover:bg-slate-300/70 flex items-center justify-center opacity-50 group-hover:opacity-100"
             title={`탭 닫기 (${settings.shortcuts.closeTab})`}
@@ -3842,9 +3926,9 @@
         </div>
       {/each}
       <button
-        onclick={() => pickAndIngestFiles('new_tab')}
+        onclick={openNewPage}
         class="qa-btn rounded hover:bg-slate-200/80 text-slate-500 hover:text-slate-900 flex items-center justify-center shrink-0"
-        title="새 탭으로 파일 열기"
+        title="새 페이지"
       >＋</button>
     </div>
 
@@ -4618,27 +4702,18 @@
                     >
                       <div
                         data-thumb-index={idx}
-                        draggable="true"
-                        ondragstart={(e) => onThumbDragStart(e, idx)}
-                        ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
-                        ondragleave={() => { if (dragOverIdx === idx) dragOverIdx = null; }}
-                        ondrop={(e) => onThumbDrop(e, idx)}
-                        onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+                        onmousedown={(e) => onThumbMouseDown(e, page)}
                         onclick={(e) => handleThumbnailClick(e, page, idx, viewMode === 'grid', true)}
                         oncontextmenu={(e) => handleThumbnailContextMenu(e, page, idx, true)}
                         role="button"
                         tabindex="0"
                         onkeydown={(e) => e.key === 'Enter' && jumpToPage(idx + 1)}
-                        title="클릭: 이동 · Ctrl+클릭: 개별 다중 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 메뉴"
+                        title="클릭: 이동 · 끌기: 순서 변경 · Ctrl+클릭: 개별 다중 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 메뉴"
                         class={`group w-full flex flex-col items-center py-1.5 px-2 rounded cursor-grab active:cursor-grabbing select-none transition ${
                           isSelected && effectiveSelectedNodeIds.length > 1
                             ? 'bg-ez-soft/85 ring-1 ring-ez-softBorder'
                             : ''
-                        } ${
-                          dragOverIdx === idx && draggingIdx !== null && draggingIdx !== idx
-                            ? idx < draggingIdx ? 'drag-insert-top' : 'drag-insert-bottom'
-                            : ''
-                        }`}
+                        } ${pageDrag?.nodeIds.has(page.nodeId) ? 'opacity-40' : ''}`}
                       >
                         <div class="relative">
                           <div
@@ -4678,7 +4753,6 @@
                               {#each evLayers as evLayer (evLayer.id)}
                                 <button
                                   type="button"
-                                  draggable="false"
                                   onmousedown={(e) => e.stopPropagation()}
                                   onclick={(e) => {
                                     e.stopPropagation();
@@ -4716,6 +4790,9 @@
                       {/if}
                     </div>
                   {/each}
+                  {#if pageDropPlace && !pageDrag?.inGrid}
+                    <div class="absolute inset-x-1 h-1 -translate-y-1/2 rounded-full bg-ez-red pointer-events-none" style={`top: ${pageDropPlace.top}px;`}></div>
+                  {/if}
                 </div>
 
                 <button
@@ -5062,7 +5139,25 @@
         class="flex-1 overflow-auto thin-scroll p-6 flex flex-col gap-5 relative"
       >
 
-        {#if !activeTab || activeTab.pages.length === 0}
+        {#if activeTab && activeTab.pages.length === 0}
+          <!-- A click on the page itself does nothing: files are asked for with the button only -->
+          <div class="m-auto h-full min-h-[360px] aspect-[210/297] shrink-0 bg-white a4-shadow p-6 flex flex-col items-center justify-center gap-5 text-center text-slate-500">
+            <div class="text-sm leading-relaxed">
+              <div class="text-base font-bold text-slate-800 mb-1.5">빈 페이지</div>
+              복사한 문서나 이미지를<br />
+              <kbd class="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-slate-700">Ctrl+V</kbd> 로 바로 붙여넣으세요
+            </div>
+            <button
+              onclick={() => pickAndIngestFiles('new_tab')}
+              class="px-4 py-2 rounded bg-ez-red hover:bg-ez-redHover text-white text-xs font-bold shadow-sm transition"
+              title={`파일 열기 (${settings.shortcuts.openFile})`}
+            >📂 파일 열기</button>
+            <div class="text-[11px] leading-relaxed text-slate-400">
+              PDF · HWP · HWPX · DOCX · 이미지<br />파일을 끌어다 놓아도 됩니다
+            </div>
+          </div>
+
+        {:else if !activeTab}
           <button
             onclick={() => pickAndIngestFiles('merge_end')}
             class="m-auto w-full max-w-xl rounded-xl border-2 border-dashed border-slate-500 hover:border-ez-red bg-white/[0.04] hover:bg-white/[0.08] p-12 text-center text-slate-200 transition flex flex-col items-center gap-3"
@@ -5083,9 +5178,9 @@
             <div class="flex items-center justify-between gap-2 px-3 py-1.5 rounded bg-white/10 text-xs text-slate-200">
               <span>
                 {#if effectiveSelectedNodeIds.length > 1}
-                  <strong class="text-amber-300">{formatSelectedPagesLabel(selectedPageIndices)}</strong> 선택됨 · 우클릭하여 이동·삭제
+                  <strong class="text-amber-300">{formatSelectedPagesLabel(selectedPageIndices)}</strong> 선택됨 · 끌어서 함께 이동 · 우클릭하여 이동·삭제
                 {:else}
-                  Ctrl+클릭: 여러 페이지 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 · 더블클릭: 페이지 열기
+                  끌기: 순서 변경 · Ctrl+클릭: 여러 페이지 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 · 더블클릭: 페이지 열기
                 {/if}
               </span>
               {#if effectiveSelectedNodeIds.length > 0}
@@ -5109,6 +5204,7 @@
               {/if}
             </div>
             <div
+              bind:this={gridEl}
               bind:clientWidth={gridWidthPx}
               class="relative"
               style={`height: ${stackTops[stackTops.length - 1] - STACK_GAP_PX}px;`}
@@ -5121,18 +5217,14 @@
                   {#each row.pages as { page: p, idx } (p.nodeId)}
                     {@const isSelected = effectiveSelectedNodeIds.includes(p.nodeId)}
                     <div
-                      draggable="true"
-                      ondragstart={(e) => onThumbDragStart(e, idx)}
-                      ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
-                      ondrop={(e) => onThumbDrop(e, idx)}
-                      onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+                      onmousedown={(e) => onThumbMouseDown(e, p, true)}
                       onclick={(e) => handleThumbnailClick(e, p, idx, true)}
                       ondblclick={() => jumpToPage(idx + 1)}
                       oncontextmenu={(e) => handleThumbnailContextMenu(e, p, idx)}
                       role="button"
                       tabindex="0"
                       onkeydown={(e) => { if (e.key === 'Enter') jumpToPage(idx + 1); }}
-                      class="flex flex-col items-center cursor-pointer group select-none"
+                      class={`flex flex-col items-center cursor-pointer group select-none ${pageDrag?.nodeIds.has(p.nodeId) ? 'opacity-40' : ''}`}
                     >
                       <div class={`relative w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${isSelected ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
                         {#if snapshot.capabilities.pdfiumAvailable && isTauri() && !isHiddenInTray}
@@ -5152,6 +5244,12 @@
                   {/each}
                 </div>
               {/each}
+              {#if pageDropPlace && pageDrag?.inGrid}
+                <div
+                  class="absolute w-1 -translate-x-1/2 rounded-full bg-ez-red pointer-events-none"
+                  style={`left: ${pageDropPlace.left}px; top: ${pageDropPlace.top}px; height: ${stackPageWidthPx * 1.414}px;`}
+                ></div>
+              {/if}
             </div>
           </div>
 
@@ -6186,4 +6284,22 @@
       </div>
     </div>
   </footer>
+
+  <!-- The page held with the mouse, with the number of pages that move along with it -->
+  {#if activeTab && pageDrag}
+    {@const held = activeTab.pages.find((p) => p.nodeId === pageDrag?.heldId)}
+    {#if held}
+      <div
+        class="fixed z-[80] w-16 bg-white border border-ez-red shadow-xl pointer-events-none"
+        style={`left: ${pageDragMouse.x + 14}px; top: ${pageDragMouse.y + 10}px; height: ${pageHeightPx(held, 64)}px;`}
+      >
+        {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
+          <img src={pageRenderUrl(activeTab.id, held.nodeId, 200, held.rotation, pageMosaicKey(held))} alt="" class="w-full h-full block" />
+        {/if}
+        {#if pageDrag.nodeIds.size > 1}
+          <span class="absolute -top-2.5 -right-2.5 min-w-5 h-5 px-1 rounded-full bg-ez-red text-white text-[11px] font-bold flex items-center justify-center shadow">{pageDrag.nodeIds.size}</span>
+        {/if}
+      </div>
+    {/if}
+  {/if}
 </div>

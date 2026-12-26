@@ -65,7 +65,9 @@ export const api = {
       mode,
     }),
 
+  newTab: () => invoke<WorkspaceSnapshot>('new_tab'),
   setActiveTab: (tabId: string) => invoke<void>('set_active_tab', { tabId }),
+  moveTab: (tabId: string, toIndex: number) => invoke<WorkspaceSnapshot>('move_tab', { tabId, toIndex }),
   closeTab: (tabId: string) => invoke<WorkspaceSnapshot>('close_tab', { tabId }),
   renameTab: (tabId: string, newTitle: string) =>
     invoke<WorkspaceSnapshot>('rename_tab', { tabId, newTitle }),
