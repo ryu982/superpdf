@@ -8,8 +8,9 @@
   import SettingsModal, { DEFAULT_SHORTCUTS, type AppSettings } from './lib/SettingsModal.svelte';
   import StampModal from './lib/StampModal.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
+  import { dragByMouse, edgeScrollSpeed } from './lib/dragging';
   import { PictureLoader } from './lib/pictures';
-  import { rowAt, rowsToMount, scrollToKeepRow } from './lib/windowing';
+  import { gapAt, rowAt, rowsToMount, scrollToKeepRow } from './lib/windowing';
   import type {
     BookmarkItem,
     CompressionPreset,
@@ -186,6 +187,7 @@
   let viewportHeightPx = $state(800);
   let viewportScrollTop = $state(0);
   let viewportEl = $state<HTMLDivElement | null>(null);
+  let gridEl = $state<HTMLDivElement | null>(null);
   let gridWidthPx = $state(1024);
   let navPaneScrollEl = $state<HTMLDivElement | null>(null);
   let navPaneHeightPx = $state(800);
@@ -226,14 +228,17 @@
   let dropZoneHover = $state<'page_panel' | 'merge' | 'new_tab'>('merge');
   let dropFileNames = $state<string[]>([]);
 
-  // Tab being moved along the strip: where it was pressed and where the mouse is, and its id once it is dragged
+  // Tab being dragged along the strip
   let tabStripEl = $state<HTMLDivElement | null>(null);
-  let tabPress: { id: string; startX: number; x: number } | null = null;
   let draggedTabId = $state<string | null>(null);
 
-  // Thumbnail drag-to-reorder, multi-page selection (Ctrl/Shift), right-click menu & move modal
-  let draggingIdx = $state<number | null>(null);
-  let dragOverIdx = $state<number | null>(null);
+  // Pages being dragged to another place, in the thumbnail list or the grid: the one held with the mouse and all that
+  // move with it, and where they go when let go, marked with a line (null where they would stay as they are)
+  let pageDrag = $state.raw<{ heldId: string; nodeIds: Set<string>; inGrid: boolean } | null>(null);
+  let pageDragMouse = $state.raw({ x: 0, y: 0 });
+  let pageDropPlace = $state.raw<{ before: number; left: number; top: number } | null>(null);
+
+  // Multi-page selection (Ctrl/Shift), right-click menu & move modal
   let copiedPageRef = $state<{ tabId: string; nodeId: string; clipboardSeq: number } | null>(null);
   let selectedPageNodeIds = $state<string[]>([]);
   let selectionAnchorIdx = $state<number | null>(null);
@@ -469,9 +474,10 @@
   const thumbLast = $derived(rowAt(thumbTops, navPaneScrollTop + 2 * navPaneHeightPx));
   const thumbRows = $derived.by(() => {
     const pages = activeTab?.pages ?? [];
-    return rowsToMount(thumbTops, thumbFirst, thumbLast, [selectedPageIdx, draggingIdx]).map(
-      (idx) => ({ page: pages[idx], idx }),
-    );
+    return rowsToMount(thumbTops, thumbFirst, thumbLast, [selectedPageIdx]).map((idx) => ({
+      page: pages[idx],
+      idx,
+    }));
   });
 
   // Continuous view and grid: all pages in one scroll area, `stackCols` pages to a row
@@ -508,9 +514,8 @@
   const stackLast = $derived(rowAt(stackTops, viewportScrollTop + 2 * viewportHeightPx));
   const stackRows = $derived.by(() => {
     const pages = activeTab?.pages ?? [];
-    const heldPageIdx = drawStart ? drawTargetPageIdx : draggingIdx;
-    const heldRow = heldPageIdx === null ? null : Math.floor(heldPageIdx / stackCols);
-    return rowsToMount(stackTops, stackFirst, stackLast, [heldRow]).map((row) => ({
+    const drawnRow = drawStart ? Math.floor(drawTargetPageIdx / stackCols) : null;
+    return rowsToMount(stackTops, stackFirst, stackLast, [drawnRow]).map((row) => ({
       top: stackTops[row],
       pages: pages
         .slice(row * stackCols, (row + 1) * stackCols)
@@ -1947,35 +1952,31 @@
     if (target) await activateTab(target.id);
   }
 
-  // Tabs follow the mouse by hand instead of with `draggable`: on Windows the window takes every drag for files from
-  // Explorer (`dragDropEnabled`) and tells the page nothing about it
   function onTabMouseDown(e: MouseEvent, tabId: string) {
     if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
-    tabPress = { id: tabId, startX: e.clientX, x: e.clientX };
-  }
-
-  function onTabMouseMove(e: MouseEvent) {
-    if (!tabPress) return;
-    if (!(e.buttons & 1)) {
-      void dropTab(); // Let go where the page did not hear of it
-      return;
-    }
-    tabPress.x = e.clientX;
-    // The mouse is seldom perfectly still in a click
-    if (draggedTabId || Math.abs(tabPress.x - tabPress.startX) < 6) return;
-    draggedTabId = tabPress.id;
-    requestAnimationFrame(followTabDrag);
-  }
-
-  function followTabDrag(now: number, before = now) {
-    if (!tabPress || !tabStripEl) return;
-    // Held at an end of the strip, the tab goes on to where the other tabs are out of view
-    const strip = tabStripEl.getBoundingClientRect();
-    const scrollPx = (now - before) * 0.6;
-    if (tabPress.x < strip.left + 24) tabStripEl.scrollLeft -= scrollPx;
-    else if (tabPress.x > strip.right - 24) tabStripEl.scrollLeft += scrollPx;
-    placeDraggedTab(tabPress.x);
-    requestAnimationFrame((next) => followTabDrag(next, now));
+    dragByMouse(e, {
+      start: () => (draggedTabId = tabId),
+      follow: (x, _y, elapsedMs) => {
+        if (!tabStripEl) return;
+        // Held at an end of the strip, the tab goes on to where the other tabs are out of view
+        const strip = tabStripEl.getBoundingClientRect();
+        tabStripEl.scrollLeft += edgeScrollSpeed(x, strip.left, strip.right) * elapsedMs;
+        placeDraggedTab(x);
+      },
+      end: async (how) => {
+        draggedTabId = null;
+        const to = snapshot.tabs.findIndex((t) => t.id === tabId);
+        if (to < 0) return; // Closed meanwhile
+        const next =
+          how === 'cancelled'
+            ? null
+            : await api.moveTab(tabId, to).catch((err) => {
+                notify(String(err), true);
+                return null;
+              });
+        applySnapshot(next ?? { ...(await api.getSnapshot()), lastStatus: null });
+      },
+    });
   }
 
   /** Puts the dragged tab behind the tabs whose middle is left of the mouse. */
@@ -1990,22 +1991,6 @@
     const moved = tabs.filter((_, i) => i !== from);
     moved.splice(to, 0, tabs[from]);
     snapshot = { ...snapshot, tabs: moved };
-  }
-
-  async function dropTab() {
-    const press = tabPress;
-    tabPress = null;
-    if (!press || !draggedTabId) return;
-    placeDraggedTab(press.x);
-    // Not at once: the click that comes with letting go must not switch to the tab
-    setTimeout(() => (draggedTabId = null));
-    const to = snapshot.tabs.findIndex((t) => t.id === press.id);
-    if (to < 0) return; // Closed meanwhile
-    const next = await api.moveTab(press.id, to).catch((e) => {
-      notify(String(e), true);
-      return api.getSnapshot();
-    });
-    applySnapshot(next);
   }
 
   async function setActivePageRole(role: PageRole) {
@@ -2471,7 +2456,7 @@
     }
   }
 
-  async function movePagesToTargetIndex(nodeIds: string[], targetIndex: number) {
+  async function movePagesToTargetIndex(nodeIds: string[], targetIndex: number, fromLeftPane = false) {
     if (!activeTab || nodeIds.length === 0) return;
     pageContextMenu = null;
     const next = await api.movePages(activeTab.id, nodeIds, targetIndex).catch((err) => {
@@ -2479,6 +2464,7 @@
       return null;
     });
     if (next) {
+      if (fromLeftPane) markLeftPaneInteraction();
       applySnapshot(next);
       const updatedTab = next.tabs.find((t) => t.id === activeTab.id);
       if (updatedTab) {
@@ -2657,51 +2643,95 @@
 
   async function handleUndo() {
     if (!snapshot.canUndo) return;
-    applySnapshot(await api.undo());
+    applyHistoryStep(await api.undo());
   }
 
   async function handleRedo() {
     if (!snapshot.canRedo) return;
-    applySnapshot(await api.redo());
+    applyHistoryStep(await api.redo());
   }
 
-  // Thumbnail drag reorder
-  function onThumbDragStart(e: DragEvent, idx: number) {
-    draggingIdx = idx;
-    if (e.dataTransfer) {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', String(idx));
-    }
+  /** The selected page stays the current one when undoing or redoing a move puts it elsewhere. */
+  function applyHistoryStep(next: WorkspaceSnapshot) {
+    const tabId = activeTab?.id;
+    const nodeId = activePage?.nodeId ?? '';
+    applySnapshot(next);
+    if (!activeTab || activeTab.id !== tabId || !selectedPageNodeIds.includes(nodeId)) return;
+    const idx = activeTab.pages.findIndex((p) => p.nodeId === nodeId);
+    if (idx < 0 || idx === selectedPageIdx) return;
+    selectedPageIdx = idx;
+    selectionAnchorIdx = idx;
+    if (continuousShown) void scrollToPageInContinuous(idx);
   }
 
-  async function onThumbDrop(e: DragEvent, targetIdx: number) {
-    e.preventDefault();
-    const from = draggingIdx;
-    draggingIdx = null;
-    dragOverIdx = null;
-    if (from === null || from === targetIdx || !activeTab) return;
+  // Dragging pages to another place, in the thumbnail list or the grid
+  function onThumbMouseDown(e: MouseEvent, page: PageNode, inGrid = false) {
+    if (e.shiftKey) e.preventDefault();
+    if (e.button !== 0 || !activeTab || (e.target as HTMLElement).closest('button')) return;
+    const tabId = activeTab.id;
+    const selected = effectiveSelectedNodeIds;
+    const nodeIds = new Set(selected.includes(page.nodeId) ? selected : [page.nodeId]);
+    dragByMouse(e, {
+      start: () => (pageDrag = { heldId: page.nodeId, nodeIds, inGrid }),
+      follow: (x, y, elapsedMs) => {
+        pageDragMouse = { x, y };
+        const place = inGrid ? gridPlaceAt(x, y, elapsedMs) : thumbPlaceAt(x, y, elapsedMs);
+        // Nowhere to go when another tab came to the front or the pages would stay as they are
+        const at = (activeTab?.pages ?? []).flatMap((p, i) => (nodeIds.has(p.nodeId) ? [i] : []));
+        const [first, last] = [at[0], at[at.length - 1]];
+        const stays = last - first === at.length - 1 && place && place.before >= first && place.before <= last + 1;
+        pageDropPlace = activeTab?.id === tabId && at.length > 0 && !stays ? place : null;
+      },
+      end: (how) => {
+        const place = pageDropPlace;
+        pageDrag = null;
+        pageDropPlace = null;
+        if (how === 'dropped' && place) void dropPages([...nodeIds], place.before, !inGrid);
+      },
+    });
+  }
 
-    const draggedPage = activeTab.pages[from];
-    if (
-      draggedPage &&
-      effectiveSelectedNodeIds.length > 1 &&
-      effectiveSelectedNodeIds.includes(draggedPage.nodeId)
-    ) {
-      const targetIndex = from < targetIdx ? targetIdx + 1 : targetIdx;
-      await movePagesToTargetIndex(effectiveSelectedNodeIds, targetIndex);
+  function thumbPlaceAt(x: number, y: number, elapsedMs: number) {
+    if (!navPaneScrollEl || !thumbListEl) return null;
+    const pane = navPaneScrollEl.getBoundingClientRect();
+    navPaneScrollEl.scrollTop += edgeScrollSpeed(y, pane.top, pane.bottom) * elapsedMs;
+    // Taken out of the list, the pages stay where they are
+    if (x > pane.right + 60) return null;
+    const half = THUMB_BELOW_PX / 2;
+    const before = gapAt(thumbTops, y - thumbListEl.getBoundingClientRect().top + half);
+    const end = thumbTops[thumbTops.length - 1] - THUMB_BELOW_PX;
+    return { before, left: 0, top: Math.max(-3, Math.min(end + 3, thumbTops[before] - half)) };
+  }
+
+  function gridPlaceAt(x: number, y: number, elapsedMs: number) {
+    if (!viewportEl || !gridEl || !activeTab) return null;
+    const view = viewportEl.getBoundingClientRect();
+    viewportEl.scrollTop += edgeScrollSpeed(y, view.top, view.bottom) * elapsedMs;
+    const grid = gridEl.getBoundingClientRect();
+    const colPx = stackPageWidthPx + STACK_GAP_PX;
+    const row = rowAt(stackTops, y - grid.top);
+    const col = Math.max(0, Math.min(stackCols, Math.round((x - grid.left + STACK_GAP_PX / 2) / colPx)));
+    const before = Math.min(activeTab.pages.length, row * stackCols + col);
+    return { before, left: (before - row * stackCols) * colPx - STACK_GAP_PX / 2, top: stackTops[row] };
+  }
+
+  async function dropPages(nodeIds: string[], before: number, fromLeftPane: boolean) {
+    if (!activeTab) return;
+    if (nodeIds.length > 1) {
+      await movePagesToTargetIndex(nodeIds, before, fromLeftPane);
       return;
     }
-
+    const from = activeTab.pages.findIndex((p) => p.nodeId === nodeIds[0]);
+    const targetIdx = before > from ? before - 1 : before;
     const next = await api.reorderPage(activeTab.id, from, targetIdx).catch((err) => {
       notify(String(err), true);
       return null;
     });
     if (next) {
+      if (fromLeftPane) markLeftPaneInteraction();
       selectedPageIdx = targetIdx;
-      if (draggedPage) {
-        selectedPageNodeIds = [draggedPage.nodeId];
-        selectionAnchorIdx = targetIdx;
-      }
+      selectedPageNodeIds = nodeIds;
+      selectionAnchorIdx = targetIdx;
       applySnapshot(next);
       if (continuousShown) void scrollToPageInContinuous(targetIdx);
     }
@@ -3419,13 +3449,11 @@
     };
 
     const onWindowMouseMove = (e: MouseEvent) => {
-      onTabMouseMove(e);
       if (!drawStart || !drawTargetEl) return;
       drawCurrent = toNormalizedCoords(e, drawTargetEl);
     };
 
     const onWindowMouseUp = () => {
-      void dropTab();
       if (!drawStart) return;
       void finishActiveDraw();
     };
@@ -3813,7 +3841,7 @@
 {/snippet}
 
 <div
-  class="h-screen w-screen flex flex-col overflow-hidden bg-white text-slate-900 ui-text"
+  class={`h-screen w-screen flex flex-col overflow-hidden bg-white text-slate-900 ui-text ${draggedTabId || pageDrag ? 'dragging' : ''}`}
   style={`--ui-icon-px: ${settings.toolbarIconPx}px; --ui-font-px: ${settings.uiFontPx}px;`}
 >
   <!-- ==================== 1. QUICK ACCESS TOOLBAR + MULTI-DOCUMENT TABS ==================== -->
@@ -3859,15 +3887,13 @@
     <div bind:this={tabStripEl} class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
       {#each snapshot.tabs as tab, tabIdx (tab.id)}
         <div
-          class={`group flex items-center gap-1.5 px-2.5 py-0.5 min-h-[24px] rounded-t border transition shrink-0 select-none ${
-            draggedTabId ? 'cursor-grabbing' : 'cursor-pointer'
-          } ${
+          class={`group flex items-center gap-1.5 px-2.5 py-0.5 min-h-[24px] rounded-t border cursor-pointer transition shrink-0 select-none ${
             activeTab?.id === tab.id
               ? 'bg-white border-ez-line border-b-white text-slate-900 font-semibold shadow-sm'
               : 'bg-slate-200/60 border-transparent text-slate-600 hover:bg-slate-200'
           } ${draggedTabId === tab.id ? 'ring-2 ring-inset ring-ez-red/70' : ''}`}
           onmousedown={(e) => onTabMouseDown(e, tab.id)}
-          onclick={() => { if (!draggedTabId) void activateTab(tab.id); }}
+          onclick={() => activateTab(tab.id)}
           onauxclick={(e) => {
             if (e.button === 1) {
               e.preventDefault();
@@ -4676,27 +4702,18 @@
                     >
                       <div
                         data-thumb-index={idx}
-                        draggable="true"
-                        ondragstart={(e) => onThumbDragStart(e, idx)}
-                        ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
-                        ondragleave={() => { if (dragOverIdx === idx) dragOverIdx = null; }}
-                        ondrop={(e) => onThumbDrop(e, idx)}
-                        onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+                        onmousedown={(e) => onThumbMouseDown(e, page)}
                         onclick={(e) => handleThumbnailClick(e, page, idx, viewMode === 'grid', true)}
                         oncontextmenu={(e) => handleThumbnailContextMenu(e, page, idx, true)}
                         role="button"
                         tabindex="0"
                         onkeydown={(e) => e.key === 'Enter' && jumpToPage(idx + 1)}
-                        title="클릭: 이동 · Ctrl+클릭: 개별 다중 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 메뉴"
+                        title="클릭: 이동 · 끌기: 순서 변경 · Ctrl+클릭: 개별 다중 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 메뉴"
                         class={`group w-full flex flex-col items-center py-1.5 px-2 rounded cursor-grab active:cursor-grabbing select-none transition ${
                           isSelected && effectiveSelectedNodeIds.length > 1
                             ? 'bg-ez-soft/85 ring-1 ring-ez-softBorder'
                             : ''
-                        } ${
-                          dragOverIdx === idx && draggingIdx !== null && draggingIdx !== idx
-                            ? idx < draggingIdx ? 'drag-insert-top' : 'drag-insert-bottom'
-                            : ''
-                        }`}
+                        } ${pageDrag?.nodeIds.has(page.nodeId) ? 'opacity-40' : ''}`}
                       >
                         <div class="relative">
                           <div
@@ -4736,7 +4753,6 @@
                               {#each evLayers as evLayer (evLayer.id)}
                                 <button
                                   type="button"
-                                  draggable="false"
                                   onmousedown={(e) => e.stopPropagation()}
                                   onclick={(e) => {
                                     e.stopPropagation();
@@ -4774,6 +4790,9 @@
                       {/if}
                     </div>
                   {/each}
+                  {#if pageDropPlace && !pageDrag?.inGrid}
+                    <div class="absolute inset-x-1 h-1 -translate-y-1/2 rounded-full bg-ez-red pointer-events-none" style={`top: ${pageDropPlace.top}px;`}></div>
+                  {/if}
                 </div>
 
                 <button
@@ -5159,9 +5178,9 @@
             <div class="flex items-center justify-between gap-2 px-3 py-1.5 rounded bg-white/10 text-xs text-slate-200">
               <span>
                 {#if effectiveSelectedNodeIds.length > 1}
-                  <strong class="text-amber-300">{formatSelectedPagesLabel(selectedPageIndices)}</strong> 선택됨 · 우클릭하여 이동·삭제
+                  <strong class="text-amber-300">{formatSelectedPagesLabel(selectedPageIndices)}</strong> 선택됨 · 끌어서 함께 이동 · 우클릭하여 이동·삭제
                 {:else}
-                  Ctrl+클릭: 여러 페이지 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 · 더블클릭: 페이지 열기
+                  끌기: 순서 변경 · Ctrl+클릭: 여러 페이지 선택 · Shift+클릭: 연속 선택 · 우클릭: 이동/삭제 · 더블클릭: 페이지 열기
                 {/if}
               </span>
               {#if effectiveSelectedNodeIds.length > 0}
@@ -5185,6 +5204,7 @@
               {/if}
             </div>
             <div
+              bind:this={gridEl}
               bind:clientWidth={gridWidthPx}
               class="relative"
               style={`height: ${stackTops[stackTops.length - 1] - STACK_GAP_PX}px;`}
@@ -5197,18 +5217,14 @@
                   {#each row.pages as { page: p, idx } (p.nodeId)}
                     {@const isSelected = effectiveSelectedNodeIds.includes(p.nodeId)}
                     <div
-                      draggable="true"
-                      ondragstart={(e) => onThumbDragStart(e, idx)}
-                      ondragover={(e) => { e.preventDefault(); dragOverIdx = idx; }}
-                      ondrop={(e) => onThumbDrop(e, idx)}
-                      onmousedown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+                      onmousedown={(e) => onThumbMouseDown(e, p, true)}
                       onclick={(e) => handleThumbnailClick(e, p, idx, true)}
                       ondblclick={() => jumpToPage(idx + 1)}
                       oncontextmenu={(e) => handleThumbnailContextMenu(e, p, idx)}
                       role="button"
                       tabindex="0"
                       onkeydown={(e) => { if (e.key === 'Enter') jumpToPage(idx + 1); }}
-                      class="flex flex-col items-center cursor-pointer group select-none"
+                      class={`flex flex-col items-center cursor-pointer group select-none ${pageDrag?.nodeIds.has(p.nodeId) ? 'opacity-40' : ''}`}
                     >
                       <div class={`relative w-full bg-white aspect-[1/1.414] overflow-hidden shadow-lg transition ${isSelected ? 'ring-2 ring-ez-red' : 'hover:ring-2 hover:ring-white/40'}`}>
                         {#if snapshot.capabilities.pdfiumAvailable && isTauri() && !isHiddenInTray}
@@ -5228,6 +5244,12 @@
                   {/each}
                 </div>
               {/each}
+              {#if pageDropPlace && pageDrag?.inGrid}
+                <div
+                  class="absolute w-1 -translate-x-1/2 rounded-full bg-ez-red pointer-events-none"
+                  style={`left: ${pageDropPlace.left}px; top: ${pageDropPlace.top}px; height: ${stackPageWidthPx * 1.414}px;`}
+                ></div>
+              {/if}
             </div>
           </div>
 
@@ -6262,4 +6284,22 @@
       </div>
     </div>
   </footer>
+
+  <!-- The page held with the mouse, with the number of pages that move along with it -->
+  {#if activeTab && pageDrag}
+    {@const held = activeTab.pages.find((p) => p.nodeId === pageDrag?.heldId)}
+    {#if held}
+      <div
+        class="fixed z-[80] w-16 bg-white border border-ez-red shadow-xl pointer-events-none"
+        style={`left: ${pageDragMouse.x + 14}px; top: ${pageDragMouse.y + 10}px; height: ${pageHeightPx(held, 64)}px;`}
+      >
+        {#if snapshot.capabilities.pdfiumAvailable && isTauri()}
+          <img src={pageRenderUrl(activeTab.id, held.nodeId, 200, held.rotation, pageMosaicKey(held))} alt="" class="w-full h-full block" />
+        {/if}
+        {#if pageDrag.nodeIds.size > 1}
+          <span class="absolute -top-2.5 -right-2.5 min-w-5 h-5 px-1 rounded-full bg-ez-red text-white text-[11px] font-bold flex items-center justify-center shadow">{pageDrag.nodeIds.size}</span>
+        {/if}
+      </div>
+    {/if}
+  {/if}
 </div>

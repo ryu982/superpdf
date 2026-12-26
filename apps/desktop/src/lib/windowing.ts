@@ -14,9 +14,15 @@ export function rowAt(tops: number[], y: number): number {
   return lo;
 }
 
+/** The place between two rows that `y` is nearest to, as the index of the row after it. */
+export function gapAt(tops: number[], y: number): number {
+  const row = rowAt(tops, y);
+  return y < (tops[row] + tops[row + 1]) / 2 ? row : row + 1;
+}
+
 /**
  * Rows `first` to `last`, plus the `keep` rows wherever they are: a row that holds the keyboard focus or is
- * being dragged must stay in the document.
+ * being drawn on must stay in the document.
  */
 export function rowsToMount(
   tops: number[],

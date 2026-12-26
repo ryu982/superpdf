@@ -1190,7 +1190,7 @@ impl WorkspaceSession {
             .collect();
         tab.dirty = true;
         self.last_status = Some(format!(
-            "{moved_count}페이지를 {insert_pos_1based}번 위치로 이동했습니다."
+            "{moved_count}개 페이지를 {insert_pos_1based}번 위치로 이동했습니다."
         ));
         Ok(self.snapshot())
     }

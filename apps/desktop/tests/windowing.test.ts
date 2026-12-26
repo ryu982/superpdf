@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { rowAt, rowsToMount, scrollToKeepRow } from '../src/lib/windowing.ts';
+import { gapAt, rowAt, rowsToMount, scrollToKeepRow } from '../src/lib/windowing.ts';
 
 test('only the rows near the visible part are mounted', () => {
   const tops = [0, 100, 250, 300, 400]; // four rows of different heights
@@ -10,11 +10,16 @@ test('only the rows near the visible part are mounted', () => {
   assert.equal(rowAt(tops, 9999), 3);
   assert.deepEqual(rowsToMount(tops, 1, 2), [1, 2]);
 
-  // The focused or dragged row stays; an index past the end is ignored
+  // The focused row stays; an index past the end is ignored
   assert.deepEqual(rowsToMount(tops, 1, 2, [3, null, 0, 7]), [0, 1, 2, 3]);
 
   // A tab without pages
   assert.deepEqual(rowsToMount([0], rowAt([0], 0), rowAt([0], 500)), []);
+});
+
+test('dragged pages go to the nearest place between two others', () => {
+  const tops = [0, 100, 250, 300, 400];
+  assert.deepEqual([-50, 49, 50, 174, 175, 9999].map((y) => gapAt(tops, y)), [0, 0, 1, 1, 2, 4]);
 });
 
 test('the page being read keeps its place when the pages change size', () => {
