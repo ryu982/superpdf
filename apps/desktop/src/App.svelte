@@ -155,7 +155,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.4.0');
+  let appVersion = $state('0.4.1');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -183,7 +183,6 @@
   const MAX_TOOLBAR_ICON_PX = 36;
   let zoomPct = $state(100);
   let windowWidthPx = $state(1360);
-  let viewportWidthPx = $state(1040);
   let viewportHeightPx = $state(800);
   let viewportScrollTop = $state(0);
   let viewportEl = $state<HTMLDivElement | null>(null);
@@ -370,13 +369,11 @@
     Boolean(activeTab?.siblingImageNav && activeTab.pages.length === 1),
   );
 
+  function hasImageInfo(tab: DocumentTab, page: PageNode): boolean {
+    return page.sourceFormat === 'IMAGE' && Boolean(tab.siblingImageNav || tab.pages.length === 1);
+  }
   const showImageInfoEligible = $derived(
-    Boolean(
-      activeTab &&
-        activePage &&
-        activePage.sourceFormat === 'IMAGE' &&
-        (activeTab.siblingImageNav || activeTab.pages.length === 1),
-    ),
+    Boolean(activeTab && activePage && hasImageInfo(activeTab, activePage)),
   );
 
   const briefCount = $derived(
@@ -395,18 +392,20 @@
     registeredStamps.find((s) => s.id === selectedStampId) ?? registeredStamps[0] ?? null,
   );
 
-  // Responsive fit-to-width sizing for 1-page, 2-page, and 3-page layouts
-  // Accounts for viewport horizontal padding (48px), scrollbar (7px), and ring safety margin (5px).
-  const innerViewportWidthPx = $derived(Math.max(200, viewportWidthPx - 60));
-  const singlePageWidthPx = $derived(
-    Math.max(180, Math.floor(innerViewportWidthPx * (zoomPct / 100))),
-  );
-  const twoPageWidthPx = $derived(
-    Math.max(140, Math.floor(((innerViewportWidthPx - 16) / 2) * (zoomPct / 100))),
-  );
-  const threePageWidthPx = $derived(
-    Math.max(100, Math.floor(((innerViewportWidthPx - 24) / 3) * (zoomPct / 100))),
-  );
+  // As wide as the panes beside the pages are drawn
+  const NAV_PANE_PX = 252;
+  const INFO_PANE_PX = 320;
+
+  /** Fits 1, 2 or 3 pages to a row into what the side panes leave of the window. Worked out rather than measured: photos
+      have a pane more, so on the way to or from one every page would be asked for at two widths. */
+  function fittedPageWidthPx(tab: DocumentTab, page: PageNode): number {
+    const panes =
+      (showNavPane ? NAV_PANE_PX : 0) + (showImageInfoPane && hasImageInfo(tab, page) ? INFO_PANE_PX : 0);
+    // Accounts for viewport horizontal padding (48px), scrollbar (7px), and ring safety margin (5px).
+    const inner = Math.max(200, windowWidthPx - panes - 60);
+    const [gaps, least] = pagesPerSpread === 3 ? [24, 100] : pagesPerSpread === 2 ? [16, 140] : [0, 180];
+    return Math.max(least, Math.floor(((inner - gaps) / pagesPerSpread) * (zoomPct / 100)));
+  }
 
   function computeRenderWidthPx(displayWidthPx: number): number {
     const raw = Math.max(displayWidthPx * 1.35, 800);
@@ -490,11 +489,9 @@
   const stackPageWidthPx = $derived(
     viewMode === 'grid'
       ? (gridWidthPx - STACK_GAP_PX * (stackCols - 1)) / stackCols
-      : viewMode === 'three_page'
-        ? threePageWidthPx
-        : viewMode === 'two_page'
-          ? twoPageWidthPx
-          : singlePageWidthPx,
+      : activeTab && activePage
+        ? fittedPageWidthPx(activeTab, activePage)
+        : 0,
   );
   const stackTops = $derived.by(() => {
     const pages = activeTab?.pages ?? [];
@@ -533,41 +530,46 @@
     );
   }
 
-  const pagePictures = new PictureLoader(2);
-  const thumbPictures = new PictureLoader(4, true);
+  // Compressed, the pages kept take about 100 MB if all are scans, and far less if they are text
+  const pagePictures = new PictureLoader(2, 400e6);
+  const thumbPictures = new PictureLoader(4, 25e6, true);
+  const MAX_ROWS_AHEAD = 12;
   let aheadTimer: ReturnType<typeof setTimeout> | undefined;
-  let aheadImages: HTMLImageElement[] = [];
+  let aheadRun = 0;
 
-  /** Once the pages and thumbnails on screen are in, fetches what may be opened next (the following pages, then the
-      first ones of the tabs on either side) so that a page turn or tab switch shows at once. */
+  /** Once the pages and thumbnails on screen are in, fetches what may be opened next (the following pages, then those
+      the other tabs were left at, from the nearest tab on, right before left) so that it shows at once. */
   function fetchAhead() {
     clearTimeout(aheadTimer);
+    const run = ++aheadRun;
     aheadTimer = setTimeout(async () => {
       if (!activeTab || viewMode === 'grid' || isHiddenInTray) return;
       const at = snapshot.tabs.indexOf(activeTab);
-      const nextSpread = currentSpreadStart + pagesPerSpread;
-      const urls = [
-        { tab: activeTab, from: nextSpread },
-        { tab: snapshot.tabs[at + 1], from: 0 },
-        { tab: snapshot.tabs[at - 1], from: 0 },
-      ].flatMap(({ tab, from }) =>
-        (tab?.pages.slice(from, from + pagesPerSpread) ?? []).map((page) =>
-          pageImageUrl(tab.id, page, stackPageWidthPx),
-        ),
-      );
-      const images: HTMLImageElement[] = [];
-      aheadImages = images;
+      const urls = snapshot.tabs
+        .map((tab, i) => ({ tab, away: Math.abs(i - at) }))
+        .reverse()
+        .sort((a, b) => a.away - b.away)
+        .flatMap(({ tab, away }) => {
+          const idx = away ? pageIdxLeft(tab) : selectedPageIdx + pagesPerSpread;
+          const from = idx - (idx % pagesPerSpread);
+          if (from >= tab.pages.length) return [];
+          const widthPx = fittedPageWidthPx(tab, tab.pages[from]);
+          // Other tabs: the rows that fill the view, and one more where the reader may have stopped between two
+          const rows = away
+            ? Math.ceil(viewportHeightPx / pageHeightPx(tab.pages[from], widthPx)) +
+              (placesLeft.has(tab.id) ? 1 : 0)
+            : 1;
+          return tab.pages
+            .slice(from, from + rows * pagesPerSpread)
+            .map((page) => pageImageUrl(tab.id, page, widthPx));
+        })
+        .slice(0, MAX_ROWS_AHEAD * pagesPerSpread);
       // One at a time: whatever the reader does next waits for one page at most
       for (const url of urls) {
         // Also after the first one: the reader may have moved on to another tab meanwhile
         if (thumbPictures.busy) return fetchAhead();
-        const img = new Image();
-        images.push(img);
-        await new Promise((done) => {
-          img.onload = img.onerror = done;
-          img.src = url;
-        });
-        if (aheadImages !== images) return;
+        await pagePictures.keep(url);
+        if (aheadRun !== run) return;
       }
     }, 100);
   }
@@ -890,24 +892,68 @@
     }, 3600);
   }
 
+  /** Where the reader left a tab: the page, and how far its top edge was above that of the view. */
+  interface PlaceInTab {
+    nodeId: string;
+    idx: number;
+    scrolledBy: number;
+    widthPx: number;
+    grid: boolean;
+  }
+  const placesLeft = new Map<string, PlaceInTab>();
+
+  /** Where the row of a page starts in the scroll area. Screen by screen it is the only row there. */
+  function rowStart(idx: number): number {
+    const allRows = continuousShown || viewMode === 'grid';
+    return VIEWPORT_PAD_PX + (allRows ? stackTops[Math.floor(idx / stackCols)] : 0);
+  }
+
+  function rememberPlace() {
+    if (!activeTab || !activePage) return;
+    placesLeft.set(activeTab.id, {
+      nodeId: activePage.nodeId,
+      idx: selectedPageIdx,
+      scrolledBy: viewportScrollTop - rowStart(selectedPageIdx),
+      widthPx: stackPageWidthPx,
+      grid: viewMode === 'grid',
+    });
+  }
+
+  /** The page a tab was left at, wherever it is now. Pages of a file saved anew by another program are all new. */
+  function pageIdxLeft(tab: DocumentTab): number {
+    const place = placesLeft.get(tab.id);
+    if (!place) return 0;
+    const idx = tab.pages.findIndex((p) => p.nodeId === place.nodeId);
+    return idx >= 0 ? idx : Math.max(0, Math.min(place.idx, tab.pages.length - 1));
+  }
+
+  /** Goes to where the reader left the tab now in view, or to the start of one not seen before. */
+  function returnToPlace() {
+    const place = activeTab && placesLeft.get(activeTab.id);
+    selectedPageIdx = activeTab ? pageIdxLeft(activeTab) : 0;
+    let top = 0;
+    if (place) {
+      // Pages may be larger or smaller by now, or shown in the grid instead
+      const scale = stackPageWidthPx / place.widthPx;
+      const by = place.grid !== (viewMode === 'grid') ? -20 : place.scrolledBy;
+      top = Math.max(0, Math.round(rowStart(selectedPageIdx) + (by > 0 ? by * scale : by)));
+    }
+    viewportScrollTop = stackScrollTo = top;
+    navPaneScrollTop = Math.max(0, thumbTops[selectedPageIdx] - navPaneHeightPx / 2);
+  }
+
   function applySnapshot(next: WorkspaceSnapshot, customToast?: string) {
     const prevTabId = snapshot.activeTabId;
     if (switchingToTabId && next.tabs.some((t) => t.id === switchingToTabId)) {
       next = { ...next, activeTabId: switchingToTabId };
     }
-    snapshot = next;
-    const tab = snapshot.tabs.find((t) => t.id === snapshot.activeTabId) ?? snapshot.tabs[0];
-    if (tab && tab.pages.length > 0) {
-      if (next.activeTabId !== prevTabId) {
-        selectedPageIdx = 0;
-        navPaneScrollTop = 0;
-        viewportScrollTop = 0;
-        void resetPagedViewportScroll();
-      } else {
-        selectedPageIdx = Math.min(selectedPageIdx, tab.pages.length - 1);
-      }
+    if (next.activeTabId !== prevTabId) {
+      rememberPlace();
+      snapshot = next;
+      returnToPlace();
     } else {
-      selectedPageIdx = 0;
+      snapshot = next;
+      selectedPageIdx = Math.max(0, Math.min(selectedPageIdx, (activeTab?.pages.length ?? 0) - 1));
     }
     if (customToast) {
       notify(customToast);
@@ -1745,7 +1791,9 @@
   }
 
   function clearTransientMemoryState() {
-    aheadImages = [];
+    aheadRun++;
+    pagePictures.forgetKept();
+    thumbPictures.forgetKept();
     searchHits = [];
     piiMatches = [];
     bookmarks = [];
@@ -3145,6 +3193,13 @@
         return;
       }
 
+      // Before the numbers: with NumLock off, PgUp and PgDn on the number pad share their keys with 9 and 3
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'PageUp' || e.key === 'PageDown')) {
+        e.preventDefault();
+        void cycleTab(e.key === 'PageUp' ? -1 : 1);
+        return;
+      }
+
       const tabShortcutIdx = resolveCtrlTabIndex(e);
       if (tabShortcutIdx !== null) {
         e.preventDefault();
@@ -3883,11 +3938,11 @@
       <button onclick={handleRedo} disabled={!snapshot.canRedo} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`다시 실행 (${settings.shortcuts.redo})`}>↷</button>
     </div>
 
-    <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+Tab cycle, drag to reorder) -->
+    <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+PgUp/PgDn left/right, Ctrl+Tab cycle, drag to reorder) -->
     <div bind:this={tabStripEl} class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
       {#each snapshot.tabs as tab, tabIdx (tab.id)}
         <div
-          class={`group flex items-center gap-1.5 px-2.5 py-0.5 min-h-[24px] rounded-t border cursor-pointer transition shrink-0 select-none ${
+          class={`group flex items-center gap-1.5 px-2.5 py-0.5 min-h-[24px] rounded-t border cursor-pointer shrink-0 select-none ${
             activeTab?.id === tab.id
               ? 'bg-white border-ez-line border-b-white text-slate-900 font-semibold shadow-sm'
               : 'bg-slate-200/60 border-transparent text-slate-600 hover:bg-slate-200'
@@ -4959,7 +5014,7 @@
     {/if}
 
     <!-- Main Expansive Dark Charcoal Document Canvas (#2B2D30) -->
-    <main class="flex-1 bg-ez-canvas relative flex flex-col min-w-0 overflow-hidden" bind:clientWidth={viewportWidthPx}>
+    <main class="flex-1 bg-ez-canvas relative flex flex-col min-w-0 overflow-hidden">
       {#if cursorTool !== 'hand' && activePage}
         <div class="min-h-[30px] px-4 py-1 bg-[#202225] border-b border-white/10 text-[11px] text-slate-200 flex items-center justify-between gap-3 shrink-0 flex-wrap">
           {#if cursorTool === 'image_stamp'}
@@ -5273,20 +5328,20 @@
         {:else if viewMode === 'two_page'}
           <div class="m-auto flex items-start justify-center gap-4 shrink-0">
             {#each currentSpreadPages as item (item.page.nodeId)}
-              {@render pageSurface(item.page, item.idx, twoPageWidthPx)}
+              {@render pageSurface(item.page, item.idx, stackPageWidthPx)}
             {/each}
           </div>
 
         {:else if viewMode === 'three_page'}
           <div class="m-auto flex items-start justify-center gap-3 shrink-0">
             {#each currentSpreadPages as item (item.page.nodeId)}
-              {@render pageSurface(item.page, item.idx, threePageWidthPx)}
+              {@render pageSurface(item.page, item.idx, stackPageWidthPx)}
             {/each}
           </div>
 
         {:else if activePage}
           <div class="m-auto shrink-0">
-            {@render pageSurface(activePage, selectedPageIdx, singlePageWidthPx)}
+            {@render pageSurface(activePage, selectedPageIdx, stackPageWidthPx)}
           </div>
         {/if}
       </div>

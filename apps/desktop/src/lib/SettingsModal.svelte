@@ -444,6 +444,7 @@
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">←</kbd> / <kbd class="px-1 bg-white border rounded font-mono">→</kbd> : 그림파일일 때 <strong>같은 폴더 이전·다음 그림</strong> / PDF일 때 이전·다음 페이지</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl++</kbd> / <kbd class="px-1 bg-white border rounded font-mono">Ctrl+-</kbd> : <strong>메뉴·리본·아이콘·글자(UI) 크기</strong> 즉시 키우기/줄이기 · <kbd class="px-1 bg-white border rounded font-mono">Ctrl+휠</kbd> : 문서 배율 확대/축소</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl+1</kbd> ~ <kbd class="px-1 bg-white border rounded font-mono">Ctrl+9</kbd>, <kbd class="px-1 bg-white border rounded font-mono">Ctrl+0</kbd> : <strong>1~10번째 열린 탭</strong>으로 바로 이동</div>
+                <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl+PgUp</kbd> / <kbd class="px-1 bg-white border rounded font-mono">Ctrl+PgDn</kbd> : <strong>왼쪽 / 오른쪽 탭</strong>으로 이동 (보던 위치 기억)</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl+Tab</kbd> : 열린 탭 순서대로 전환 · <kbd class="px-1 bg-white border rounded font-mono">Ctrl+C</kbd> / <kbd class="px-1 bg-white border rounded font-mono">Ctrl+V</kbd> : 파일·이미지·페이지 복사/추가</div>
               </div>
             </div>

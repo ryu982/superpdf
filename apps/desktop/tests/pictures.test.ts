@@ -4,9 +4,11 @@ import { PictureLoader } from '../src/lib/pictures.ts';
 
 class FakeImage extends EventTarget {
   asked: string[] = [];
+  naturalWidth = 1;
+  naturalHeight = 1;
   top: number;
 
-  constructor(top: number) {
+  constructor(top = 0) {
     super();
     this.top = top;
   }
@@ -21,14 +23,15 @@ class FakeImage extends EventTarget {
   }
 }
 
+Object.assign(globalThis, { window: { innerHeight: 1000 }, Image: FakeImage });
+const settle = () => new Promise((resolve) => setTimeout(resolve));
+
 test('pictures load a few at a time, nearest first, and skip pages already gone', async () => {
-  Object.assign(globalThis, { window: { innerHeight: 1000 } });
-  const loader = new PictureLoader(2);
+  const loader = new PictureLoader(2, 0);
   const add = (top: number) => {
     const img = new FakeImage(top);
     return { img, ...loader.show(img as unknown as HTMLImageElement, `at-${top}`) };
   };
-  const settle = () => new Promise((resolve) => setTimeout(resolve));
   const loaded = async (img: FakeImage) => {
     img.dispatchEvent(new Event('load'));
     await settle();
@@ -63,4 +66,28 @@ test('pictures load a few at a time, nearest first, and skip pages already gone'
   middle.update('third');
   await settle();
   assert.deepEqual(middle.img.asked, ['at-450', 'third']);
+});
+
+test('the last pictures shown come back at once, and the oldest make room for new ones', async () => {
+  const loader = new PictureLoader(1, 2);
+  const show = (url: string) => {
+    const img = new FakeImage();
+    loader.show(img as unknown as HTMLImageElement, url);
+    return img;
+  };
+
+  const first = show('a');
+  assert.deepEqual(first.asked, [], 'not seen before: waits for its turn');
+  await settle();
+  first.dispatchEvent(new Event('load'));
+  assert.deepEqual(show('a').asked, ['a']);
+
+  // Fetched ahead of being shown
+  void loader.keep('b');
+  void loader.keep('a');
+  void loader.keep('c');
+  assert.deepEqual(['a', 'b', 'c'].map((url) => show(url).asked.length), [1, 0, 1]);
+
+  loader.forgetKept();
+  assert.deepEqual(show('c').asked, []);
 });
