@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+#[cfg(target_os = "windows")]
+use superpdf_core::convert::win_com::strip_win_verbatim;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -591,15 +593,7 @@ pub fn try_forward_to_existing_instance(paths: &[PathBuf]) -> bool {
 
     let path_strings: Vec<String> = paths
         .iter()
-        .map(|p| {
-            std::fs::canonicalize(p)
-                .ok()
-                .map(|c| {
-                    let s = c.to_string_lossy().to_string();
-                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-                })
-                .unwrap_or_else(|| p.to_string_lossy().to_string())
-        })
+        .map(|p| strip_win_verbatim(&std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
         .collect();
 
     let payload = serde_json::to_vec(&path_strings).unwrap_or_else(|_| b"[]".to_vec());
@@ -1320,6 +1314,7 @@ pub fn move_file_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
     }
 
     // SHFileOperationW requires an absolute path WITHOUT the `\\?\` verbatim prefix and double-NUL termination.
+    // It fails for files in shared folders (`UNC\server\...`), and has to: they have no recycle bin to come back from
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw_str = abs.to_string_lossy();
     let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
@@ -1357,10 +1352,8 @@ pub fn move_file_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub fn reveal_file_in_explorer(path: &std::path::Path) -> Result<(), String> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw_str = abs.to_string_lossy();
-    let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
     std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{clean_str}"))
+        .arg(format!("/select,{}", strip_win_verbatim(&abs)))
         .spawn()
         .map_err(|e| format!("탐색기를 열지 못했습니다: {e}"))?;
     Ok(())

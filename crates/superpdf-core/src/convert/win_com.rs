@@ -530,10 +530,14 @@ fn verify_output_created(output_path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Undoes what `canonicalize` puts in front of a path, which neither Office nor Explorer takes.
 #[cfg(target_os = "windows")]
-fn strip_win_verbatim(p: &Path) -> String {
-    let s = p.to_string_lossy().to_string();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+pub fn strip_win_verbatim(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(shared) => format!(r"\\{shared}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -567,6 +571,17 @@ mod tests {
         let error = convert("bad.pdf", "BAD").unwrap_err().to_string();
         assert!(error.contains("열 수 없는 문서"), "{error}");
         assert_ne!(convert("next.pdf", "").unwrap(), made_by[0]);
+    }
+
+    #[test]
+    fn files_in_shared_folders_keep_a_path_that_opens() {
+        for (canonical, plain) in [
+            (r"\\?\UNC\nas\사건\계약서.hwp", r"\\nas\사건\계약서.hwp"),
+            (r"\\?\C:\사건\계약서.hwp", r"C:\사건\계약서.hwp"),
+            (r"\\nas\사건\계약서.hwp", r"\\nas\사건\계약서.hwp"),
+        ] {
+            assert_eq!(strip_win_verbatim(Path::new(canonical)), plain);
+        }
     }
 
     #[test]

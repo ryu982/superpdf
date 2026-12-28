@@ -748,6 +748,27 @@ impl WorkspaceSession {
         out
     }
 
+    /// The folder a save dialog opens in: where the document is saved or, until then, where the last file in it is.
+    pub fn save_dir(&self, tab_id: &str) -> Option<&Path> {
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        let files = tab
+            .pages
+            .iter()
+            .rev()
+            .filter_map(|p| self.sources.get(&p.source_id))
+            .map(|src| &src.original_path);
+        // Pasted pictures and files opened from an archive or e-mail lie there: a document saved there may get lost
+        let is_temporary = |path: &Path| {
+            path.starts_with(&self.cache_dir)
+                || path.iter().any(|part| part.eq_ignore_ascii_case("AppData"))
+        };
+        tab.save_path
+            .iter()
+            .chain(files)
+            .find(|path| !is_temporary(path))?
+            .parent()
+    }
+
     pub fn get_page_node(&self, tab_id: &str, node_id: &str) -> Option<&PageNode> {
         self.tabs
             .iter()

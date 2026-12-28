@@ -155,7 +155,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.4.2');
+  let appVersion = $state('0.4.3');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -2161,6 +2161,12 @@
     if (next) applySnapshot(next);
   }
 
+  /** What a save dialog starts with: the file name, in the folder of the document if it has one. */
+  async function defaultSavePath(tab: DocumentTab, fileName: string): Promise<string> {
+    const dir = await api.getSaveDir(tab.id);
+    return dir ? `${dir}\\${fileName}` : fileName;
+  }
+
   async function saveTabToPdf(tab: DocumentTab, forceSaveAs: boolean): Promise<boolean> {
     showFileMenu = false;
     if (!isTauri()) return false;
@@ -2172,11 +2178,10 @@
 
     let savePath: string | null = !forceSaveAs && tab.savePath ? tab.savePath : null;
     if (!savePath) {
-      const defaultPath =
-        tab.savePath ??
-        (tab.title.toLowerCase().endsWith('.pdf')
-          ? tab.title
-          : `${tab.title.replace(/\.[^.]+$/, '')}.pdf`);
+      const fileName = tab.title.toLowerCase().endsWith('.pdf')
+        ? tab.title
+        : `${tab.title.replace(/\.[^.]+$/, '')}.pdf`;
+      const defaultPath = tab.savePath ?? (await defaultSavePath(tab, fileName));
       const picked = await saveDialog({
         title: forceSaveAs ? '다른 이름으로 PDF 저장' : 'PDF 저장',
         defaultPath,
@@ -2236,7 +2241,11 @@
   async function handleExportPngs() {
     showFileMenu = false;
     if (!activeTab || activeTab.pages.length === 0 || !isTauri()) return;
-    const outDir = await openDialog({ directory: true, title: 'PNG 이미지를 저장할 폴더 선택' });
+    const outDir = await openDialog({
+      directory: true,
+      title: 'PNG 이미지를 저장할 폴더 선택',
+      defaultPath: (await api.getSaveDir(activeTab.id)) ?? undefined,
+    });
     if (!outDir || Array.isArray(outDir)) return;
     const files = await runBusy('전체 페이지 고해상도 PNG 변환 중...', () =>
       api.exportTabPngs(activeTab.id, outDir, 1654),
@@ -2458,20 +2467,10 @@
     };
     const meta = fmtMeta[format];
     const fileName = buildSelectedPagesFilename(activeTab.title, indices, format);
-    let defaultPath = fileName;
-    if (activeTab.savePath) {
-      const sepIdx = Math.max(
-        activeTab.savePath.lastIndexOf('\\'),
-        activeTab.savePath.lastIndexOf('/'),
-      );
-      if (sepIdx >= 0) {
-        defaultPath = `${activeTab.savePath.slice(0, sepIdx + 1)}${fileName}`;
-      }
-    }
 
     const chosen = await saveDialog({
       title: `선택한 ${nodeIds.length}페이지 ${meta.label}로 내보내기`,
-      defaultPath,
+      defaultPath: await defaultSavePath(activeTab, fileName),
       filters: [{ name: meta.filterName, extensions: [format] }],
     });
     if (!chosen || typeof chosen !== 'string') return;

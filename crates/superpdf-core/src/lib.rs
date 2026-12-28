@@ -25,6 +25,7 @@ mod tests {
     use image::{ImageFormat, Rgb, RgbImage};
     use lopdf::dictionary;
     use std::io::{Read, Write};
+    use std::path::Path;
     use tempfile::tempdir;
 
     fn make_sample_png(path: &std::path::Path) {
@@ -1476,6 +1477,43 @@ mod tests {
         let failed = session.ingest_raw_bytes(b"?", "a/b:c.png", DropTargetMode::MergeEnd);
         let error = failed.unwrap_err().to_string();
         assert!(error.contains("a_b_c.png") && !error.contains("paste_"), "{error}");
+    }
+
+    #[test]
+    fn saving_starts_in_the_folder_of_the_last_file() {
+        let dir = tempdir().unwrap();
+        let png = dir.path().join("photo.png");
+        make_sample_png(&png);
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[]);
+        let (cache, com, margin, renderer) = session.ingest_params();
+        let opened_from = |path: &str, format| {
+            let mut files = prepare_ingest_files(&[png.clone()], &cache, com, margin, &renderer).unwrap();
+            files[0].orig_path = path.into();
+            files[0].conv.format = format;
+            files
+        };
+
+        let hwpx = opened_from("D:/의뢰인/계약서.hwpx", FileFormat::Hwpx);
+        let tab = session.commit_prepared_files(hwpx, DropTargetMode::NewTab).unwrap().tabs[0].id.clone();
+        assert_eq!(session.save_dir(&tab), Some(Path::new("D:/의뢰인")));
+        let another = opened_from("E:/증거/사진.hwpx", FileFormat::Hwpx);
+        session.commit_prepared_files(another, DropTargetMode::MergeEnd).unwrap();
+        assert_eq!(session.save_dir(&tab), Some(Path::new("E:/증거")));
+
+        // Nothing is to be saved where pasted pictures and files opened from an archive lie for a while
+        let bytes = std::fs::read(&png).unwrap();
+        session.ingest_raw_bytes(&bytes, "캡처.png", DropTargetMode::MergeEnd).unwrap();
+        assert_eq!(session.save_dir(&tab), Some(Path::new("E:/증거")));
+        let zipped = opened_from("C:/Users/홍길동/AppData/Local/Temp/BNZ.1/첨부.hwpx", FileFormat::Hwpx);
+        let zipped = session.commit_prepared_files(zipped, DropTargetMode::NewTab).unwrap().tabs[1].id.clone();
+        assert_eq!(session.save_dir(&zipped), None);
+
+        // A document with a file of its own stays where that is
+        let pdf = opened_from("F:/서면/답변서.pdf", FileFormat::Pdf);
+        let saved = session.commit_prepared_files(pdf, DropTargetMode::NewTab).unwrap().tabs[2].id.clone();
+        let another = opened_from("E:/증거/사진.hwpx", FileFormat::Hwpx);
+        session.commit_prepared_files(another, DropTargetMode::MergeEnd).unwrap();
+        assert_eq!(session.save_dir(&saved), Some(Path::new("F:/서면")));
     }
 
     #[test]

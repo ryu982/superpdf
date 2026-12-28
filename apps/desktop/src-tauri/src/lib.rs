@@ -1130,6 +1130,13 @@ async fn paste_os_clipboard_files(
 }
 
 #[tauri::command]
+fn get_save_dir(state: State<'_, AppState>, tab_id: String) -> Option<String> {
+    let session = state.session.lock();
+    let dir = session.save_dir(&tab_id)?;
+    Some(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 async fn get_image_metadata(
     state: State<'_, AppState>,
     tab_id: String,
@@ -2351,6 +2358,7 @@ pub fn run() {
             update_evidence_stamp,
             auto_number_evidence,
             paste_copied_page,
+            get_save_dir,
             export_tab,
             export_tab_pngs,
             export_selected_pages,

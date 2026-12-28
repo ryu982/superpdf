@@ -182,6 +182,8 @@ export const api = {
 
   getClipboardSequenceNumber: () => invoke<number>('get_clipboard_sequence_number'),
 
+  getSaveDir: (tabId: string) => invoke<string | null>('get_save_dir', { tabId }),
+
   exportTab: (tabId: string, options: ExportOptions) =>
     invoke<ExportReport>('export_tab', { tabId, options }),
 
