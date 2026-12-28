@@ -155,7 +155,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.4.1');
+  let appVersion = $state('0.4.2');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -531,8 +531,8 @@
   }
 
   // Compressed, the pages kept take about 100 MB if all are scans, and far less if they are text
-  const pagePictures = new PictureLoader(2, 400e6);
   const thumbPictures = new PictureLoader(4, 25e6, true);
+  const pagePictures = new PictureLoader(2, 400e6, false, thumbPictures);
   const MAX_ROWS_AHEAD = 12;
   let aheadTimer: ReturnType<typeof setTimeout> | undefined;
   let aheadRun = 0;
@@ -567,7 +567,7 @@
       // One at a time: whatever the reader does next waits for one page at most
       for (const url of urls) {
         // Also after the first one: the reader may have moved on to another tab meanwhile
-        if (thumbPictures.busy) return fetchAhead();
+        if (pagePictures.busy || thumbPictures.busy) return fetchAhead();
         await pagePictures.keep(url);
         if (aheadRun !== run) return;
       }
@@ -3586,11 +3586,12 @@
     role="presentation"
   >
     {#if snapshot.capabilities.pdfiumAvailable && isTauri() && !isHiddenInTray}
+      <!-- Decoded any other way, a page whose picture is at hand would still be blank paper at first -->
       <img
         use:pagePictures.show={pageImageUrl(activeTab!.id, page, widthPx)}
         alt={`${idx + 1}페이지 - ${page.sourceName}`}
         class="w-full h-full block pointer-events-none select-none"
-        decoding={idx === selectedPageIdx ? 'sync' : 'async'}
+        decoding="sync"
         fetchpriority={idx === selectedPageIdx ? 'high' : 'auto'}
         onload={(e) => {
           if (idx === selectedPageIdx) handleMainPageImageReady(e.currentTarget as HTMLImageElement);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { pageRenderUrl } from '../src/lib/api.ts';
 import { PictureLoader } from '../src/lib/pictures.ts';
 
 class FakeImage extends EventTarget {
@@ -23,7 +24,22 @@ class FakeImage extends EventTarget {
   }
 }
 
-Object.assign(globalThis, { window: { innerHeight: 1000 }, Image: FakeImage });
+/** One not on the page: its picture is in as soon as it is asked for. */
+class LoadedImage extends FakeImage {
+  get src() {
+    return super.src;
+  }
+  set src(url: string) {
+    super.src = url;
+    this.dispatchEvent(new Event('load'));
+  }
+}
+
+Object.assign(globalThis, {
+  window: { innerHeight: 1000 },
+  Image: LoadedImage,
+  requestAnimationFrame: (run: () => void) => run(),
+});
 const settle = () => new Promise((resolve) => setTimeout(resolve));
 
 test('pictures load a few at a time, nearest first, and skip pages already gone', async () => {
@@ -90,4 +106,30 @@ test('the last pictures shown come back at once, and the oldest make room for ne
 
   loader.forgetKept();
   assert.deepEqual(show('c').asked, []);
+});
+
+test('with other page sizes a wider picture will do, and a smaller one stands in for a missing one', async () => {
+  const at = (page: string, width: number) => pageRenderUrl('tab', page, width, 0);
+  const thumbnails = new PictureLoader(4, 100);
+  const loader = new PictureLoader(1, 100, false, thumbnails);
+  const show = async (url: string) => {
+    const img = new FakeImage();
+    loader.show(img as unknown as HTMLImageElement, url);
+    const atOnce = [...img.asked];
+    await settle();
+    img.dispatchEvent(new Event('load'));
+    return { atOnce, inTheEnd: img.src };
+  };
+  for (const page of ['a', 'b', 'c']) void thumbnails.keep(at(page, 200));
+
+  void loader.keep(at('a', 1152));
+  assert.deepEqual(await show(at('a', 896)), { atOnce: [at('a', 1152)], inTheEnd: at('a', 1152) });
+  assert.deepEqual(await show(at('a', 2176)), { atOnce: [at('a', 1152)], inTheEnd: at('a', 2176) });
+  assert.deepEqual(await show(at('b', 896)), { atOnce: [at('b', 200)], inTheEnd: at('b', 896) });
+  assert.deepEqual((await show(pageRenderUrl('tab', 'b', 896, 90))).atOnce, [], 'turned: another picture');
+
+  // One meant for a much larger page takes long to decode, but only the first time
+  void loader.keep(at('c', 2176));
+  assert.deepEqual(await show(at('c', 896)), { atOnce: [at('c', 200)], inTheEnd: at('c', 2176) });
+  assert.deepEqual(await show(at('c', 896)), { atOnce: [at('c', 2176)], inTheEnd: at('c', 2176) });
 });
