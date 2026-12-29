@@ -1432,6 +1432,7 @@ mod win_bounds {
 
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const WPF_RESTORETOMAXIMIZED: u32 = 0x0002;
+    const SW_HIDE: i32 = 0;
     const SW_SHOWMAXIMIZED: i32 = 3;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
@@ -1602,6 +1603,15 @@ mod win_bounds {
         }
     }
 
+    pub fn hide_hwnd_if_visible(hwnd: isize) {
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+                debug_assert_eq!(IsWindowVisible(hwnd), 0);
+            }
+        }
+    }
+
     pub fn show_hwnd_maximized(hwnd: isize) {
         if hwnd == 0 {
             return;
@@ -1613,6 +1623,9 @@ mod win_bounds {
         }
     }
 }
+
+#[cfg(target_os = "windows")]
+pub use win_bounds::hide_hwnd_if_visible;
 
 #[cfg(target_os = "windows")]
 pub fn save_window_state_for_hwnd(hwnd: isize, base_dir: &std::path::Path) {

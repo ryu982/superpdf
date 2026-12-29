@@ -155,7 +155,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.4.3');
+  let appVersion = $state('0.4.4');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -6266,7 +6266,7 @@
         <span class="opacity-85 hidden sm:inline">· {activePage.conversionLabel}</span>
         <span class="opacity-75 hidden md:inline">· {Math.round(activePage.widthPt)}×{Math.round(activePage.heightPt)}pt</span>
       {:else}
-        <span class="opacity-90">준비됨 · 이미지 A4 {(settings.imageMarginMm / 10).toFixed(1)}cm · 설정 {settings.shortcuts.openSettings} · 탭 닫기 {settings.shortcuts.closeTab}</span>
+        <span class="opacity-90">준비됨 · 이미지 A4 {(settings.imageMarginMm / 10).toFixed(1)}cm · 설정 {settings.shortcuts.openSettings} · {activeTab ? '탭 닫기' : '트레이로 최소화'} {settings.shortcuts.closeTab}</span>
       {/if}
     </div>
 

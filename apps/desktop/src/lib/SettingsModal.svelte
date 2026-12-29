@@ -489,7 +489,7 @@
                   <div class="text-[11px] text-emerald-700 font-semibold">최근 메모리 정리: {lastTrimSummary}</div>
                 {/if}
                 <div class="pt-2 border-t border-slate-200 text-[11px] text-slate-600 space-y-1">
-                  <div>• 모든 페이지가 닫힌 상태에서 <kbd class="px-1 bg-white border rounded font-mono">{settings.shortcuts.closeTab}</kbd> → <strong>시스템 트레이로 최소화</strong></div>
+                  <div>• 마지막 탭을 닫고 <kbd class="px-1 bg-white border rounded font-mono">{settings.shortcuts.closeTab}</kbd>를 한 번 더 누르면 <strong>시스템 트레이로 최소화</strong></div>
                   <div>• <kbd class="px-1 bg-white border rounded font-mono">{settings.shortcuts.quitApp}</kbd> 짧게 누름 → <strong>시스템 트레이 유지</strong> · <strong>3초 동안 길게 누름 → 완전 종료</strong></div>
                 </div>
               </div>

@@ -499,6 +499,11 @@ fn hide_main_window_to_tray(app: &tauri::AppHandle) {
     }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
+        // The native preview can show the HWND while Tauri still considers it hidden.
+        #[cfg(target_os = "windows")]
+        if let Ok(hwnd) = win.hwnd() {
+            win_platform::hide_hwnd_if_visible(hwnd.0 as isize);
+        }
     }
     let _ = app.emit("superpdf://hidden-to-tray", ());
 
