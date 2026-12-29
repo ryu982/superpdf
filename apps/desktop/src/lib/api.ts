@@ -4,12 +4,14 @@ import type {
   ClipboardCopyResult,
   CompressionPreset,
   CorporateFooter,
+  DetachTabResult,
   EditLayer,
   ExportDocFormat,
   ExportOptions,
   ExportReport,
   ImageDetailedInfo,
   MemoryTrimReport,
+  NewWindowModifier,
   NormalizedRect,
   PageRole,
   PiiMatch,
@@ -46,6 +48,13 @@ export const api = {
   getSnapshot: () => invoke<WorkspaceSnapshot>('get_snapshot'),
   dismissOpenFailures: () => invoke<WorkspaceSnapshot>('dismiss_open_failures'),
   notifyUiReady: () => invoke<void>('notify_ui_ready'),
+
+  openNewWindow: () => invoke<string>('open_new_window'),
+  detachTabToWindow: (tabId: string, useCursorPos = true) =>
+    invoke<DetachTabResult>('detach_tab_to_window', { tabId, useCursorPos }),
+  getNewWindowModifier: () => invoke<NewWindowModifier>('get_new_window_modifier'),
+  setNewWindowModifier: (modifier: NewWindowModifier) =>
+    invoke<NewWindowModifier>('set_new_window_modifier', { modifier }),
 
   ingestFiles: (paths: string[], mode: 'merge_end' | 'merge_at' | 'new_tab', insertAt?: number) =>
     invoke<WorkspaceSnapshot>('ingest_files', {
@@ -250,11 +259,13 @@ export const api = {
     }),
 
   hideToTray: () => invoke<void>('hide_to_tray'),
+  closeEmptyWindowOrHideToTray: () => invoke<void>('close_empty_window_or_hide_to_tray'),
+  closeCurrentWindow: () => invoke<void>('close_current_window'),
   isAutostartTrayEnabled: () => invoke<boolean>('is_autostart_tray_enabled'),
   setAutostartTrayEnabled: (enabled: boolean) =>
     invoke<boolean>('set_autostart_tray_enabled', { enabled }),
   trimMemoryNow: () => invoke<MemoryTrimReport>('trim_memory_now'),
-  quitApp: () => invoke<void>('quit_app'),
+  quitApp: (force = false) => invoke<boolean>('quit_app', { force }),
 
   isDefaultViewerRegistered: () => invoke<boolean>('is_default_viewer_registered'),
   registerDefaultViewer: (openSettings: boolean) =>

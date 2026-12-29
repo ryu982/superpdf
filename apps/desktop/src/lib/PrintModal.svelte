@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { listen } from '@tauri-apps/api/event';
+  import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
   import { api, isTauri, pageRenderUrl, stampImageUrl } from './api';
   import type {
     CorporateFooter,
@@ -277,7 +277,7 @@
 
     let unlisten: (() => void) | null = null;
     try {
-      unlisten = await listen<PrintProgress>('superpdf://print-progress', (ev) => {
+      unlisten = await getCurrentWebviewWindow().listen<PrintProgress>('superpdf://print-progress', (ev) => {
         printProgress = ev.payload;
       });
       const safeCopies = Math.max(1, Math.min(99, Math.floor(Number(copies) || 1)));

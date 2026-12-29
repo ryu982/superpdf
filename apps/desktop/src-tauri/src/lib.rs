@@ -8,10 +8,10 @@ use base64::Engine;
 use flate2::read::ZlibDecoder;
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use superpdf_core::{
@@ -116,7 +116,7 @@ fn build_404_response() -> tauri::http::Response<Vec<u8>> {
 // =========================================================================
 
 struct RenderJob {
-    app: tauri::AppHandle,
+    entry: Arc<WindowEntry>,
     tab_id: String,
     node_id: String,
     width_px: u32,
@@ -209,9 +209,12 @@ impl PriorityRenderWorker {
                 .name("superpdf-render".into())
                 .spawn(move || loop {
                     let job = w_clone.next_job(takes_thumbnails);
+                    if job.entry.closed.load(Ordering::Relaxed) {
+                        job.responder.respond(build_404_response());
+                        continue;
+                    }
                     let page = {
-                        let state = job.app.state::<AppState>();
-                        let session = state.session.lock();
+                        let session = job.entry.session.lock();
                         PageImage::find(&session, &job.tab_id, &job.node_id)
                     };
                     job.responder
@@ -255,19 +258,216 @@ impl PriorityRenderWorker {
     }
 }
 
-pub struct AppState {
-    pub session: Mutex<WorkspaceSession>,
-    pub staged_update: Mutex<Option<updater::StagedUpdate>>,
-    pub render_worker: Arc<PriorityRenderWorker>,
-    pub main_hwnd: AtomicIsize,
+pub struct WindowEntry {
+    pub label: String,
+    pub session: Arc<Mutex<WorkspaceSession>>,
+    pub hwnd: AtomicIsize,
+    pub closed: AtomicBool,
+    pub force_closing: AtomicBool,
     pub hidden_in_tray: AtomicBool,
     pub has_shown_once: AtomicBool,
-    pub tray_autostart_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
-    /// Held while a document is being saved, so the app never exits halfway through.
-    pub save_lock: Mutex<()>,
     pub open_update_queued: AtomicBool,
     pub open_update_shows_window: AtomicBool,
     pub last_open_update: Mutex<Option<Instant>>,
+}
+
+impl WindowEntry {
+    fn new(
+        label: String,
+        session: WorkspaceSession,
+        hwnd: isize,
+        hidden_in_tray: bool,
+        has_shown_once: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            label,
+            session: Arc::new(Mutex::new(session)),
+            hwnd: AtomicIsize::new(hwnd),
+            closed: AtomicBool::new(false),
+            force_closing: AtomicBool::new(false),
+            hidden_in_tray: AtomicBool::new(hidden_in_tray),
+            has_shown_once: AtomicBool::new(has_shown_once),
+            open_update_queued: AtomicBool::new(false),
+            open_update_shows_window: AtomicBool::new(false),
+            last_open_update: Mutex::new(None),
+        })
+    }
+}
+
+pub struct AppState {
+    pub windows: Mutex<HashMap<String, Arc<WindowEntry>>>,
+    pub last_focused_window: Mutex<String>,
+    pub next_window_seq: AtomicU64,
+    pub renderer: Arc<PdfRenderer>,
+    pub cache_dir: PathBuf,
+    pub stamps_dir: PathBuf,
+    pub prefer_native_com: AtomicBool,
+    pub image_margin_mm_tenths: AtomicU32,
+    pub staged_update: Mutex<Option<updater::StagedUpdate>>,
+    pub render_worker: Arc<PriorityRenderWorker>,
+    pub tray_autostart_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    /// Held while a document is being saved, so the app never exits halfway through.
+    pub save_lock: Mutex<()>,
+}
+
+impl AppState {
+    fn register_window(&self, entry: Arc<WindowEntry>) {
+        self.windows.lock().insert(entry.label.clone(), entry);
+    }
+
+    fn remove_window(&self, label: &str) -> Option<Arc<WindowEntry>> {
+        let removed = self.windows.lock().remove(label);
+        if let Some(ref e) = removed {
+            e.closed.store(true, Ordering::SeqCst);
+        }
+        let mut last = self.last_focused_window.lock();
+        if last.as_str() == label {
+            let fallback = self
+                .windows
+                .lock()
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "main".into());
+            *last = fallback;
+        }
+        removed
+    }
+
+    fn window_entry(&self, label: &str) -> Result<Arc<WindowEntry>, String> {
+        self.windows
+            .lock()
+            .get(label)
+            .cloned()
+            .ok_or_else(|| format!("창을 찾을 수 없습니다: {label}"))
+    }
+
+    fn all_windows(&self) -> Vec<Arc<WindowEntry>> {
+        self.windows.lock().values().cloned().collect()
+    }
+
+    fn window_count(&self) -> usize {
+        self.windows.lock().len()
+    }
+
+    fn set_last_focused(&self, label: &str) {
+        *self.last_focused_window.lock() = label.to_string();
+    }
+
+    fn next_viewer_label(&self) -> String {
+        let seq = self.next_window_seq.fetch_add(1, Ordering::SeqCst);
+        format!("viewer-{seq}")
+    }
+
+    fn new_empty_session(&self) -> WorkspaceSession {
+        let mut session = WorkspaceSession::with_renderer_and_stamps_dir(
+            self.cache_dir.clone(),
+            self.stamps_dir.clone(),
+            Arc::clone(&self.renderer),
+        );
+        session.set_prefer_native_com(self.prefer_native_com.load(Ordering::Relaxed));
+        session.set_image_margin_mm(self.image_margin_mm_tenths.load(Ordering::Relaxed) as f32 / 10.0);
+        session
+    }
+
+    fn keep_paths_in_other_windows(&self, exclude_label: &str) -> HashSet<PathBuf> {
+        let others: Vec<Arc<WindowEntry>> = self
+            .windows
+            .lock()
+            .values()
+            .filter(|e| e.label != exclude_label && !e.closed.load(Ordering::Relaxed))
+            .cloned()
+            .collect();
+        let mut paths = HashSet::new();
+        for other in others {
+            paths.extend(other.session.lock().backing_pdf_paths());
+        }
+        paths
+    }
+
+    fn evict_paths_not_open_anywhere(&self, candidates: HashSet<PathBuf>) {
+        if candidates.is_empty() {
+            return;
+        }
+        let still_open = self.keep_paths_in_other_windows("");
+        let to_evict: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|p| {
+                !still_open.iter().any(|k| {
+                    k.to_string_lossy()
+                        .eq_ignore_ascii_case(&p.to_string_lossy())
+                })
+            })
+            .collect();
+        if !to_evict.is_empty() {
+            let renderer = Arc::clone(&self.renderer);
+            std::thread::spawn(move || {
+                for path in to_evict {
+                    renderer.evict_document(&path);
+                }
+            });
+        }
+    }
+
+    fn any_dirty_window_label(&self, exclude_label: Option<&str>) -> Option<String> {
+        for entry in self.all_windows() {
+            if exclude_label == Some(entry.label.as_str()) {
+                continue;
+            }
+            if !entry.closed.load(Ordering::Relaxed) && entry.session.lock().has_unsaved_changes() {
+                return Some(entry.label.clone());
+            }
+        }
+        None
+    }
+
+    fn has_any_visible_window(&self) -> bool {
+        self.all_windows()
+            .iter()
+            .any(|e| !e.closed.load(Ordering::Relaxed) && !e.hidden_in_tray.load(Ordering::SeqCst))
+    }
+
+    fn resolve_primary_window_entry(&self, app: &tauri::AppHandle) -> Option<Arc<WindowEntry>> {
+        let preferred = self.last_focused_window.lock().clone();
+        let all = self.all_windows();
+        let alive = |e: &&Arc<WindowEntry>| {
+            !e.closed.load(Ordering::Relaxed) && app.get_webview_window(&e.label).is_some()
+        };
+        all.iter()
+            .find(|e| e.label == preferred && alive(e))
+            .or_else(|| {
+                all.iter()
+                    .find(|e| !e.hidden_in_tray.load(Ordering::SeqCst) && alive(e))
+            })
+            .or_else(|| all.iter().find(|e| e.label == "main" && alive(e)))
+            .or_else(|| all.iter().find(alive))
+            .cloned()
+    }
+
+    fn all_open_original_file_paths(&self) -> Vec<PathBuf> {
+        let mut seen = HashSet::<String>::new();
+        let mut out = Vec::new();
+        for entry in self.all_windows() {
+            if entry.closed.load(Ordering::Relaxed) {
+                continue;
+            }
+            for p in entry.session.lock().open_original_file_paths() {
+                let key = p.to_string_lossy().to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    fn window_hwnd_candidates(&self) -> Vec<(String, isize)> {
+        self.all_windows()
+            .into_iter()
+            .filter(|e| !e.closed.load(Ordering::Relaxed) && !e.hidden_in_tray.load(Ordering::SeqCst))
+            .map(|e| (e.label.clone(), e.hwnd.load(Ordering::SeqCst)))
+            .collect()
+    }
 }
 
 fn wait_for_running_save(app: &tauri::AppHandle) {
@@ -280,39 +480,49 @@ const OPEN_UPDATE_GAP: Duration = Duration::from_millis(150);
 
 /// Explorer starts one process per selected file, so opening many files used to redraw the whole window
 /// for each of them. The first file shows at once; the ones right behind it share an update.
-fn announce_opened_files(app: &tauri::AppHandle, state: &AppState, show_window: bool) {
-    state
+fn announce_opened_files_for_window(
+    app: &tauri::AppHandle,
+    entry: &WindowEntry,
+    show_window: bool,
+) {
+    entry
         .open_update_shows_window
         .fetch_or(show_window, Ordering::SeqCst);
     // An update already on its way includes what was just opened
-    if state.open_update_queued.swap(true, Ordering::SeqCst) {
+    if entry.open_update_queued.swap(true, Ordering::SeqCst) {
         return;
     }
     // Held until the update is out, so updates reach the window in order
-    let mut last = state.last_open_update.lock();
+    let mut last = entry.last_open_update.lock();
     if let Some(wait) = last.and_then(|t| OPEN_UPDATE_GAP.checked_sub(t.elapsed())) {
         std::thread::sleep(wait);
     }
-    state.open_update_queued.store(false, Ordering::SeqCst);
+    entry.open_update_queued.store(false, Ordering::SeqCst);
+    if entry.closed.load(Ordering::Relaxed) {
+        return;
+    }
     // The window then fetches the workspace itself, so an update sent late can never bring back an old state
-    let _ = app.emit("superpdf://snapshot-updated", ());
+    let _ = app.emit_to(&entry.label, "superpdf://snapshot-updated", ());
     *last = Some(Instant::now());
     drop(last);
 
-    // Focus & restore the main window (also wakes cleanly from system tray!)
-    if state.open_update_shows_window.swap(false, Ordering::SeqCst) && !instant_preview::is_active()
+    // Focus & restore the target window (also wakes cleanly from system tray!)
+    if entry.open_update_shows_window.swap(false, Ordering::SeqCst)
+        && (entry.label != "main" || !instant_preview::is_active())
     {
-        show_main_window_from_tray(app);
+        show_window_entry(app, entry);
     }
 }
 
-/// Opens files handed over by Explorer, each in a tab of its own.
-fn open_in_new_tabs(app: &tauri::AppHandle, paths: &[PathBuf], show_window: bool) {
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
+/// Opens files handed over by Explorer inside a specific target window, each in a tab of its own.
+fn open_in_new_tabs_for_window(
+    app: &tauri::AppHandle,
+    entry: &Arc<WindowEntry>,
+    paths: &[PathBuf],
+    show_window: bool,
+) {
     let prepare = |path: &PathBuf| {
-        let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
+        let (cache_dir, prefer_com, margin_mm, renderer) = entry.session.lock().ingest_params();
         prepare_ingest_files(
             std::slice::from_ref(path),
             &cache_dir,
@@ -325,76 +535,238 @@ fn open_in_new_tabs(app: &tauri::AppHandle, paths: &[PathBuf], show_window: bool
 
     // Hancom and Word take seconds: the window comes up first and says that they are at work
     if !slow.is_empty() {
-        state.session.lock().begin_converting(slow.len());
-        announce_opened_files(app, &state, show_window);
+        entry.session.lock().begin_converting(slow.len());
+        announce_opened_files_for_window(app, entry, show_window);
     }
     for path in &fast {
+        if entry.closed.load(Ordering::Relaxed) {
+            return;
+        }
         let prepared = prepare(path);
-        // WebView2 is still starting: show the page on the native preview meanwhile
+        // WebView2 is still starting on the main window: show the page on the native preview meanwhile
         let first = prepared.as_ref().ok().and_then(|p| p.first());
-        if let Some(first) = first.filter(|_| instant_preview::is_active()) {
-            let renderer = state.session.lock().renderer();
+        if let Some(first) = first.filter(|_| entry.label == "main" && instant_preview::is_active())
+        {
+            let renderer = entry.session.lock().renderer();
             if let Ok(bmp) =
                 renderer.render_page_bmp(&first.conv.pdf_path, 0, 0, PREVIEW_RENDER_WIDTH)
             {
                 instant_preview::set_page_frame(bmp);
             }
         }
-        state.session.lock().open_in_new_tab(path, prepared);
+        entry.session.lock().open_in_new_tab(path, prepared);
     }
     if !fast.is_empty() {
-        announce_opened_files(app, &state, show_window);
+        announce_opened_files_for_window(app, entry, show_window);
     }
     // All at once, so that they share one Hancom or Word
     std::thread::scope(|scope| {
         for path in slow {
-            let (state, prepare) = (&state, &prepare);
+            let (entry, prepare) = (entry, &prepare);
             scope.spawn(move || {
                 let prepared = prepare(path);
-                state.session.lock().finish_converting(path, prepared);
-                announce_opened_files(app, state, false);
+                if entry.closed.load(Ordering::Relaxed) {
+                    return;
+                }
+                entry.session.lock().finish_converting(path, prepared);
+                announce_opened_files_for_window(app, entry, false);
             });
         }
     });
 }
 
-/// Shows an open PDF anew once another program has saved over it.
+fn spawn_viewer_window(
+    app: &tauri::AppHandle,
+    initial_session: WorkspaceSession,
+    bounds: win_platform::SavedWindowState,
+    title: Option<&str>,
+) -> Result<Arc<WindowEntry>, String> {
+    let state = app.state::<AppState>();
+    let label = state.next_viewer_label();
+    let entry = WindowEntry::new(label.clone(), initial_session, 0, false, true);
+    state.register_window(Arc::clone(&entry));
+
+    let win_title = title
+        .map(|t| format!("{t} — SuperPDF"))
+        .unwrap_or_else(|| "SuperPDF — 초경량 PDF 편집기 · 퀵 뷰어".into());
+
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        &label,
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title(&win_title)
+    .inner_size(bounds.width.max(960) as f64, bounds.height.max(640) as f64)
+    .min_inner_size(960.0, 640.0)
+    .resizable(true)
+    .visible(false)
+    .background_color(tauri::window::Color(0x2B, 0x2D, 0x30, 0xFF));
+
+    let win = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            state.remove_window(&label);
+            return Err(format!("새 뷰어 창 생성 실패: {e}"));
+        }
+    };
+
+    #[cfg(target_os = "windows")]
+    let hwnd = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(target_os = "windows"))]
+    let hwnd = 0isize;
+
+    entry.hwnd.store(hwnd, Ordering::SeqCst);
+    win_platform::apply_saved_window_bounds(hwnd, bounds);
+    if bounds.maximized {
+        win_platform::show_hwnd_maximized(hwnd);
+    } else {
+        let _ = win.show();
+    }
+    let _ = win.set_focus();
+    win_platform::bring_hwnd_to_foreground(hwnd);
+    state.set_last_focused(&label);
+
+    Ok(entry)
+}
+
+fn compute_anchor_bounds(app: &tauri::AppHandle, preferred_hwnd: Option<isize>) -> Option<win_platform::SavedWindowState> {
+    if let Some(h) = preferred_hwnd.filter(|&h| h != 0) {
+        if let Some(st) = win_platform::capture_window_state_for_hwnd(h) {
+            return Some(st);
+        }
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Some(primary) = state.resolve_primary_window_entry(app) {
+            let h = primary.hwnd.load(Ordering::SeqCst);
+            if let Some(st) = win_platform::capture_window_state_for_hwnd(h) {
+                return Some(st);
+            }
+        }
+    }
+    let base_dir = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| resolve_local_data_dir());
+    win_platform::load_saved_window_state(&base_dir)
+}
+
+/// Opens `paths` in a brand-new independent viewer window (sharing the live `PdfRenderer` and tile cache).
+fn open_files_in_new_window(app: &tauri::AppHandle, paths: &[PathBuf]) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+
+    let (fast, slow): (Vec<_>, Vec<_>) = paths.iter().partition(|p| is_fast_preview_file(p));
+    let mut new_session = state.new_empty_session();
+    let (cache_dir, prefer_com, margin_mm, renderer) = new_session.ingest_params();
+
+    for path in &fast {
+        let prepared = prepare_ingest_files(
+            std::slice::from_ref(path),
+            &cache_dir,
+            prefer_com,
+            margin_mm,
+            &renderer,
+        );
+        new_session.open_in_new_tab(path, prepared);
+    }
+    if !slow.is_empty() {
+        new_session.begin_converting(slow.len());
+    }
+
+    let title_owned = fast
+        .last()
+        .copied()
+        .or_else(|| paths.first())
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string());
+    let anchor = compute_anchor_bounds(app, None);
+    let bounds = win_platform::compute_cascaded_window_bounds(anchor, 1280, 840);
+
+    let Ok(entry) = spawn_viewer_window(app, new_session, bounds, title_owned.as_deref()) else {
+        return;
+    };
+
+    if !slow.is_empty() {
+        let app_clone = app.clone();
+        std::thread::scope(|scope| {
+            for path in slow {
+                let (entry, app_ref, cache_dir, renderer) =
+                    (&entry, &app_clone, &cache_dir, &renderer);
+                scope.spawn(move || {
+                    let prepared = prepare_ingest_files(
+                        std::slice::from_ref(path),
+                        cache_dir,
+                        prefer_com,
+                        margin_mm,
+                        renderer,
+                    );
+                    if entry.closed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    entry.session.lock().finish_converting(path, prepared);
+                    announce_opened_files_for_window(app_ref, entry, false);
+                });
+            }
+        });
+    }
+}
+
+/// Shows an open PDF anew once another program has saved over it (across all open viewer windows).
 fn follow_changed_files(app: tauri::AppHandle) {
     let state = app.state::<AppState>();
     let mut last_seen: HashMap<PathBuf, (u64, u128)> = HashMap::new();
     let mut unreadable: HashMap<PathBuf, (u64, u128)> = HashMap::new();
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        if state.hidden_in_tray.load(Ordering::SeqCst) {
+        let active_windows: Vec<Arc<WindowEntry>> = state
+            .all_windows()
+            .into_iter()
+            .filter(|e| !e.closed.load(Ordering::Relaxed) && !e.hidden_in_tray.load(Ordering::SeqCst))
+            .collect();
+        if active_windows.is_empty() {
             continue;
         }
-        let in_use = state.session.lock().files_in_use();
+        let mut in_use = HashSet::new();
+        for entry in &active_windows {
+            in_use.extend(entry.session.lock().files_in_use());
+        }
         last_seen.retain(|path, _| in_use.contains(path));
         unreadable.retain(|path, _| in_use.contains(path));
         for path in in_use {
             let now = file_stat(&path);
             // Until it looks the same twice it is still being written
             let settled = last_seen.insert(path.clone(), now) == Some(now);
-            if !settled
-                || unreadable.get(&path) == Some(&now)
-                || !state.session.lock().is_outdated(&path, now)
-            {
+            if !settled || unreadable.get(&path) == Some(&now) {
                 continue;
             }
-            let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
-            let paths = [path.clone()];
-            match prepare_ingest_files(&paths, &cache_dir, prefer_com, margin_mm, &renderer) {
-                Ok(files) => {
-                    let mut session = state.session.lock();
-                    files.into_iter().for_each(|f| session.take_new_version(f));
-                    drop(session);
-                    announce_opened_files(&app, &state, false);
-                }
-                // The other program does not let go of it yet
-                Err(SuperPdfError::Io(_)) => {}
-                // Not a complete PDF: the next change may make it one
-                Err(_) => {
-                    unreadable.insert(path, now);
+            let outdated_windows: Vec<Arc<WindowEntry>> = active_windows
+                .iter()
+                .filter(|e| e.session.lock().is_outdated(&path, now))
+                .cloned()
+                .collect();
+            if outdated_windows.is_empty() {
+                continue;
+            }
+            for entry in outdated_windows {
+                let (cache_dir, prefer_com, margin_mm, renderer) =
+                    entry.session.lock().ingest_params();
+                let paths = [path.clone()];
+                match prepare_ingest_files(&paths, &cache_dir, prefer_com, margin_mm, &renderer) {
+                    Ok(files) => {
+                        let mut session = entry.session.lock();
+                        files.into_iter().for_each(|f| session.take_new_version(f));
+                        drop(session);
+                        announce_opened_files_for_window(&app, &entry, false);
+                    }
+                    // The other program does not let go of it yet
+                    Err(SuperPdfError::Io(_)) => break,
+                    // Not a complete PDF: the next change may make it one
+                    Err(_) => {
+                        unreadable.insert(path.clone(), now);
+                        break;
+                    }
                 }
             }
         }
@@ -404,10 +776,12 @@ fn follow_changed_files(app: tauri::AppHandle) {
 /// Runs a slow read-only job on a copy of one tab, so the window and every other tab stay usable.
 async fn on_detached_tab<T: Send + 'static>(
     state: State<'_, AppState>,
+    window_label: &str,
     tab_id: &str,
     job: impl FnOnce(&WorkspaceSession) -> superpdf_core::Result<T> + Send + 'static,
 ) -> Result<T, String> {
-    let copy = state
+    let entry = state.window_entry(window_label)?;
+    let copy = entry
         .session
         .lock()
         .detach_tab(tab_id)
@@ -418,20 +792,37 @@ async fn on_detached_tab<T: Send + 'static>(
         .map_err(|e| e.to_string())
 }
 
-/// Moves open documents off `output_path` before the tab is written to it. The file copy, slow for large PDFs,
-/// runs without the session lock.
+/// Moves open documents off `output_path` across ALL open windows before the tab is written to it.
+/// The file copy, slow for large PDFs, runs without holding any session lock.
 fn back_up_open_sources(
     state: &AppState,
+    window_label: &str,
     tab_id: &str,
     output_path: &Path,
 ) -> superpdf_core::Result<()> {
-    let tab = state.session.lock().detach_tab(tab_id)?;
+    let entry = state
+        .window_entry(window_label)
+        .map_err(SuperPdfError::NotFound)?;
+    let tab = entry.session.lock().detach_tab(tab_id)?;
     tab.refuse_outdated_files()?;
-    let backups = state.session.lock().source_backups_for(output_path);
-    for backup in &backups {
-        backup.create()?;
+
+    let windows = state.all_windows();
+    let mut per_window_backups = Vec::new();
+    for win_entry in windows {
+        if win_entry.closed.load(Ordering::Relaxed) {
+            continue;
+        }
+        let backups = win_entry.session.lock().source_backups_for(output_path);
+        if !backups.is_empty() {
+            for backup in &backups {
+                backup.create()?;
+            }
+            per_window_backups.push((win_entry, backups));
+        }
     }
-    state.session.lock().use_source_backups(backups);
+    for (win_entry, backups) in per_window_backups {
+        win_entry.session.lock().use_source_backups(backups);
+    }
     Ok(())
 }
 
@@ -445,7 +836,12 @@ struct MemoryTrimReport {
 
 fn trim_app_memory_internal(app: &tauri::AppHandle) -> MemoryTrimReport {
     if let Some(state) = app.try_state::<AppState>() {
-        state.session.lock().trim_memory();
+        state.renderer.clear_caches();
+        for entry in state.all_windows() {
+            if !entry.closed.load(Ordering::Relaxed) {
+                entry.session.lock().trim_session_only();
+            }
+        }
     }
     let (trimmed, before_b, after_b) = win_platform::trim_process_tree_working_set();
     MemoryTrimReport {
@@ -455,15 +851,12 @@ fn trim_app_memory_internal(app: &tauri::AppHandle) -> MemoryTrimReport {
     }
 }
 
-fn show_main_window_from_tray(app: &tauri::AppHandle) {
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    state.hidden_in_tray.store(false, Ordering::SeqCst);
-    let hwnd = state.main_hwnd.load(Ordering::SeqCst);
-    let first_show = !state.has_shown_once.swap(true, Ordering::SeqCst);
+fn show_window_entry(app: &tauri::AppHandle, entry: &WindowEntry) {
+    entry.hidden_in_tray.store(false, Ordering::SeqCst);
+    let hwnd = entry.hwnd.load(Ordering::SeqCst);
+    let first_show = !entry.has_shown_once.swap(true, Ordering::SeqCst);
 
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_webview_window(&entry.label) {
         if first_show {
             let base_dir = app
                 .path()
@@ -488,24 +881,62 @@ fn show_main_window_from_tray(app: &tauri::AppHandle) {
         let _ = win.set_focus();
     }
     win_platform::bring_hwnd_to_foreground(hwnd);
-    let _ = app.emit("superpdf://restored-from-tray", ());
+    if let Some(state) = app.try_state::<AppState>() {
+        state.set_last_focused(&entry.label);
+    }
+    let _ = app.emit_to(&entry.label, "superpdf://restored-from-tray", ());
 }
 
-fn hide_main_window_to_tray(app: &tauri::AppHandle) {
-    // Save current window bounds BEFORE hiding while the window rect is still valid!
-    persist_main_window_state(app);
-    if let Some(state) = app.try_state::<AppState>() {
-        state.hidden_in_tray.store(true, Ordering::SeqCst);
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-        // The native preview can show the HWND while Tauri still considers it hidden.
-        #[cfg(target_os = "windows")]
-        if let Ok(hwnd) = win.hwnd() {
-            win_platform::hide_hwnd_if_visible(hwnd.0 as isize);
+fn show_windows_from_tray(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let all = state.all_windows();
+    let hidden: Vec<Arc<WindowEntry>> = all
+        .iter()
+        .filter(|e| !e.closed.load(Ordering::Relaxed) && e.hidden_in_tray.load(Ordering::SeqCst))
+        .cloned()
+        .collect();
+    if !hidden.is_empty() {
+        for entry in &hidden {
+            show_window_entry(app, entry);
         }
+        if let Some(primary) = state.resolve_primary_window_entry(app) {
+            show_window_entry(app, &primary);
+        }
+        return;
     }
-    let _ = app.emit("superpdf://hidden-to-tray", ());
+    if let Some(primary) = state.resolve_primary_window_entry(app) {
+        show_window_entry(app, &primary);
+    } else {
+        let empty = state.new_empty_session();
+        let anchor = compute_anchor_bounds(app, None);
+        let bounds = win_platform::compute_cascaded_window_bounds(anchor, 1360, 880);
+        let _ = spawn_viewer_window(app, empty, bounds, None);
+    }
+}
+
+fn hide_all_windows_to_tray(app: &tauri::AppHandle) {
+    // Save current active window bounds BEFORE hiding while the window rect is still valid!
+    persist_active_window_state(app);
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    for entry in state.all_windows() {
+        if entry.closed.load(Ordering::Relaxed) {
+            continue;
+        }
+        entry.hidden_in_tray.store(true, Ordering::SeqCst);
+        if let Some(win) = app.get_webview_window(&entry.label) {
+            let _ = win.hide();
+            // The native preview can show the HWND while Tauri still considers it hidden.
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = win.hwnd() {
+                win_platform::hide_hwnd_if_visible(hwnd.0 as isize);
+            }
+        }
+        let _ = app.emit_to(&entry.label, "superpdf://hidden-to-tray", ());
+    }
 
     let app_clone = app.clone();
     std::thread::spawn(move || {
@@ -515,7 +946,7 @@ fn hide_main_window_to_tray(app: &tauri::AppHandle) {
         std::thread::sleep(std::time::Duration::from_millis(1200));
         if app_clone
             .try_state::<AppState>()
-            .map(|st| st.hidden_in_tray.load(Ordering::SeqCst))
+            .map(|st| !st.has_any_visible_window())
             .unwrap_or(false)
         {
             let _ = trim_app_memory_internal(&app_clone);
@@ -559,26 +990,52 @@ struct DragDropPayload {
     y: f64,
 }
 
-#[tauri::command]
-fn get_snapshot(state: State<'_, AppState>) -> WorkspaceSnapshot {
-    state.session.lock().snapshot()
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DetachTabResult {
+    snapshot: WorkspaceSnapshot,
+    action: &'static str,
+    target_window_label: String,
+    closed_source_window: bool,
 }
 
 #[tauri::command]
-fn dismiss_open_failures(state: State<'_, AppState>) -> WorkspaceSnapshot {
-    state.session.lock().dismiss_open_failures()
+fn get_snapshot(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    Ok(state.window_entry(window.label())?.session.lock().snapshot())
 }
 
 #[tauri::command]
-fn notify_ui_ready(app: tauri::AppHandle, state: State<'_, AppState>) {
-    if state.hidden_in_tray.load(Ordering::SeqCst) {
+fn dismiss_open_failures(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    Ok(state
+        .window_entry(window.label())?
+        .session
+        .lock()
+        .dismiss_open_failures())
+}
+
+#[tauri::command]
+fn notify_ui_ready(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) {
+    let Ok(entry) = state.window_entry(window.label()) else {
+        return;
+    };
+    if entry.hidden_in_tray.load(Ordering::SeqCst) {
         return;
     }
-    let hwnd = state.main_hwnd.load(Ordering::SeqCst);
-    state.has_shown_once.store(true, Ordering::SeqCst);
-    if instant_preview::is_active() {
+    let hwnd = entry.hwnd.load(Ordering::SeqCst);
+    entry.has_shown_once.store(true, Ordering::SeqCst);
+    if window.label() == "main" && instant_preview::is_active() {
         instant_preview::handoff_to_tauri_window(hwnd);
-    } else if let Some(win) = app.get_webview_window("main") {
+    } else if let Some(win) = app.get_webview_window(window.label()) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -587,12 +1044,151 @@ fn notify_ui_ready(app: tauri::AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+async fn open_new_window(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<String, String> {
+    let src_label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let src_hwnd = state
+            .window_entry(&src_label)
+            .ok()
+            .map(|e| e.hwnd.load(Ordering::SeqCst));
+        let anchor = compute_anchor_bounds(&app, src_hwnd);
+        let bounds = win_platform::compute_cascaded_window_bounds(anchor, 1280, 840);
+        let new_session = state.new_empty_session();
+        let entry = spawn_viewer_window(&app, new_session, bounds, None)?;
+        Ok(entry.label.clone())
+    })
+    .await
+    .map_err(|e| format!("새 창 열기 작업 오류: {e}"))?
+}
+
+#[tauri::command]
+async fn detach_tab_to_window(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    tab_id: String,
+    use_cursor_pos: bool,
+) -> Result<DetachTabResult, String> {
+    let src_label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let src_entry = state.window_entry(&src_label)?;
+        let src_hwnd = src_entry.hwnd.load(Ordering::SeqCst);
+        let cursor = if use_cursor_pos {
+            win_platform::get_cursor_screen_pos()
+        } else {
+            None
+        };
+
+        // If dropped directly onto another visible SuperPDF window's top tab bar, dock into it!
+        if let Some((cx, cy)) = cursor {
+            let candidates = state.window_hwnd_candidates();
+            if let Some((target_label, true)) =
+                win_platform::find_topmost_window_at_point(&candidates, cx, cy, &src_label)
+            {
+                if let Ok(target_entry) = state.window_entry(&target_label) {
+                    let (transferred, src_snap, src_empty) = {
+                        let mut src_session = src_entry.session.lock();
+                        let transferred = src_session
+                            .take_tab(&tab_id)
+                            .map_err(|e| e.to_string())?;
+                        let snap = src_session.snapshot();
+                        let empty = src_session.is_empty();
+                        (transferred, snap, empty)
+                    };
+                    target_entry.session.lock().receive_tab(transferred, None);
+                    let _ = app.emit_to(&target_label, "superpdf://snapshot-updated", ());
+                    show_window_entry(&app, &target_entry);
+
+                    let mut closed_source_window = false;
+                    if src_empty && state.window_count() > 1 {
+                        src_entry.force_closing.store(true, Ordering::SeqCst);
+                        src_entry.closed.store(true, Ordering::SeqCst);
+                        if let Some(src_win) = app.get_webview_window(&src_label) {
+                            let _ = src_win.destroy();
+                            closed_source_window = true;
+                        }
+                    }
+
+                    return Ok(DetachTabResult {
+                        snapshot: src_snap,
+                        action: "docked",
+                        target_window_label: target_label,
+                        closed_source_window,
+                    });
+                }
+            }
+        }
+
+        let (new_session, tab_title, src_snap) = {
+            let mut src_session = src_entry.session.lock();
+            let transferred = src_session
+                .take_tab(&tab_id)
+                .map_err(|e| e.to_string())?;
+            let title = transferred.tab.title.clone();
+            let new_session = src_session.new_from_transferred_tab(transferred);
+            let snap = src_session.snapshot();
+            (new_session, title, snap)
+        };
+
+        let anchor = compute_anchor_bounds(&app, Some(src_hwnd));
+        let bounds = if let Some((cx, cy)) = cursor {
+            let (w, h) = anchor
+                .map(|a| (a.width, a.height))
+                .unwrap_or((1280, 840));
+            win_platform::compute_drop_window_bounds(cx, cy, w, h)
+        } else {
+            win_platform::compute_cascaded_window_bounds(anchor, 1280, 840)
+        };
+
+        let target_entry = spawn_viewer_window(&app, new_session, bounds, Some(&tab_title))?;
+        Ok(DetachTabResult {
+            snapshot: src_snap,
+            action: "new_window",
+            target_window_label: target_entry.label.clone(),
+            closed_source_window: false,
+        })
+    })
+    .await
+    .map_err(|e| format!("탭 새 창 분리 작업 오류: {e}"))?
+}
+
+#[tauri::command]
+fn get_new_window_modifier(app: tauri::AppHandle) -> win_platform::NewWindowModifier {
+    let base_dir = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| resolve_local_data_dir());
+    win_platform::load_new_window_modifier(&base_dir)
+}
+
+#[tauri::command]
+fn set_new_window_modifier(
+    app: tauri::AppHandle,
+    modifier: win_platform::NewWindowModifier,
+) -> Result<win_platform::NewWindowModifier, String> {
+    let base_dir = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| resolve_local_data_dir());
+    win_platform::save_new_window_modifier(&base_dir, modifier)
+        .map_err(|e| format!("새 창 단축키 설정 저장 실패: {e}"))?;
+    let _ = app.emit("superpdf://new-window-modifier-changed", modifier);
+    Ok(modifier)
+}
+
+#[tauri::command]
 async fn ingest_files(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     paths: Vec<String>,
     mode: String,
     insert_at: Option<usize>,
 ) -> Result<WorkspaceSnapshot, String> {
+    let entry = state.window_entry(window.label())?;
     let target = match mode.as_str() {
         "new_tab" => DropTargetMode::NewTab,
         "merge_at" => DropTargetMode::MergeAt(insert_at.unwrap_or(0)),
@@ -600,11 +1196,13 @@ async fn ingest_files(
     };
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     if path_bufs.is_empty() {
-        return Ok(state.session.lock().snapshot());
+        return Ok(entry.session.lock().snapshot());
     }
 
-    let tab_id = state.session.lock().active_tab_id();
-    let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
+    let (tab_id, (cache_dir, prefer_com, margin_mm, renderer)) = {
+        let session = entry.session.lock();
+        (session.active_tab_id(), session.ingest_params())
+    };
     let prepared = tauri::async_runtime::spawn_blocking(move || {
         prepare_ingest_files(&path_bufs, &cache_dir, prefer_com, margin_mm, &renderer)
     })
@@ -612,20 +1210,23 @@ async fn ingest_files(
     .map_err(|e| format!("파일 처리 작업 오류: {e}"))?
     .map_err(|e| e.to_string())?;
 
-    state
+    let res = entry
         .session
         .lock()
         .commit_to_tab(tab_id.as_deref(), prepared, target)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    res
 }
 
 #[tauri::command]
 async fn ingest_clipboard_bytes(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     base64_data: String,
     filename_hint: String,
     mode: String,
 ) -> Result<WorkspaceSnapshot, String> {
+    let entry = state.window_entry(window.label())?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64_data)
         .map_err(|e| format!("클립보드 데이터 디코딩 실패: {e}"))?;
@@ -634,8 +1235,10 @@ async fn ingest_clipboard_bytes(
     } else {
         DropTargetMode::MergeEnd
     };
-    let tab_id = state.session.lock().active_tab_id();
-    let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
+    let (tab_id, (cache_dir, prefer_com, margin_mm, renderer)) = {
+        let session = entry.session.lock();
+        (session.active_tab_id(), session.ingest_params())
+    };
     let prepared = tauri::async_runtime::spawn_blocking(move || {
         let file = write_pasted_file(&cache_dir, &filename_hint, &bytes)?;
         prepare_ingest_files(&[file], &cache_dir, prefer_com, margin_mm, &renderer)
@@ -644,21 +1247,30 @@ async fn ingest_clipboard_bytes(
     .map_err(|e| format!("클립보드 변환 작업 오류: {e}"))?
     .map_err(|e| e.to_string())?;
 
-    state
+    let res = entry
         .session
         .lock()
         .commit_to_tab(tab_id.as_deref(), prepared, target)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    res
 }
 
 #[tauri::command]
-fn new_tab(state: State<'_, AppState>) -> WorkspaceSnapshot {
-    state.session.lock().new_tab()
+fn new_tab(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    Ok(state.window_entry(window.label())?.session.lock().new_tab())
 }
 
 #[tauri::command]
-fn set_active_tab(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
+fn set_active_tab(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> Result<(), String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .set_active_tab(&tab_id)
@@ -667,11 +1279,13 @@ fn set_active_tab(state: State<'_, AppState>, tab_id: String) -> Result<(), Stri
 
 #[tauri::command]
 fn move_tab(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     to_index: usize,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .move_tab(&tab_id, to_index)
@@ -681,15 +1295,20 @@ fn move_tab(
 #[tauri::command]
 fn close_tab(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
 ) -> Result<WorkspaceSnapshot, String> {
+    let entry = state.window_entry(window.label())?;
+    let keep_paths = state.keep_paths_in_other_windows(window.label());
     let (snap, now_empty) = {
-        let mut guard = state.session.lock();
-        let snap = guard.close_tab(&tab_id).map_err(|e| e.to_string())?;
+        let mut guard = entry.session.lock();
+        let snap = guard
+            .close_tab_keeping_paths(&tab_id, &keep_paths)
+            .map_err(|e| e.to_string())?;
         (snap, guard.is_empty())
     };
-    if now_empty {
+    if now_empty && state.window_count() == 1 {
         let app_clone = app.clone();
         std::thread::spawn(move || {
             let _ = trim_app_memory_internal(&app_clone);
@@ -700,11 +1319,13 @@ fn close_tab(
 
 #[tauri::command]
 fn rename_tab(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     new_title: String,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .rename_tab(&tab_id, &new_title)
@@ -713,12 +1334,14 @@ fn rename_tab(
 
 #[tauri::command]
 fn reorder_page(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     from_index: usize,
     to_index: usize,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .reorder_page(&tab_id, from_index, to_index)
@@ -727,12 +1350,14 @@ fn reorder_page(
 
 #[tauri::command]
 fn move_pages(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_ids: Vec<String>,
     target_index: usize,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .move_pages(&tab_id, &node_ids, target_index)
@@ -741,12 +1366,14 @@ fn move_pages(
 
 #[tauri::command]
 fn rotate_pages(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_ids: Vec<String>,
     delta_deg: u16,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .rotate_pages(&tab_id, &node_ids, delta_deg)
@@ -755,11 +1382,13 @@ fn rotate_pages(
 
 #[tauri::command]
 fn delete_pages(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_ids: Vec<String>,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .delete_pages(&tab_id, &node_ids)
@@ -768,11 +1397,13 @@ fn delete_pages(
 
 #[tauri::command]
 fn duplicate_pages(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_ids: Vec<String>,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .duplicate_pages(&tab_id, &node_ids)
@@ -781,11 +1412,13 @@ fn duplicate_pages(
 
 #[tauri::command]
 fn split_at_page(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     after_index: usize,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .split_at_page(&tab_id, after_index)
@@ -794,12 +1427,14 @@ fn split_at_page(
 
 #[tauri::command]
 fn split_by_range(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     range_expr: String,
     keep_in_source: bool,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .split_by_range(&tab_id, &range_expr, keep_in_source)
@@ -808,12 +1443,14 @@ fn split_by_range(
 
 #[tauri::command]
 fn add_layer(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
     layer: EditLayer,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .add_layer(&tab_id, &node_id, layer)
@@ -822,12 +1459,14 @@ fn add_layer(
 
 #[tauri::command]
 fn remove_layer(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
     layer_id: String,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .remove_layer(&tab_id, &node_id, &layer_id)
@@ -836,11 +1475,13 @@ fn remove_layer(
 
 #[tauri::command]
 fn clear_page_layers(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .clear_page_layers(&tab_id, &node_id)
@@ -849,21 +1490,24 @@ fn clear_page_layers(
 
 #[tauri::command]
 async fn scan_tab_pii(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
 ) -> Result<Vec<PiiMatch>, String> {
     let id = tab_id.clone();
-    on_detached_tab(state, &tab_id, move |s| s.scan_tab_pii(&id)).await
+    on_detached_tab(state, window.label(), &tab_id, move |s| s.scan_tab_pii(&id)).await
 }
 
 #[tauri::command]
 fn apply_pii_layers(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     matches: Vec<PiiMatch>,
     use_mosaic: bool,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .apply_pii_layers(&tab_id, &matches, use_mosaic)
@@ -871,42 +1515,74 @@ fn apply_pii_layers(
 }
 
 #[tauri::command]
-fn undo(state: State<'_, AppState>) -> WorkspaceSnapshot {
-    state.session.lock().undo()
+fn undo(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    Ok(state.window_entry(window.label())?.session.lock().undo())
 }
 
 #[tauri::command]
-fn redo(state: State<'_, AppState>) -> WorkspaceSnapshot {
-    state.session.lock().redo()
+fn redo(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    Ok(state.window_entry(window.label())?.session.lock().redo())
 }
 
 #[tauri::command]
-fn clear_workspace(state: State<'_, AppState>) -> WorkspaceSnapshot {
-    state.session.lock().clear_workspace()
+fn clear_workspace(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    let entry = state.window_entry(window.label())?;
+    let keep_paths = state.keep_paths_in_other_windows(window.label());
+    let snap = entry
+        .session
+        .lock()
+        .clear_workspace_keeping_paths(&keep_paths);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn set_prefer_native_com(state: State<'_, AppState>, prefer: bool) -> WorkspaceSnapshot {
-    let mut s = state.session.lock();
-    s.set_prefer_native_com(prefer);
-    s.snapshot()
+fn set_prefer_native_com(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    prefer: bool,
+) -> Result<WorkspaceSnapshot, String> {
+    state.prefer_native_com.store(prefer, Ordering::Relaxed);
+    for entry in state.all_windows() {
+        entry.session.lock().set_prefer_native_com(prefer);
+    }
+    Ok(state.window_entry(window.label())?.session.lock().snapshot())
 }
 
 #[tauri::command]
-fn set_image_margin_mm(state: State<'_, AppState>, margin_mm: f32) -> WorkspaceSnapshot {
-    let mut s = state.session.lock();
-    s.set_image_margin_mm(margin_mm);
-    s.snapshot()
+fn set_image_margin_mm(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    margin_mm: f32,
+) -> Result<WorkspaceSnapshot, String> {
+    let clamped = margin_mm.clamp(0.0, 60.0);
+    state
+        .image_margin_mm_tenths
+        .store((clamped * 10.0).round() as u32, Ordering::Relaxed);
+    for entry in state.all_windows() {
+        entry.session.lock().set_image_margin_mm(clamped);
+    }
+    Ok(state.window_entry(window.label())?.session.lock().snapshot())
 }
 
 #[tauri::command]
 fn set_pages_role(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_ids: Vec<String>,
     role: PageRole,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .set_pages_role(&tab_id, &node_ids, role)
@@ -916,6 +1592,7 @@ fn set_pages_role(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn place_evidence_stamp(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
@@ -929,6 +1606,7 @@ fn place_evidence_stamp(
     append_multiple: bool,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .place_evidence_stamp(
@@ -948,6 +1626,7 @@ fn place_evidence_stamp(
 
 #[tauri::command]
 fn update_evidence_stamp(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
@@ -957,6 +1636,7 @@ fn update_evidence_stamp(
     sub_number: Option<String>,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .update_evidence_stamp(&tab_id, &node_id, &layer_id, prefix, number, sub_number)
@@ -966,6 +1646,7 @@ fn update_evidence_stamp(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn auto_number_evidence(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     prefix: String,
@@ -976,6 +1657,7 @@ fn auto_number_evidence(
     every_page: bool,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .auto_number_evidence(
@@ -992,6 +1674,7 @@ fn auto_number_evidence(
 
 #[tauri::command]
 fn paste_copied_page(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     source_tab_id: String,
     source_node_id: String,
@@ -999,6 +1682,7 @@ fn paste_copied_page(
     after_index: Option<usize>,
 ) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .paste_copied_page(&source_tab_id, &source_node_id, &target_tab_id, after_index)
@@ -1008,19 +1692,21 @@ fn paste_copied_page(
 #[tauri::command]
 async fn export_tab(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     tab_id: String,
     options: ExportOptions,
 ) -> Result<ExportReport, String> {
+    let win_label = window.label().to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _saving = state.save_lock.lock();
-        back_up_open_sources(&state, &tab_id, &options.output_path)?;
-        let saved = state.session.lock().detach_tab(&tab_id)?;
+        back_up_open_sources(&state, &win_label, &tab_id, &options.output_path)?;
+        let entry = state
+            .window_entry(&win_label)
+            .map_err(SuperPdfError::NotFound)?;
+        let saved = entry.session.lock().detach_tab(&tab_id)?;
         let report = saved.write_active_tab(&options)?;
-        state
-            .session
-            .lock()
-            .finish_export(&saved, &options, &report);
+        entry.session.lock().finish_export(&saved, &options, &report);
         Ok::<_, superpdf_core::SuperPdfError>(report)
     })
     .await
@@ -1030,13 +1716,14 @@ async fn export_tab(
 
 #[tauri::command]
 async fn export_tab_pngs(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     output_dir: String,
     width_px: u32,
 ) -> Result<Vec<String>, String> {
     let id = tab_id.clone();
-    let files = on_detached_tab(state, &tab_id, move |s| {
+    let files = on_detached_tab(state, window.label(), &tab_id, move |s| {
         s.export_tab_pages_as_pngs(&id, Path::new(&output_dir), width_px)
     })
     .await?;
@@ -1047,14 +1734,26 @@ async fn export_tab_pngs(
 }
 
 #[tauri::command]
-async fn extract_tab_text(state: State<'_, AppState>, tab_id: String) -> Result<String, String> {
+async fn extract_tab_text(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> Result<String, String> {
     let id = tab_id.clone();
-    on_detached_tab(state, &tab_id, move |s| s.extract_tab_all_text(&id)).await
+    on_detached_tab(state, window.label(), &tab_id, move |s| {
+        s.extract_tab_all_text(&id)
+    })
+    .await
 }
 
 #[tauri::command]
-fn reverse_pages(state: State<'_, AppState>, tab_id: String) -> Result<WorkspaceSnapshot, String> {
+fn reverse_pages(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> Result<WorkspaceSnapshot, String> {
     state
+        .window_entry(window.label())?
         .session
         .lock()
         .reverse_pages(&tab_id)
@@ -1063,37 +1762,50 @@ fn reverse_pages(state: State<'_, AppState>, tab_id: String) -> Result<Workspace
 
 #[tauri::command]
 async fn search_tab_text(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     query: String,
 ) -> Result<Vec<SearchHit>, String> {
     let id = tab_id.clone();
-    on_detached_tab(state, &tab_id, move |s| s.search_tab_text(&id, &query)).await
+    on_detached_tab(state, window.label(), &tab_id, move |s| {
+        s.search_tab_text(&id, &query)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn get_tab_bookmarks(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
 ) -> Result<Vec<BookmarkItem>, String> {
     let id = tab_id.clone();
-    on_detached_tab(state, &tab_id, move |s| s.get_tab_bookmarks(&id)).await
+    on_detached_tab(state, window.label(), &tab_id, move |s| {
+        s.get_tab_bookmarks(&id)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn navigate_sibling_image(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     tab_id: String,
     delta: i32,
 ) -> Result<WorkspaceSnapshot, String> {
+    let win_label = window.label().to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let shown = state.session.lock().viewer_image(&tab_id);
+        let entry = state
+            .window_entry(&win_label)
+            .map_err(SuperPdfError::NotFound)?;
+        let shown = entry.session.lock().viewer_image(&tab_id);
         let Some(shown) = shown else {
-            return Ok(state.session.lock().snapshot());
+            return Ok(entry.session.lock().snapshot());
         };
         let next = shown.step(delta)?;
-        let snapshot = state.session.lock().show_next_image(&tab_id, &shown, next);
+        let snapshot = entry.session.lock().show_next_image(&tab_id, &shown, next);
         Ok::<_, superpdf_core::SuperPdfError>(snapshot)
     })
     .await
@@ -1103,10 +1815,12 @@ async fn navigate_sibling_image(
 
 #[tauri::command]
 async fn paste_os_clipboard_files(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     mode: String,
     insert_at: Option<usize>,
 ) -> Result<Option<WorkspaceSnapshot>, String> {
+    let entry = state.window_entry(window.label())?;
     let paths = win_platform::read_clipboard_file_paths();
     if paths.is_empty() {
         return Ok(None);
@@ -1117,8 +1831,10 @@ async fn paste_os_clipboard_files(
         _ => DropTargetMode::MergeEnd,
     };
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let tab_id = state.session.lock().active_tab_id();
-    let (cache_dir, prefer_com, margin_mm, renderer) = state.session.lock().ingest_params();
+    let (tab_id, (cache_dir, prefer_com, margin_mm, renderer)) = {
+        let session = entry.session.lock();
+        (session.active_tab_id(), session.ingest_params())
+    };
     let prepared = tauri::async_runtime::spawn_blocking(move || {
         prepare_ingest_files(&path_bufs, &cache_dir, prefer_com, margin_mm, &renderer)
     })
@@ -1126,29 +1842,37 @@ async fn paste_os_clipboard_files(
     .map_err(|e| format!("클립보드 파일 처리 오류: {e}"))?
     .map_err(|e| e.to_string())?;
 
-    state
+    let res = entry
         .session
         .lock()
         .commit_to_tab(tab_id.as_deref(), prepared, target)
         .map(Some)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    res
 }
 
 #[tauri::command]
-fn get_save_dir(state: State<'_, AppState>, tab_id: String) -> Option<String> {
-    let session = state.session.lock();
+fn get_save_dir(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    tab_id: String,
+) -> Option<String> {
+    let entry = state.window_entry(window.label()).ok()?;
+    let session = entry.session.lock();
     let dir = session.save_dir(&tab_id)?;
     Some(dir.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
 async fn get_image_metadata(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
 ) -> Result<ImageDetailedInfo, String> {
+    let entry = state.window_entry(window.label())?;
     let img_path = {
-        let guard = state.session.lock();
+        let guard = entry.session.lock();
         guard
             .resolve_page_original_image_path(&tab_id, &node_id)
             .ok_or_else(|| "원본 이미지 파일을 찾을 수 없습니다.".to_string())?
@@ -1162,13 +1886,18 @@ async fn get_image_metadata(
 #[tauri::command]
 async fn delete_sibling_image(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     tab_id: String,
 ) -> Result<WorkspaceSnapshot, String> {
+    let win_label = window.label().to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let shown = state.session.lock().deletable_viewer_image(&tab_id)?;
+        let entry = state
+            .window_entry(&win_label)
+            .map_err(SuperPdfError::NotFound)?;
+        let shown = entry.session.lock().deletable_viewer_image(&tab_id)?;
         let next = shown.delete_and_step(win_platform::move_file_to_recycle_bin)?;
-        let snapshot = state
+        let snapshot = entry
             .session
             .lock()
             .finish_image_delete(&tab_id, &shown, next);
@@ -1181,12 +1910,14 @@ async fn delete_sibling_image(
 
 #[tauri::command]
 fn reveal_image_in_explorer(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
 ) -> Result<(), String> {
+    let entry = state.window_entry(window.label())?;
     let img_path = {
-        let guard = state.session.lock();
+        let guard = entry.session.lock();
         guard
             .resolve_page_original_image_path(&tab_id, &node_id)
             .ok_or_else(|| "원본 이미지 파일을 찾을 수 없습니다.".to_string())?
@@ -1194,11 +1925,7 @@ fn reveal_image_in_explorer(
     win_platform::reveal_file_in_explorer(&img_path)
 }
 
-fn persist_main_window_state(app: &tauri::AppHandle) {
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    let hwnd = state.main_hwnd.load(Ordering::SeqCst);
+fn persist_window_state_for_hwnd(app: &tauri::AppHandle, hwnd: isize) {
     if hwnd == 0 {
         return;
     }
@@ -1209,9 +1936,56 @@ fn persist_main_window_state(app: &tauri::AppHandle) {
     win_platform::save_window_state_for_hwnd(hwnd, &base_dir);
 }
 
+fn persist_active_window_state(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if let Some(primary) = state.resolve_primary_window_entry(app) {
+        persist_window_state_for_hwnd(app, primary.hwnd.load(Ordering::SeqCst));
+    }
+}
+
 #[tauri::command]
 fn hide_to_tray(app: tauri::AppHandle) {
-    hide_main_window_to_tray(&app);
+    hide_all_windows_to_tray(&app);
+}
+
+#[tauri::command]
+fn close_empty_window_or_hide_to_tray(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) {
+    if state.window_count() > 1 {
+        if let Ok(entry) = state.window_entry(window.label()) {
+            persist_window_state_for_hwnd(&app, entry.hwnd.load(Ordering::SeqCst));
+            entry.force_closing.store(true, Ordering::SeqCst);
+            entry.closed.store(true, Ordering::SeqCst);
+        }
+        let _ = window.destroy();
+    } else {
+        hide_all_windows_to_tray(&app);
+    }
+}
+
+#[tauri::command]
+fn close_current_window(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) {
+    if let Ok(entry) = state.window_entry(window.label()) {
+        persist_window_state_for_hwnd(&app, entry.hwnd.load(Ordering::SeqCst));
+        entry.force_closing.store(true, Ordering::SeqCst);
+        entry.closed.store(true, Ordering::SeqCst);
+    }
+    if state.window_count() <= 1 {
+        wait_for_running_save(&app);
+        apply_silent_staged_update_on_exit(&app);
+        app.exit(0);
+    } else {
+        let _ = window.destroy();
+    }
 }
 
 #[tauri::command]
@@ -1241,11 +2015,26 @@ async fn trim_memory_now(app: tauri::AppHandle) -> Result<MemoryTrimReport, Stri
 }
 
 #[tauri::command]
-fn quit_app(app: tauri::AppHandle) {
+fn quit_app(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> bool {
+    if !force.unwrap_or(false) {
+        if let Some(dirty_label) = state.any_dirty_window_label(Some(window.label())) {
+            if let Ok(dirty_entry) = state.window_entry(&dirty_label) {
+                show_window_entry(&app, &dirty_entry);
+                let _ = app.emit_to(&dirty_label, "superpdf://close-requested", "app");
+                return false;
+            }
+        }
+    }
     wait_for_running_save(&app);
-    persist_main_window_state(&app);
+    persist_active_window_state(&app);
     apply_silent_staged_update_on_exit(&app);
     app.exit(0);
+    true
 }
 
 #[tauri::command]
@@ -1270,7 +2059,7 @@ fn open_windows_default_apps() -> Result<(), String> {
 
 #[tauri::command]
 fn list_stamps(state: State<'_, AppState>) -> Vec<RegisteredStamp> {
-    state.session.lock().list_stamps()
+    superpdf_core::stamps::list_stamps(&state.stamps_dir)
 }
 
 #[tauri::command]
@@ -1281,11 +2070,14 @@ fn register_stamp_from_file(
     remove_white_bg: bool,
     default_size_mm: f32,
 ) -> Result<RegisteredStamp, String> {
-    state
-        .session
-        .lock()
-        .register_stamp_from_file(&PathBuf::from(path), name, remove_white_bg, default_size_mm)
-        .map_err(|e| e.to_string())
+    superpdf_core::stamps::register_stamp_from_file(
+        &state.stamps_dir,
+        &PathBuf::from(path),
+        name,
+        remove_white_bg,
+        default_size_mm,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1299,20 +2091,19 @@ fn register_stamp_from_bytes(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64_data)
         .map_err(|e| format!("도장 이미지 디코딩 실패: {e}"))?;
-    state
-        .session
-        .lock()
-        .register_stamp_from_bytes(&bytes, name, remove_white_bg, default_size_mm)
-        .map_err(|e| e.to_string())
+    superpdf_core::stamps::register_stamp_from_bytes(
+        &state.stamps_dir,
+        &bytes,
+        name,
+        remove_white_bg,
+        default_size_mm,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn delete_stamp(state: State<'_, AppState>, stamp_id: String) -> Result<Vec<RegisteredStamp>, String> {
-    state
-        .session
-        .lock()
-        .delete_stamp(&stamp_id)
-        .map_err(|e| e.to_string())
+    superpdf_core::stamps::delete_stamp(&state.stamps_dir, &stamp_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1403,7 +2194,7 @@ async fn stage_github_update(
 
 fn collect_open_relaunch_files(app: &tauri::AppHandle) -> Vec<PathBuf> {
     app.try_state::<AppState>()
-        .map(|st| st.session.lock().open_original_file_paths())
+        .map(|st| st.all_open_original_file_paths())
         .unwrap_or_default()
 }
 
@@ -1428,11 +2219,11 @@ fn apply_staged_update_now(app: tauri::AppHandle, relaunch: bool) -> Result<bool
         return Ok(false);
     };
     if relaunch {
-        persist_main_window_state(&app);
-    let open_files = collect_open_relaunch_files(&app);
+        persist_active_window_state(&app);
+        let open_files = collect_open_relaunch_files(&app);
         updater::save_relaunch_args(&open_files);
     }
-    persist_main_window_state(&app);
+    persist_active_window_state(&app);
     win_platform::disable_single_instance_handoff();
     updater::launch_update_applier(
         &staged.asset_path,
@@ -1452,7 +2243,7 @@ async fn download_and_apply_update(
     asset_name: String,
     install_kind: String,
 ) -> Result<String, String> {
-    persist_main_window_state(&app);
+    persist_active_window_state(&app);
     let open_files = collect_open_relaunch_files(&app);
     let cached_staged = app
         .try_state::<AppState>()
@@ -1564,6 +2355,7 @@ async fn download_and_apply_update(
 #[allow(clippy::too_many_arguments)]
 async fn export_selected_pages(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     tab_id: String,
     node_ids: Vec<String>,
     format: ExportDocFormat,
@@ -1573,13 +2365,17 @@ async fn export_selected_pages(
     compression: CompressionPreset,
     corporate_footer: Option<CorporateFooter>,
 ) -> Result<SelectedExportReport, String> {
+    let win_label = window.label().to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let output_path = PathBuf::from(output_path);
         if format == ExportDocFormat::Pdf {
-            back_up_open_sources(&state, &tab_id, &output_path)?;
+            back_up_open_sources(&state, &win_label, &tab_id, &output_path)?;
         }
-        let job = state.session.lock().prepare_selected_pages_export(
+        let entry = state
+            .window_entry(&win_label)
+            .map_err(SuperPdfError::NotFound)?;
+        let job = entry.session.lock().prepare_selected_pages_export(
             &tab_id,
             &node_ids,
             format,
@@ -1603,11 +2399,15 @@ fn list_printers() -> Vec<win_print::PrinterInfo> {
 
 #[tauri::command]
 async fn open_printer_properties(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     printer_name: String,
     existing_devmode_b64: Option<String>,
 ) -> Result<Option<win_print::PrinterDevModeResult>, String> {
-    let owner_hwnd = state.main_hwnd.load(Ordering::SeqCst);
+    let owner_hwnd = state
+        .window_entry(window.label())
+        .map(|e| e.hwnd.load(Ordering::SeqCst))
+        .unwrap_or(0);
     tauri::async_runtime::spawn_blocking(move || {
         win_print::open_native_printer_properties(
             owner_hwnd,
@@ -1623,6 +2423,7 @@ async fn open_printer_properties(
 #[allow(clippy::too_many_arguments)]
 async fn print_tab(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     page_indices: Vec<usize>,
@@ -1639,9 +2440,10 @@ async fn print_tab(
     if page_indices.is_empty() {
         return Err("인쇄할 페이지가 없습니다.".into());
     }
-    let renderer = state.session.lock().renderer();
+    let win_label = window.label().to_string();
+    let renderer = Arc::clone(&state.renderer);
     let id = tab_id.clone();
-    let (temp_pdf_path, doc_title, _dims) = on_detached_tab(state, &tab_id, move |s| {
+    let (temp_pdf_path, doc_title, _dims) = on_detached_tab(state, &win_label, &tab_id, move |s| {
         s.export_pages_subset_to_temp_pdf(&id, &page_indices, corporate_footer)
     })
     .await?;
@@ -1663,7 +2465,8 @@ async fn print_tab(
     let res = tauri::async_runtime::spawn_blocking(move || {
         let result =
             win_print::print_pdf_to_windows_printer(&temp_pdf_path, &renderer, &spec, |cur, tot| {
-                let _ = app_clone.emit(
+                let _ = app_clone.emit_to(
+                    &win_label,
                     "superpdf://print-progress",
                     win_print::PrintProgress {
                         current: cur,
@@ -1706,13 +2509,15 @@ fn get_clipboard_sequence_number() -> u32 {
 
 #[tauri::command]
 async fn copy_page_image_to_clipboard(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
     width_px: u32,
     crop: Option<NormalizedRect>,
 ) -> Result<ClipboardCopyResult, String> {
-    let (node, pdf_path, stamps_dir, renderer) = state
+    let entry = state.window_entry(window.label())?;
+    let (node, pdf_path, stamps_dir, renderer) = entry
         .session
         .lock()
         .page_render_inputs(&tab_id, &node_id)
@@ -1743,12 +2548,14 @@ async fn copy_page_image_to_clipboard(
 
 #[tauri::command]
 async fn render_page_png_base64(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     tab_id: String,
     node_id: String,
     width_px: u32,
 ) -> Result<String, String> {
-    let (node, pdf_path, stamps_dir, renderer) = state
+    let entry = state.window_entry(window.label())?;
+    let (node, pdf_path, stamps_dir, renderer) = entry
         .session
         .lock()
         .page_render_inputs(&tab_id, &node_id)
@@ -1775,6 +2582,10 @@ async fn render_page_png_base64(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Capture live hardware Shift/Ctrl key state at T=0.05ms BEFORE any disk/IPC/WebView2 init
+    // so Explorer Shift/Ctrl + Double-Click is captured even if the user releases quickly!
+    let (shift_down_at_launch, ctrl_down_at_launch) = win_platform::query_async_shift_ctrl_state();
+
     // 0. Native Win32 Update Applier Mode (`SuperPDF_Updater_<pid>.exe --apply-update-job <job.json>`):
     //    Runs at T=1ms with a native Win32 progress bar window (ZERO PowerShell / ZERO WebView2)!
     {
@@ -1814,6 +2625,12 @@ pub fn run() {
     }
 
     let boot_hidden_in_tray = start_in_tray && cli_files.is_empty();
+    let early_base_dir = resolve_local_data_dir();
+    let configured_new_window_mod = win_platform::load_new_window_modifier(&early_base_dir);
+    let open_in_new_window = allow_new_window
+        || (!is_update_relaunch
+            && !boot_hidden_in_tray
+            && configured_new_window_mod.matches(shift_down_at_launch, ctrl_down_at_launch));
 
     // 1.5. If a native update applier is ALREADY running right now (e.g. user clicked SuperPDF
     //      immediately after closing it while WebView2 was still tearing down), hand off to the
@@ -1824,16 +2641,14 @@ pub fn run() {
 
     // 2. Ultra-fast (< 0.5ms) Win32 Named Pipe Single-Instance handoff:
     //    - If launched with `--tray` and an instance is already running, exit silently without popping it up.
-    //    - Otherwise forward files/focus to the running instance (waking from system tray in ~40ms!).
-    if !allow_new_window {
-        if boot_hidden_in_tray {
-            if win_platform::is_existing_instance_running() || !win_platform::claim_main_instance(0)
-            {
-                return;
-            }
-        } else if win_platform::forward_to_main_instance(&cli_files) {
+    //    - Otherwise forward files/focus (plus `open_in_new_window` when Shift/Ctrl/Shift+Ctrl was held
+    //      in Explorer!) to the running instance so the new viewer window reuses the warm WebView2 & PDFium!
+    if boot_hidden_in_tray {
+        if win_platform::is_existing_instance_running() || !win_platform::claim_main_instance(0) {
             return;
         }
+    } else if win_platform::forward_to_main_instance(&cli_files, open_in_new_window) {
+        return;
     }
 
     // 2.5. Zero-click submarine patch on restart:
@@ -1859,7 +2674,6 @@ pub fn run() {
         .collect();
     let use_instant_preview = !fast_cli_files.is_empty();
 
-    let early_base_dir = resolve_local_data_dir();
     let saved_window_state = win_platform::load_saved_window_state(&early_base_dir);
 
     if use_instant_preview {
@@ -1998,20 +2812,33 @@ pub fn run() {
                     WorkspaceSession::with_stamps_dir(cache_dir, stamps_dir, &search_dirs)
                 });
 
+            let (cache_dir, prefer_com, margin_mm, renderer) = session.ingest_params();
+            let stamps_dir = session.stamps_dir().to_path_buf();
+            let main_entry = WindowEntry::new(
+                "main".into(),
+                session,
+                main_hwnd,
+                boot_hidden_in_tray,
+                !boot_hidden_in_tray,
+            );
+            let mut windows_map = HashMap::new();
+            windows_map.insert("main".into(), Arc::clone(&main_entry));
+
             let render_worker = PriorityRenderWorker::spawn();
 
             app.manage(AppState {
-                session: Mutex::new(session),
+                windows: Mutex::new(windows_map),
+                last_focused_window: Mutex::new("main".into()),
+                next_window_seq: AtomicU64::new(1),
+                renderer,
+                cache_dir,
+                stamps_dir,
+                prefer_native_com: AtomicBool::new(prefer_com),
+                image_margin_mm_tenths: AtomicU32::new((margin_mm * 10.0).round() as u32),
                 staged_update: Mutex::new(None),
                 render_worker,
-                main_hwnd: AtomicIsize::new(main_hwnd),
-                hidden_in_tray: AtomicBool::new(boot_hidden_in_tray),
-                has_shown_once: AtomicBool::new(!boot_hidden_in_tray),
                 tray_autostart_item: Mutex::new(None),
                 save_lock: Mutex::new(()),
-                open_update_queued: AtomicBool::new(false),
-                open_update_shows_window: AtomicBool::new(false),
-                last_open_update: Mutex::new(None),
             });
 
             // Build native Windows System Tray icon + right-click menu
@@ -2019,6 +2846,8 @@ pub fn run() {
                 let autostart_now = win_platform::is_autostart_tray_enabled();
                 let open_item =
                     MenuItem::with_id(app, "tray_open", "SuperPDF 열기", true, None::<&str>)?;
+                let new_win_item =
+                    MenuItem::with_id(app, "tray_new_window", "새 창 열기", true, None::<&str>)?;
                 let autostart_item = CheckMenuItem::with_id(
                     app,
                     "tray_autostart",
@@ -2037,6 +2866,7 @@ pub fn run() {
                     app,
                     &[
                         &open_item,
+                        &new_win_item,
                         &autostart_item,
                         &sep1,
                         &trim_item,
@@ -2061,13 +2891,19 @@ pub fn run() {
                             button: MouseButton::Left,
                             ..
                         } => {
-                            show_main_window_from_tray(tray.app_handle());
+                            show_windows_from_tray(tray.app_handle());
                         }
                         _ => {}
                     })
                     .on_menu_event(|app_handle, event| match event.id.as_ref() {
                         "tray_open" => {
-                            show_main_window_from_tray(app_handle);
+                            show_windows_from_tray(app_handle);
+                        }
+                        "tray_new_window" => {
+                            let handle = app_handle.clone();
+                            std::thread::spawn(move || {
+                                open_files_in_new_window(&handle, &[]);
+                            });
                         }
                         "tray_autostart" => {
                             let next_val = !win_platform::is_autostart_tray_enabled();
@@ -2088,15 +2924,18 @@ pub fn run() {
                         }
                         "tray_quit" => {
                             wait_for_running_save(app_handle);
-                            let has_dirty = app_handle
+                            let dirty_label = app_handle
                                 .try_state::<AppState>()
-                                .map(|st| st.session.lock().has_unsaved_changes())
-                                .unwrap_or(false);
-                            if has_dirty {
-                                show_main_window_from_tray(app_handle);
-                                let _ = app_handle.emit("superpdf://close-requested", ());
+                                .and_then(|st| st.any_dirty_window_label(None));
+                            if let Some(label) = dirty_label {
+                                if let Some(st) = app_handle.try_state::<AppState>() {
+                                    if let Ok(entry) = st.window_entry(&label) {
+                                        show_window_entry(app_handle, &entry);
+                                    }
+                                }
+                                let _ = app_handle.emit_to(&label, "superpdf://close-requested", "app");
                             } else {
-                                persist_main_window_state(app_handle);
+                                persist_active_window_state(app_handle);
                                 apply_silent_staged_update_on_exit(app_handle);
                                 app_handle.exit(0);
                             }
@@ -2110,13 +2949,40 @@ pub fn run() {
                 let _ = tray_builder.build(app)?;
             }
 
-            // Start Win32 Named Pipe Single-Instance server for instant (~40-80ms) warm file opens!
+            // Start Win32 Named Pipe Single-Instance server for instant (< 60ms) warm file opens
+            // AND Shift/Ctrl/Shift+Ctrl new-window opens!
             let ipc_app = app.handle().clone();
-            win_platform::start_single_instance_server(move |incoming_paths| {
-                if !incoming_paths.is_empty() {
-                    open_in_new_tabs(&ipc_app, &incoming_paths, true);
+            win_platform::start_single_instance_server(move |incoming_paths, new_window| {
+                let Some(state) = ipc_app.try_state::<AppState>() else {
+                    return;
+                };
+                if new_window {
+                    // Reuse a hidden, completely empty tray window only if NO window is visible;
+                    // whenever any window is visible (or tray holds open tabs), open a fresh viewer window!
+                    let reuse_empty_tray = !state.has_any_visible_window()
+                        && state.window_count() == 1
+                        && state
+                            .resolve_primary_window_entry(&ipc_app)
+                            .is_some_and(|e| e.session.lock().is_empty());
+                    if reuse_empty_tray {
+                        if let Some(entry) = state.resolve_primary_window_entry(&ipc_app) {
+                            if !incoming_paths.is_empty() {
+                                open_in_new_tabs_for_window(&ipc_app, &entry, &incoming_paths, true);
+                            } else {
+                                show_window_entry(&ipc_app, &entry);
+                            }
+                            return;
+                        }
+                    }
+                    open_files_in_new_window(&ipc_app, &incoming_paths);
+                } else if !incoming_paths.is_empty() {
+                    if let Some(entry) = state.resolve_primary_window_entry(&ipc_app) {
+                        open_in_new_tabs_for_window(&ipc_app, &entry, &incoming_paths, true);
+                    } else {
+                        open_files_in_new_window(&ipc_app, &incoming_paths);
+                    }
                 } else if !instant_preview::is_active() {
-                    show_main_window_from_tray(&ipc_app);
+                    show_windows_from_tray(&ipc_app);
                 }
             });
 
@@ -2127,12 +2993,7 @@ pub fn run() {
                 if std::env::current_exe()
                     .is_ok_and(|exe| updater::find_pids_for_exe(&exe).is_empty())
                 {
-                    let cache_dir = watching_app
-                        .state::<AppState>()
-                        .session
-                        .lock()
-                        .ingest_params()
-                        .0;
+                    let cache_dir = watching_app.state::<AppState>().cache_dir.clone();
                     superpdf_core::session::remove_old_copies(&cache_dir);
                 }
                 follow_changed_files(watching_app)
@@ -2142,7 +3003,10 @@ pub fn run() {
             let deferred = std::mem::take(&mut *deferred_slot.lock());
             if !deferred.is_empty() {
                 let def_app = app.handle().clone();
-                std::thread::spawn(move || open_in_new_tabs(&def_app, &deferred, false));
+                let def_entry = Arc::clone(&main_entry);
+                std::thread::spawn(move || {
+                    open_in_new_tabs_for_window(&def_app, &def_entry, &deferred, false)
+                });
             }
 
             if boot_hidden_in_tray {
@@ -2157,7 +3021,7 @@ pub fn run() {
                         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                         if trim_app
                             .try_state::<AppState>()
-                            .map(|st| st.hidden_in_tray.load(Ordering::SeqCst))
+                            .map(|st| !st.has_any_visible_window())
                             .unwrap_or(false)
                         {
                             let _ = trim_app_memory_internal(&trim_app);
@@ -2173,9 +3037,11 @@ pub fn run() {
                     std::thread::sleep(std::time::Duration::from_secs(4));
                     if instant_preview::is_active() {
                         if let Some(state) = fallback_app.try_state::<AppState>() {
-                            instant_preview::handoff_to_tauri_window(
-                                state.main_hwnd.load(Ordering::SeqCst),
-                            );
+                            if let Ok(entry) = state.window_entry("main") {
+                                instant_preview::handoff_to_tauri_window(
+                                    entry.hwnd.load(Ordering::SeqCst),
+                                );
+                            }
                         }
                     }
                 });
@@ -2215,10 +3081,7 @@ pub fn run() {
             if parts.len() >= 2 && parts[0] == "stamp" {
                 let stamp_id = parts[1];
                 let state = ctx.app_handle().state::<AppState>();
-                let path = {
-                    let guard = state.session.lock();
-                    superpdf_core::stamps::stamp_png_path(guard.stamps_dir(), stamp_id)
-                };
+                let path = superpdf_core::stamps::stamp_png_path(&state.stamps_dir, stamp_id);
                 if let Ok(png_bytes) = std::fs::read(&path) {
                     responder.respond(
                         tauri::http::Response::builder()
@@ -2240,16 +3103,20 @@ pub fn run() {
                 let width_px = parts[3].parse::<u32>().unwrap_or(PREVIEW_RENDER_WIDTH);
                 let app = ctx.app_handle();
                 let state = app.state::<AppState>();
+                let Ok(entry) = state.window_entry(ctx.webview_label()) else {
+                    responder.respond(build_404_response());
+                    return;
+                };
                 // This runs on the window's own thread: answer from the cache at once, and leave whatever
                 // may have to wait (session lock, PDFium, compression) to the render threads
-                let cached = state.session.try_lock().and_then(|session| {
+                let cached = entry.session.try_lock().and_then(|session| {
                     PageImage::find(&session, tab_id, node_id)?.cached(width_px)
                 });
                 match cached {
                     Some(tile) => responder.respond(build_tile_response(tile)),
                     // Main viewport pages jump ahead of thumbnails
                     None => state.render_worker.enqueue(RenderJob {
-                        app: app.clone(),
+                        entry,
                         tab_id: tab_id.to_string(),
                         node_id: node_id.to_string(),
                         width_px,
@@ -2262,39 +3129,70 @@ pub fn run() {
             responder.respond(build_404_response());
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let app_handle = window.app_handle();
-                wait_for_running_save(app_handle);
-                persist_main_window_state(app_handle);
-                let has_dirty = app_handle
-                    .try_state::<AppState>()
-                    .map(|st| st.session.lock().has_unsaved_changes())
-                    .unwrap_or(false);
-                if has_dirty {
-                    api.prevent_close();
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                    let _ = window.emit("superpdf://close-requested", ());
-                } else {
-                    apply_silent_staged_update_on_exit(app_handle);
+            let app_handle = window.app_handle();
+            let label = window.label();
+            match event {
+                tauri::WindowEvent::Focused(true) => {
+                    if let Some(st) = app_handle.try_state::<AppState>() {
+                        st.set_last_focused(label);
+                    }
                 }
-            }
-            if let tauri::WindowEvent::DragDrop(dd) = event {
-                match dd {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    wait_for_running_save(app_handle);
+                    if let Some(st) = app_handle.try_state::<AppState>() {
+                        if let Ok(entry) = st.window_entry(label) {
+                            persist_window_state_for_hwnd(
+                                app_handle,
+                                entry.hwnd.load(Ordering::SeqCst),
+                            );
+                            let force = entry.force_closing.load(Ordering::SeqCst);
+                            let has_dirty = !force && entry.session.lock().has_unsaved_changes();
+                            if has_dirty {
+                                api.prevent_close();
+                                let _ = window.unminimize();
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                                let _ = app_handle.emit_to(
+                                    label,
+                                    "superpdf://close-requested",
+                                    "window",
+                                );
+                                return;
+                            }
+                            entry.closed.store(true, Ordering::SeqCst);
+                        }
+                        if st.window_count() <= 1 {
+                            apply_silent_staged_update_on_exit(app_handle);
+                        }
+                    }
+                }
+                tauri::WindowEvent::Destroyed => {
+                    if let Some(st) = app_handle.try_state::<AppState>() {
+                        if let Some(removed) = st.remove_window(label) {
+                            let paths = removed.session.lock().backing_pdf_paths();
+                            st.evict_paths_not_open_anywhere(paths);
+                        }
+                    }
+                }
+                tauri::WindowEvent::DragDrop(dd) => match dd {
                     tauri::DragDropEvent::Enter { paths, position } => {
-                        let _ = window.emit(
+                        let _ = app_handle.emit_to(
+                            label,
                             "superpdf://drag-drop",
                             DragDropPayload {
                                 kind: "enter",
-                                paths: paths.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                                paths: paths
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .collect(),
                                 x: position.x,
                                 y: position.y,
                             },
                         );
                     }
                     tauri::DragDropEvent::Over { position } => {
-                        let _ = window.emit(
+                        let _ = app_handle.emit_to(
+                            label,
                             "superpdf://drag-drop",
                             DragDropPayload {
                                 kind: "over",
@@ -2305,18 +3203,23 @@ pub fn run() {
                         );
                     }
                     tauri::DragDropEvent::Drop { paths, position } => {
-                        let _ = window.emit(
+                        let _ = app_handle.emit_to(
+                            label,
                             "superpdf://drag-drop",
                             DragDropPayload {
                                 kind: "drop",
-                                paths: paths.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                                paths: paths
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .collect(),
                                 x: position.x,
                                 y: position.y,
                             },
                         );
                     }
                     tauri::DragDropEvent::Leave => {
-                        let _ = window.emit(
+                        let _ = app_handle.emit_to(
+                            label,
                             "superpdf://drag-drop",
                             DragDropPayload {
                                 kind: "leave",
@@ -2327,13 +3230,18 @@ pub fn run() {
                         );
                     }
                     _ => {}
-                }
+                },
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             dismiss_open_failures,
             notify_ui_ready,
+            open_new_window,
+            detach_tab_to_window,
+            get_new_window_modifier,
+            set_new_window_modifier,
             ingest_files,
             ingest_clipboard_bytes,
             new_tab,
@@ -2380,6 +3288,8 @@ pub fn run() {
             reveal_image_in_explorer,
             paste_os_clipboard_files,
             hide_to_tray,
+            close_empty_window_or_hide_to_tray,
+            close_current_window,
             is_autostart_tray_enabled,
             set_autostart_tray_enabled,
             trim_memory_now,
@@ -2409,7 +3319,7 @@ pub fn run() {
                 event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
-                persist_main_window_state(app_handle);
+                persist_active_window_state(app_handle);
                 apply_silent_staged_update_on_exit(app_handle);
             }
         });

@@ -32,6 +32,13 @@ pub struct PreparedFile {
     pub sibling_nav: Option<SiblingImageNav>,
 }
 
+/// A tab removed from one window session so it can be moved losslessly into another window
+/// sharing the same `PdfRenderer` without re-converting files or dropping cached tiles.
+pub struct TransferredTab {
+    pub tab: DocumentTab,
+    pub sources: HashMap<String, SourceDocument>,
+}
+
 /// Private copy of a source PDF, made before the original file is overwritten.
 pub struct SourceBackup {
     source_id: String,
@@ -581,6 +588,98 @@ impl WorkspaceSession {
         })
     }
 
+    /// Creates an empty session sharing this session's `PdfRenderer`, cache, stamps, and conversion settings.
+    pub fn empty_clone_config(&self) -> WorkspaceSession {
+        Self {
+            cache_dir: self.cache_dir.clone(),
+            stamps_dir: self.stamps_dir.clone(),
+            prefer_native_com: self.prefer_native_com,
+            image_margin_mm: self.image_margin_mm,
+            sources: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab_id: None,
+            history: HistoryManager::default(),
+            renderer: Arc::clone(&self.renderer),
+            capabilities: self.capabilities.clone(),
+            last_status: None,
+            converting: 0,
+            open_failures: Vec::new(),
+        }
+    }
+
+    /// Creates a new window session pre-populated with a transferred tab, sharing the live `PdfRenderer`.
+    pub fn new_from_transferred_tab(&self, transferred: TransferredTab) -> WorkspaceSession {
+        let active_id = transferred.tab.id.clone();
+        Self {
+            cache_dir: self.cache_dir.clone(),
+            stamps_dir: self.stamps_dir.clone(),
+            prefer_native_com: self.prefer_native_com,
+            image_margin_mm: self.image_margin_mm,
+            sources: transferred.sources,
+            tabs: vec![transferred.tab],
+            active_tab_id: Some(active_id),
+            history: HistoryManager::default(),
+            renderer: Arc::clone(&self.renderer),
+            capabilities: self.capabilities.clone(),
+            last_status: None,
+            converting: 0,
+            open_failures: Vec::new(),
+        }
+    }
+
+    /// Removes a tab and returns it alongside its referenced `SourceDocument`s without evicting
+    /// anything from the shared `PdfRenderer` cache (so the receiving window paints instantly).
+    pub fn take_tab(&mut self, tab_id: &str) -> Result<TransferredTab> {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Err(SuperPdfError::NotFound(tab_id.into()));
+        };
+        let tab = self.tabs.remove(pos);
+        if self.active_tab_id.as_deref() == Some(tab_id) {
+            self.active_tab_id = self
+                .tabs
+                .get(pos.saturating_sub(1))
+                .or_else(|| self.tabs.first())
+                .map(|t| t.id.clone());
+        }
+        let used: HashSet<&str> = tab.pages.iter().map(|p| p.source_id.as_str()).collect();
+        let sources: HashMap<String, SourceDocument> = self
+            .sources
+            .iter()
+            .filter(|(id, _)| used.contains(id.as_str()))
+            .map(|(id, src)| (id.clone(), src.clone()))
+            .collect();
+        self.prune_unused_sources_internal(None, false);
+        self.last_status = None;
+        Ok(TransferredTab { tab, sources })
+    }
+
+    /// Inserts a tab transferred from another window into this session and makes it active.
+    pub fn receive_tab(
+        &mut self,
+        transferred: TransferredTab,
+        insert_at: Option<usize>,
+    ) -> WorkspaceSnapshot {
+        for (id, src) in transferred.sources {
+            self.sources.entry(id).or_insert(src);
+        }
+        let tab_id = transferred.tab.id.clone();
+        let pos = insert_at
+            .map(|i| i.min(self.tabs.len()))
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(pos, transferred.tab);
+        self.active_tab_id = Some(tab_id);
+        self.last_status = None;
+        self.snapshot()
+    }
+
+    /// Returns all backing PDF paths referenced by sources currently held in this session.
+    pub fn backing_pdf_paths(&self) -> HashSet<PathBuf> {
+        self.sources
+            .values()
+            .map(|s| s.pdf_backing_path.clone())
+            .collect()
+    }
+
     pub fn ingest_params(&self) -> (PathBuf, bool, f32, Arc<PdfRenderer>) {
         (
             self.cache_dir.clone(),
@@ -1024,6 +1123,16 @@ impl WorkspaceSession {
     }
 
     pub fn close_tab(&mut self, tab_id: &str) -> Result<WorkspaceSnapshot> {
+        self.close_tab_keeping_paths(tab_id, &HashSet::new())
+    }
+
+    /// Closes a tab and evicts any backing PDF handles not referenced by remaining tabs in this
+    /// session OR by `keep_paths` (documents still open in sibling viewer windows).
+    pub fn close_tab_keeping_paths(
+        &mut self,
+        tab_id: &str,
+        keep_paths: &HashSet<PathBuf>,
+    ) -> Result<WorkspaceSnapshot> {
         let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return Err(SuperPdfError::NotFound(tab_id.into()));
         };
@@ -1049,11 +1158,12 @@ impl WorkspaceSession {
             .filter(|p| !open.contains(p.source_id.as_str()))
             .filter_map(|p| self.sources.get(&p.source_id))
             .map(|src| src.pdf_backing_path.clone())
+            .filter(|p| !keep_paths.iter().any(|k| paths_equal_ci(k, p)))
             .collect();
         if !closed.is_empty() {
             self.evict_in_background(closed);
         }
-        self.prune_unused_sources();
+        self.prune_unused_sources_internal(Some(keep_paths), true);
         self.last_status = Some("탭을 닫았습니다.".into());
         Ok(self.snapshot())
     }
@@ -1875,13 +1985,31 @@ impl WorkspaceSession {
     }
 
     pub fn clear_workspace(&mut self) -> WorkspaceSnapshot {
+        self.clear_workspace_keeping_paths(&HashSet::new())
+    }
+
+    /// Clears this window's workspace without wiping renderer caches still referenced by sibling windows.
+    pub fn clear_workspace_keeping_paths(
+        &mut self,
+        keep_paths: &HashSet<PathBuf>,
+    ) -> WorkspaceSnapshot {
+        let evict_paths: HashSet<PathBuf> = self
+            .sources
+            .values()
+            .map(|s| s.pdf_backing_path.clone())
+            .filter(|p| !keep_paths.iter().any(|k| paths_equal_ci(k, p)))
+            .collect();
         self.tabs.clear();
         self.active_tab_id = None;
         self.history.clear();
         self.sources.clear();
         self.sources.shrink_to_fit();
-        let renderer = Arc::clone(&self.renderer);
-        std::thread::spawn(move || renderer.clear_caches());
+        if keep_paths.is_empty() {
+            let renderer = Arc::clone(&self.renderer);
+            std::thread::spawn(move || renderer.clear_caches());
+        } else if !evict_paths.is_empty() {
+            self.evict_in_background(evict_paths);
+        }
         self.last_status = Some("새 문서를 시작했습니다.".into());
         self.snapshot()
     }
@@ -1900,6 +2028,14 @@ impl WorkspaceSession {
 
     /// Removes `SourceDocument` entries no longer referenced by any open tab or undo/redo snapshot.
     pub fn prune_unused_sources(&mut self) {
+        self.prune_unused_sources_internal(None, true);
+    }
+
+    fn prune_unused_sources_internal(
+        &mut self,
+        keep_paths: Option<&HashSet<PathBuf>>,
+        evict_renderer: bool,
+    ) {
         let mut keep = self.history.referenced_source_ids();
         for tab in &self.tabs {
             for page in &tab.pages {
@@ -1909,8 +2045,12 @@ impl WorkspaceSession {
         let mut evicted_paths = Vec::new();
         self.sources.retain(|id, src| {
             let retain = keep.contains(id);
-            if !retain {
-                evicted_paths.push(src.pdf_backing_path.clone());
+            if !retain && evict_renderer {
+                let held_elsewhere = keep_paths
+                    .is_some_and(|ks| ks.iter().any(|k| paths_equal_ci(k, &src.pdf_backing_path)));
+                if !held_elsewhere {
+                    evicted_paths.push(src.pdf_backing_path.clone());
+                }
             }
             retain
         });
@@ -1926,12 +2066,17 @@ impl WorkspaceSession {
     /// & source maps so SuperPDF stays ultra-lean while minimized in the system tray.
     pub fn trim_memory(&mut self) {
         self.renderer.clear_caches();
+        self.trim_session_only();
+    }
+
+    /// Releases session-local unused history/source maps without clearing the shared renderer cache.
+    pub fn trim_session_only(&mut self) {
         if self.is_empty() {
             self.history.clear();
             self.sources.clear();
             self.sources.shrink_to_fit();
         } else {
-            self.prune_unused_sources();
+            self.prune_unused_sources_internal(None, false);
         }
     }
 

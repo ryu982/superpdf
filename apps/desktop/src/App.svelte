@@ -1,14 +1,19 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
+  import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { api, isTauri, pageRenderUrl, stampImageUrl } from './lib/api';
   import ImageInfoPanel from './lib/ImageInfoPanel.svelte';
   import PrintModal from './lib/PrintModal.svelte';
-  import SettingsModal, { DEFAULT_SHORTCUTS, type AppSettings } from './lib/SettingsModal.svelte';
+  import SettingsModal, {
+    DEFAULT_SHORTCUTS,
+    type AppSettings,
+    type NewWindowModifier,
+  } from './lib/SettingsModal.svelte';
   import StampModal from './lib/StampModal.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
-  import { dragByMouse, edgeScrollSpeed } from './lib/dragging';
+  import { dragByMouse, edgeScrollSpeed, shouldDetachTab } from './lib/dragging';
   import { PictureLoader } from './lib/pictures';
   import { gapAt, rowAt, rowsToMount, scrollToKeepRow } from './lib/windowing';
   import type {
@@ -76,8 +81,13 @@
       autoCheckUpdates: true,
       silentAutoUpdate: true,
       skippedUpdateVersion: '',
+      newWindowModifier: 'shift',
       shortcuts: { ...DEFAULT_SHORTCUTS },
     };
+  }
+
+  function normalizeNewWindowModifier(val: unknown): NewWindowModifier {
+    return val === 'ctrl' || val === 'shift_ctrl' || val === 'shift' ? val : 'shift';
   }
 
   function loadSettings(): AppSettings {
@@ -96,6 +106,7 @@
       return {
         ...base,
         ...parsed,
+        newWindowModifier: normalizeNewWindowModifier(parsed.newWindowModifier),
         corporateFooter: {
           ...base.corporateFooter,
           ...(parsed.corporateFooter ?? {}),
@@ -114,7 +125,10 @@
 
   $effect(() => {
     try {
-      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+      const serialized = JSON.stringify(settings);
+      if (localStorage.getItem(SETTINGS_STORAGE_KEY) !== serialized) {
+        localStorage.setItem(SETTINGS_STORAGE_KEY, serialized);
+      }
     } catch {
       // ignore
     }
@@ -155,7 +169,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.4.4');
+  let appVersion = $state('0.4.5');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -227,9 +241,13 @@
   let dropZoneHover = $state<'page_panel' | 'merge' | 'new_tab'>('merge');
   let dropFileNames = $state<string[]>([]);
 
-  // Tab being dragged along the strip
+  // Tab being dragged along the strip or torn off into a new viewer window
   let tabStripEl = $state<HTMLDivElement | null>(null);
   let draggedTabId = $state<string | null>(null);
+  let detachingTab = $state<{ id: string; title: string; x: number; y: number } | null>(null);
+  let tabContextMenu = $state<{ x: number; y: number; tabId: string; title: string } | null>(null);
+  const isMainWindow = !isTauri() || getCurrentWebviewWindow().label === 'main';
+  let lastWindowTitle = '';
 
   // Pages being dragged to another place, in the thumbnail list or the grid: the one held with the mouse and all that
   // move with it, and where they go when let go, marked with a line (null where they would stay as they are)
@@ -348,7 +366,7 @@
   let extractedTextPreview = $state<string | null>(null);
 
   interface UnsavedPromptState {
-    mode: 'quit_app' | 'close_tab';
+    mode: 'quit_app' | 'close_window' | 'close_tab';
     tabs: DocumentTab[];
     targetTabId?: string;
   }
@@ -780,7 +798,7 @@
       .catch(() => {});
     void syncBackendSettings();
 
-    if (!settings.dontAskDefaultViewer) {
+    if (isMainWindow && !settings.dontAskDefaultViewer) {
       api
         .isDefaultViewerRegistered()
         .then((registered) => {
@@ -983,7 +1001,20 @@
     if (!isTauri()) return;
     await api.setPreferNativeCom(settings.preferNativeCom).catch(() => {});
     await api.setImageMarginMm(settings.imageMarginMm).catch(() => {});
+    await api.setNewWindowModifier(settings.newWindowModifier).catch(() => {});
   }
+
+  // Keep native OS titlebar synced with this window's active document so multi-window Taskbar/Alt+Tab is clear
+  $effect(() => {
+    const title = activeTab
+      ? `${activeTab.title} — SuperPDF`
+      : 'SuperPDF — 초경량 PDF 편집기 · 퀵 뷰어';
+    if (title === lastWindowTitle) return;
+    lastWindowTitle = title;
+    if (isTauri()) {
+      void getCurrentWebviewWindow().setTitle(title).catch(() => {});
+    }
+  });
 
   function resetAllSettings() {
     settings = defaultSettings();
@@ -1894,10 +1925,26 @@
 
   async function handleCloseActiveTab() {
     if (!activeTab) {
-      await hideWindowToTray();
+      if (!isTauri()) return;
+      cancelCtrlQFlow();
+      showFileMenu = false;
+      showPageOptionsMenu = false;
+      await api.closeEmptyWindowOrHideToTray().catch(() => {});
       return;
     }
     await requestCloseTab(activeTab.id);
+  }
+
+  function requestCloseCurrentWindow() {
+    cancelCtrlQFlow();
+    showFileMenu = false;
+    if (!isTauri()) return;
+    const dirtyTabs = snapshot.tabs.filter((t) => t.dirty && t.pages.length > 0);
+    if (dirtyTabs.length > 0) {
+      unsavedPrompt = { mode: 'close_window', tabs: dirtyTabs };
+      return;
+    }
+    void api.closeCurrentWindow();
   }
 
   function requestQuitApp() {
@@ -1909,7 +1956,7 @@
       unsavedPrompt = { mode: 'quit_app', tabs: dirtyTabs };
       return;
     }
-    void api.quitApp();
+    void api.quitApp(false);
   }
 
   async function handleUnsavedSaveAndProceed() {
@@ -1931,7 +1978,9 @@
       }
       unsavedPrompt = null;
       if (prompt.mode === 'quit_app') {
-        if (isTauri()) await api.quitApp();
+        if (isTauri()) await api.quitApp(false);
+      } else if (prompt.mode === 'close_window') {
+        if (isTauri()) await api.closeCurrentWindow();
       } else if (prompt.targetTabId) {
         const next = await api.closeTab(prompt.targetTabId).catch((e) => {
           notify(String(e), true);
@@ -1949,7 +1998,9 @@
     const prompt = unsavedPrompt;
     unsavedPrompt = null;
     if (prompt.mode === 'quit_app') {
-      if (isTauri()) await api.quitApp();
+      if (isTauri()) await api.quitApp(true);
+    } else if (prompt.mode === 'close_window') {
+      if (isTauri()) await api.closeCurrentWindow();
     } else if (prompt.targetTabId) {
       const next = await api.closeTab(prompt.targetTabId).catch((e) => {
         notify(String(e), true);
@@ -2000,31 +2051,109 @@
     if (target) await activateTab(target.id);
   }
 
-  function onTabMouseDown(e: MouseEvent, tabId: string) {
-    if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
-    dragByMouse(e, {
-      start: () => (draggedTabId = tabId),
-      follow: (x, _y, elapsedMs) => {
-        if (!tabStripEl) return;
-        // Held at an end of the strip, the tab goes on to where the other tabs are out of view
-        const strip = tabStripEl.getBoundingClientRect();
-        tabStripEl.scrollLeft += edgeScrollSpeed(x, strip.left, strip.right) * elapsedMs;
-        placeDraggedTab(x);
-      },
-      end: async (how) => {
-        draggedTabId = null;
-        const to = snapshot.tabs.findIndex((t) => t.id === tabId);
-        if (to < 0) return; // Closed meanwhile
-        const next =
-          how === 'cancelled'
-            ? null
-            : await api.moveTab(tabId, to).catch((err) => {
-                notify(String(err), true);
-                return null;
-              });
-        applySnapshot(next ?? { ...(await api.getSnapshot()), lastStatus: null });
-      },
+  async function handleOpenNewWindow() {
+    showFileMenu = false;
+    tabContextMenu = null;
+    if (!isTauri()) return;
+    await api.openNewWindow().catch((err) => {
+      notify(String(err), true);
     });
+  }
+
+  async function detachTabToNewWindow(tabId: string, useCursorPos: boolean) {
+    tabContextMenu = null;
+    if (!isTauri()) return;
+    const res = await api.detachTabToWindow(tabId, useCursorPos).catch((err) => {
+      notify(String(err), true);
+      return null;
+    });
+    if (!res || res.closedSourceWindow) return;
+    placesLeft.delete(tabId);
+    applySnapshot(res.snapshot);
+    if (res.snapshot.tabs.length === 0) {
+      clearTransientMemoryState();
+      copiedPageRef = null;
+    }
+    notify(
+      res.action === 'docked'
+        ? '탭을 다른 SuperPDF 창으로 합쳤습니다.'
+        : '탭을 새 창 뷰어로 분리했습니다.',
+    );
+  }
+
+  function onTabPointerDown(e: PointerEvent, tabId: string) {
+    if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
+    tabContextMenu = null;
+    if (activeTab?.id !== tabId) {
+      void activateTab(tabId);
+    }
+    const originalTabs = snapshot.tabs;
+    const tabTitle = originalTabs.find((t) => t.id === tabId)?.title ?? '';
+    dragByMouse(
+      e,
+      {
+        start: () => {
+          draggedTabId = tabId;
+          detachingTab = null;
+        },
+        follow: (x, y, elapsedMs) => {
+          if (!tabStripEl) return;
+          const strip = tabStripEl.getBoundingClientRect();
+          if (
+            isTauri() &&
+            shouldDetachTab(x, y, strip, window.innerWidth, window.innerHeight, originalTabs.length)
+          ) {
+            detachingTab = { id: tabId, title: tabTitle, x, y };
+            if (snapshot.tabs !== originalTabs && snapshot.tabs.length === originalTabs.length) {
+              snapshot = { ...snapshot, tabs: originalTabs };
+            }
+            return;
+          }
+          if (detachingTab) detachingTab = null;
+          // Held at an end of the strip, the tab goes on to where the other tabs are out of view
+          tabStripEl.scrollLeft += edgeScrollSpeed(x, strip.left, strip.right) * elapsedMs;
+          placeDraggedTab(x);
+        },
+        end: async (how) => {
+          const shouldDetach = Boolean(detachingTab);
+          draggedTabId = null;
+          detachingTab = null;
+          if (how === 'cancelled') {
+            if (snapshot.tabs.length === originalTabs.length) {
+              snapshot = { ...snapshot, tabs: originalTabs };
+            }
+            return;
+          }
+          if (shouldDetach) {
+            await detachTabToNewWindow(tabId, true);
+            return;
+          }
+          const to = snapshot.tabs.findIndex((t) => t.id === tabId);
+          if (to < 0) return; // Closed meanwhile
+          const next = await api.moveTab(tabId, to).catch((err) => {
+            notify(String(err), true);
+            return null;
+          });
+          applySnapshot(next ?? { ...(await api.getSnapshot()), lastStatus: null });
+        },
+      },
+      { captureTarget: tabStripEl },
+    );
+  }
+
+  function openTabContextMenu(e: MouseEvent, tab: DocumentTab) {
+    e.preventDefault();
+    e.stopPropagation();
+    showFileMenu = false;
+    pageContextMenu = null;
+    const menuW = 196;
+    const menuH = 128;
+    tabContextMenu = {
+      x: Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8)),
+      y: Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8)),
+      tabId: tab.id,
+      title: tab.title,
+    };
   }
 
   /** Puts the dragged tab behind the tabs whose middle is left of the mouse. */
@@ -3018,10 +3147,12 @@
     let unlistenCloseReq: (() => void) | null = null;
     let unlistenHiddenTray: (() => void) | null = null;
     let unlistenRestoredTray: (() => void) | null = null;
+    let unlistenModifierChanged: (() => void) | null = null;
     let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
     let uiReadyFailsafeTimer: ReturnType<typeof setTimeout> | null = null;
 
     if (isTauri()) {
+      const currentWin = getCurrentWebviewWindow();
       // Safety fallback: never wait more than 1200ms to reveal UI & thumbnails
       uiReadyFailsafeTimer = setTimeout(() => signalUiReady(), 1200);
 
@@ -3039,8 +3170,8 @@
           signalUiReady();
         });
 
-      // Listen for instant warm single-instance file opens from Explorer double-click!
-      listen<void>('superpdf://snapshot-updated', async () => {
+      // Listen for instant warm single-instance file opens & cross-window tab docks targeted at THIS window
+      currentWin.listen<void>('superpdf://snapshot-updated', async () => {
         applySnapshot(await api.getSnapshot());
       }).then(async (fn) => {
         unlistenSnapshot = fn;
@@ -3055,16 +3186,20 @@
         }
       });
 
-      // Listen for window X / Alt+F4 / Tray Quit requests when modified documents exist
-      listen<void>('superpdf://close-requested', () => {
+      // Listen for window X / Alt+F4 ('window') or Tray/App Quit ('app') when modified documents exist
+      currentWin.listen<'window' | 'app' | undefined>('superpdf://close-requested', (ev) => {
         isHiddenInTray = false;
-        requestQuitApp();
+        if (ev.payload === 'window') {
+          requestCloseCurrentWindow();
+        } else {
+          requestQuitApp();
+        }
       }).then((fn) => {
         unlistenCloseReq = fn;
       });
 
       // Release decoded DOM image textures & transient caches whenever minimized to system tray
-      listen<void>('superpdf://hidden-to-tray', () => {
+      currentWin.listen<void>('superpdf://hidden-to-tray', () => {
         isHiddenInTray = true;
         cancelCtrlQFlow();
         clearTransientMemoryState();
@@ -3072,20 +3207,31 @@
         unlistenHiddenTray = fn;
       });
 
-      listen<void>('superpdf://restored-from-tray', () => {
+      currentWin.listen<void>('superpdf://restored-from-tray', () => {
         isHiddenInTray = false;
       }).then((fn) => {
         unlistenRestoredTray = fn;
       });
 
-      // Silent background check against GitHub Releases well after first paint
-      updateCheckTimer = setTimeout(() => {
-        if (settings.autoCheckUpdates) {
-          void checkForUpdates(false);
+      listen<NewWindowModifier>('superpdf://new-window-modifier-changed', (ev) => {
+        const next = normalizeNewWindowModifier(ev.payload);
+        if (settings.newWindowModifier !== next) {
+          settings.newWindowModifier = next;
         }
-      }, 2200);
+      }).then((fn) => {
+        unlistenModifierChanged = fn;
+      });
 
-      listen<DragDropEventPayload>('superpdf://drag-drop', async (event) => {
+      // Silent background check against GitHub Releases well after first paint (primary window only)
+      if (isMainWindow) {
+        updateCheckTimer = setTimeout(() => {
+          if (settings.autoCheckUpdates) {
+            void checkForUpdates(false);
+          }
+        }, 2200);
+      }
+
+      currentWin.listen<DragDropEventPayload>('superpdf://drag-drop', async (event) => {
         const p = event.payload;
         const dpr = window.devicePixelRatio || 1;
         const cssX = p.x / dpr;
@@ -3153,6 +3299,12 @@
         e.preventDefault();
         showSettingsModal = true;
         showFileMenu = false;
+        return;
+      }
+
+      if (matchesShortcut(e, sc.newWindow)) {
+        e.preventDefault();
+        void handleOpenNewWindow();
         return;
       }
 
@@ -3240,6 +3392,10 @@
         }
         if (pageContextMenu) {
           pageContextMenu = null;
+          return;
+        }
+        if (tabContextMenu) {
+          tabContextMenu = null;
           return;
         }
         if (duplicateEvidenceWarning) {
@@ -3531,9 +3687,21 @@
       }
     };
 
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === SETTINGS_STORAGE_KEY && e.newValue) {
+        settings = loadSettings();
+      }
+    };
+
+    const onWindowMouseDownCloseMenus = () => {
+      if (tabContextMenu) tabContextMenu = null;
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('mousedown', onWindowMouseDownCloseMenus);
     window.addEventListener('paste', onPaste);
     window.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('mousemove', onWindowMouseMove);
@@ -3545,6 +3713,7 @@
       unlistenCloseReq?.();
       unlistenHiddenTray?.();
       unlistenRestoredTray?.();
+      unlistenModifierChanged?.();
       cancelCtrlQFlow();
       if (updateCheckTimer) clearTimeout(updateCheckTimer);
       if (uiReadyFailsafeTimer) clearTimeout(uiReadyFailsafeTimer);
@@ -3553,6 +3722,8 @@
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('mousedown', onWindowMouseDownCloseMenus);
       window.removeEventListener('paste', onPaste);
       window.removeEventListener('wheel', onWheel);
       window.removeEventListener('mousemove', onWindowMouseMove);
@@ -3938,7 +4109,7 @@
       <button onclick={handleRedo} disabled={!snapshot.canRedo} class="qa-btn rounded hover:bg-slate-200/80 flex items-center justify-center text-slate-700 disabled:opacity-30" title={`다시 실행 (${settings.shortcuts.redo})`}>↷</button>
     </div>
 
-    <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+PgUp/PgDn left/right, Ctrl+Tab cycle, drag to reorder) -->
+    <!-- Open Document Tabs (Ctrl+1..0 direct switch, Ctrl+W close, Middle-click close, Ctrl+PgUp/PgDn left/right, Ctrl+Tab cycle, drag to reorder or tear off into new window) -->
     <div bind:this={tabStripEl} class="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto thin-scroll px-2">
       {#each snapshot.tabs as tab, tabIdx (tab.id)}
         <div
@@ -3946,9 +4117,10 @@
             activeTab?.id === tab.id
               ? 'bg-white border-ez-line border-b-white text-slate-900 font-semibold shadow-sm'
               : 'bg-slate-200/60 border-transparent text-slate-600 hover:bg-slate-200'
-          } ${draggedTabId === tab.id ? 'ring-2 ring-inset ring-ez-red/70' : ''}`}
-          onmousedown={(e) => onTabMouseDown(e, tab.id)}
-          onclick={() => activateTab(tab.id)}
+          } ${draggedTabId === tab.id ? 'ring-2 ring-inset ring-ez-red/70' : ''} ${detachingTab?.id === tab.id ? 'opacity-45' : ''}`}
+          style="touch-action: none; -webkit-user-select: none;"
+          onpointerdown={(e) => onTabPointerDown(e, tab.id)}
+          oncontextmenu={(e) => openTabContextMenu(e, tab)}
           onauxclick={(e) => {
             if (e.button === 1) {
               e.preventDefault();
@@ -3957,8 +4129,8 @@
           }}
           role="tab"
           tabindex="0"
-          onkeydown={(e) => e.key === 'Enter' && activateTab(tab.id)}
-          title={`${tab.title}${tab.dirty && tab.pages.length > 0 ? ' (수정됨 · 저장 필요)' : ''} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}끌어서 순서 변경 · 중간 클릭 또는 ${settings.shortcuts.closeTab}로 닫기)`}
+          onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && activateTab(tab.id)}
+          title={`${tab.title}${tab.dirty && tab.pages.length > 0 ? ' (수정됨 · 저장 필요)' : ''} (${tabIdx < 10 ? `Ctrl+${tabIdx === 9 ? 0 : tabIdx + 1} 이동 · ` : ''}끌어서 순서 변경 · 밖으로 끌어 새 창으로 분리 · 우클릭 메뉴 · 중간 클릭/${settings.shortcuts.closeTab} 닫기)`}
         >
           <span class={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.dirty && tab.pages.length > 0 ? 'bg-amber-500' : tab.siblingImageNav ? 'bg-emerald-500' : 'bg-ez-red'}`}></span>
           <span class="max-w-[175px] truncate">{tab.title}</span>
@@ -4138,6 +4310,9 @@
       <div class="absolute top-full left-1.5 z-50 min-w-[16rem] w-max max-w-[26rem] bg-white border border-ez-line shadow-xl rounded-b-md py-1.5 ui-text">
         <button onclick={() => pickAndIngestFiles('new_tab')} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4">
           <span>📂 파일 열기 (새 탭)</span><span class="text-slate-400 ui-text-sm">{settings.shortcuts.openFile}</span>
+        </button>
+        <button onclick={() => void handleOpenNewWindow()} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4">
+          <span>🪟 새 창 뷰어 열기</span><span class="text-slate-400 ui-text-sm">{settings.shortcuts.newWindow}</span>
         </button>
         <button onclick={() => pickAndIngestFiles('merge_end')} class="w-full px-3.5 py-2 text-left hover:bg-ez-soft flex items-center justify-between gap-4">
           <span>➕ 현재 문서에 페이지 추가</span><span class="text-slate-400 ui-text-sm">Ctrl+V</span>
@@ -6166,7 +6341,68 @@
       </div>
     {/if}
 
-    <!-- Unsaved Changes Confirmation Modal (App Exit & Dirty Tab Close) -->
+    <!-- Floating Tab Tear-Off Ghost Pill (GPU-composited, zero reflow while dragging outside tab strip) -->
+    {#if detachingTab}
+      {@const pillX = Math.max(12, Math.min(detachingTab.x - 95, windowWidthPx - 252))}
+      {@const pillY = Math.max(12, Math.min(detachingTab.y + 14, viewportHeightPx))}
+      <div
+        class="fixed top-0 left-0 z-[95] pointer-events-none select-none will-change-transform"
+        style={`transform: translate3d(${Math.round(pillX)}px, ${Math.round(pillY)}px, 0);`}
+      >
+        <div class="px-3 py-2 rounded-lg bg-[#181B20]/95 text-white border border-ez-red/80 shadow-2xl flex items-center gap-2 max-w-[240px]">
+          <span class="text-sm shrink-0">🪟</span>
+          <div class="min-w-0">
+            <div class="text-[11px] font-bold truncate">{detachingTab.title}</div>
+            <div class="text-[10px] text-rose-300 font-semibold">놓으면 새 창 뷰어로 열기</div>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Tab Bar Right-Click Context Menu -->
+    {#if tabContextMenu}
+      <div
+        class="fixed z-[85] min-w-[192px] bg-white border border-ez-line shadow-2xl rounded-md py-1 text-xs text-slate-800"
+        style={`left: ${tabContextMenu.x}px; top: ${tabContextMenu.y}px;`}
+        onmousedown={(e) => e.stopPropagation()}
+        role="menu"
+        tabindex="-1"
+      >
+        <div class="px-3 py-1 text-[10px] font-bold text-slate-400 border-b border-slate-100 truncate max-w-[220px]">
+          {tabContextMenu.title}
+        </div>
+        <button
+          type="button"
+          onclick={() => tabContextMenu && void detachTabToNewWindow(tabContextMenu.tabId, false)}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-3 font-semibold text-slate-900"
+        >
+          <span>↗ 새 창으로 분리</span>
+        </button>
+        <button
+          type="button"
+          onclick={() => void handleOpenNewWindow()}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-3"
+        >
+          <span>🪟 빈 새 창 열기</span>
+          <span class="text-[10px] text-slate-400 font-mono">{settings.shortcuts.newWindow}</span>
+        </button>
+        <div class="my-1 border-t border-slate-200"></div>
+        <button
+          type="button"
+          onclick={() => {
+            const id = tabContextMenu?.tabId;
+            tabContextMenu = null;
+            if (id) void requestCloseTab(id);
+          }}
+          class="w-full px-3 py-1.5 text-left hover:bg-rose-50 text-rose-700 flex items-center justify-between gap-3"
+        >
+          <span>✕ 탭 닫기</span>
+          <span class="text-[10px] text-slate-400 font-mono">{settings.shortcuts.closeTab}</span>
+        </button>
+      </div>
+    {/if}
+
+    <!-- Unsaved Changes Confirmation Modal (App Exit, Window Close & Dirty Tab Close) -->
     {#if unsavedPrompt}
       <div class="fixed inset-0 z-[70] bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4">
         <div
@@ -6181,7 +6417,9 @@
               <h2 class="text-sm font-bold text-slate-900">
                 {unsavedPrompt.mode === 'quit_app'
                   ? '종료하기 전에 변경 사항을 저장할까요?'
-                  : '탭을 닫기 전에 변경 사항을 저장할까요?'}
+                  : unsavedPrompt.mode === 'close_window'
+                    ? '창을 닫기 전에 변경 사항을 저장할까요?'
+                    : '탭을 닫기 전에 변경 사항을 저장할까요?'}
               </h2>
             </div>
             <button

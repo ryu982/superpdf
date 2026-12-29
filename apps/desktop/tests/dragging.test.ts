@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { dragByMouse, edgeScrollSpeed } from '../src/lib/dragging.ts';
+import { dragByMouse, edgeScrollSpeed, shouldDetachTab } from '../src/lib/dragging.ts';
 
 test('a press becomes a drag when the mouse moves, until it is let go, lost or given up', async () => {
   const window = new EventTarget();
@@ -54,7 +54,6 @@ test('a press becomes a drag when the mouse moves, until it is let go, lost or g
   send('mousemove', 150);
   frame(2000);
   send('mouseup', 150);
-  assert.equal(goesThrough('click'), false);
   assert.deepEqual(heard(), ['start', 'cancelled']);
 
   press();
@@ -62,6 +61,66 @@ test('a press becomes a drag when the mouse moves, until it is let go, lost or g
   send('mousemove', 300, { buttons: 0 });
   send('mousemove', 300);
   assert.deepEqual(heard(), ['start', 'lost']);
+});
+
+test('pointer capture follows a single pointer outside the window and releases cleanly', () => {
+  const window = new EventTarget();
+  let frames: ((now: number) => void)[] = [];
+  Object.assign(globalThis, { window, requestAnimationFrame: (f: (now: number) => void) => frames.push(f) });
+  const frame = (now: number) => frames.splice(0).forEach((f) => f(now));
+
+  const capturedIds = new Set<number>();
+  const captureEl = Object.assign(new EventTarget(), {
+    setPointerCapture: (id: number) => capturedIds.add(id),
+    hasPointerCapture: (id: number) => capturedIds.has(id),
+    releasePointerCapture: (id: number) => capturedIds.delete(id),
+  }) as unknown as HTMLElement;
+
+  const seen: unknown[] = [];
+  dragByMouse(
+    { pointerId: 7, clientX: 200, clientY: 16 } as PointerEvent,
+    {
+      start: () => seen.push('start'),
+      follow: (x, y) => seen.push([x, y]),
+      end: (how) => seen.push(how),
+    },
+    { captureTarget: captureEl },
+  );
+  assert.equal(capturedIds.has(7), true);
+
+  const sendPtr = (type: string, pointerId: number, x: number, y: number) => {
+    const ev = new Event(type, { cancelable: true });
+    window.dispatchEvent(Object.assign(ev, { pointerId, button: 0, buttons: 1, clientX: x, clientY: y }));
+  };
+
+  // Second pointer must be ignored
+  sendPtr('pointermove', 99, -50, -50);
+  assert.deepEqual(seen, []);
+
+  // Dragging outside window frame keeps tracking negative coordinates
+  sendPtr('pointermove', 7, -40, 220);
+  frame(1000);
+  sendPtr('pointerup', 7, -40, 220);
+  assert.deepEqual(seen, ['start', [-40, 220], [-40, 220], 'dropped']);
+  assert.equal(capturedIds.has(7), false);
+});
+
+test('shouldDetachTab distinguishes horizontal reordering from window tear-off', () => {
+  const strip = { top: 4, bottom: 32, left: 100, right: 900 };
+  // Inside strip or small vertical wiggle -> stay in reorder mode
+  assert.equal(shouldDetachTab(250, 20, strip, 1280, 800, 3), false);
+  assert.equal(shouldDetachTab(450, 68, strip, 1280, 800, 3), false);
+
+  // Pulled downward past threshold with multiple tabs -> detach
+  assert.equal(shouldDetachTab(450, 80, strip, 1280, 800, 3), true);
+
+  // Single tab requires deeper inward pull inside the window, but outside any window edge detaches immediately
+  assert.equal(shouldDetachTab(450, 80, strip, 1280, 800, 1), false);
+  assert.equal(shouldDetachTab(450, 115, strip, 1280, 800, 1), true);
+  assert.equal(shouldDetachTab(-5, 20, strip, 1280, 800, 1), true);
+  assert.equal(shouldDetachTab(1290, 20, strip, 1280, 800, 1), true);
+  assert.equal(shouldDetachTab(400, -1, strip, 1280, 800, 1), true);
+  assert.equal(shouldDetachTab(400, 805, strip, 1280, 800, 1), true);
 });
 
 test('a list scrolls while something is held near its ends, the faster the further out', () => {

@@ -388,3 +388,12 @@ export interface MemoryTrimReport {
   beforeMb: number;
   afterMb: number;
 }
+
+export type NewWindowModifier = 'shift' | 'ctrl' | 'shift_ctrl';
+
+export interface DetachTabResult {
+  snapshot: WorkspaceSnapshot;
+  action: 'new_window' | 'docked';
+  targetWindowLabel: string;
+  closedSourceWindow: boolean;
+}

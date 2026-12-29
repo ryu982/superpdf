@@ -506,10 +506,123 @@ fn single_instance_pipe_name() -> String {
     format!(r"\\.\pipe\SuperPDF_SingleInstance_v1_{clean}")
 }
 
-/// Checks if a SuperPDF instance is already running via Win32 Named Pipe.
-/// If so, forwards `paths` to the running instance (< 0.5ms), grants foreground permission, and returns `true`.
+/// Modifier key held while opening a file from Windows Explorer to force a brand-new viewer window
+/// even when a SuperPDF window is already open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewWindowModifier {
+    #[default]
+    Shift,
+    Ctrl,
+    ShiftCtrl,
+}
+
+impl NewWindowModifier {
+    pub fn matches(self, shift_down: bool, ctrl_down: bool) -> bool {
+        match self {
+            NewWindowModifier::Shift => shift_down && !ctrl_down,
+            NewWindowModifier::Ctrl => ctrl_down && !shift_down,
+            NewWindowModifier::ShiftCtrl => shift_down && ctrl_down,
+        }
+    }
+}
+
+pub fn new_window_modifier_file_path(base_dir: &std::path::Path) -> PathBuf {
+    base_dir.join("new_window_modifier.json")
+}
+
+pub fn load_new_window_modifier(base_dir: &std::path::Path) -> NewWindowModifier {
+    let path = new_window_modifier_file_path(base_dir);
+    let Ok(raw) = std::fs::read(&path) else {
+        return NewWindowModifier::Shift;
+    };
+    serde_json::from_slice::<NewWindowModifier>(&raw).unwrap_or(NewWindowModifier::Shift)
+}
+
+pub fn save_new_window_modifier(
+    base_dir: &std::path::Path,
+    modifier: NewWindowModifier,
+) -> std::io::Result<()> {
+    let path = new_window_modifier_file_path(base_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec(&modifier)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &json)?;
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::write(&path, &json);
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+/// Queries live hardware Shift/Ctrl key state via Win32 `GetAsyncKeyState` at T=0ms
+/// (before WebView2/Tauri boot) so Explorer Shift/Ctrl+Double-Click is captured reliably.
 #[cfg(target_os = "windows")]
-pub fn try_forward_to_existing_instance(paths: &[PathBuf]) -> bool {
+pub fn query_async_shift_ctrl_state() -> (bool, bool) {
+    const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_LSHIFT: i32 = 0xA0;
+    const VK_RSHIFT: i32 = 0xA1;
+    const VK_LCONTROL: i32 = 0xA2;
+    const VK_RCONTROL: i32 = 0xA3;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+
+    unsafe {
+        let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+        let shift = down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT);
+        let ctrl = down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL);
+        (shift, ctrl)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn query_async_shift_ctrl_state() -> (bool, bool) {
+    (false, false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleInstanceMessage {
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub new_window: bool,
+}
+
+/// Parses a single-instance Named Pipe message, accepting both the v0.5+ structured
+/// `SingleInstanceMessage` (`{ paths, newWindow }`) and legacy plain `Vec<String>` arrays.
+pub fn parse_single_instance_payload(body: &[u8]) -> Option<(Vec<PathBuf>, bool)> {
+    if let Ok(msg) = serde_json::from_slice::<SingleInstanceMessage>(body) {
+        let paths = msg
+            .paths
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        return Some((paths, msg.new_window));
+    }
+    if let Ok(raw_paths) = serde_json::from_slice::<Vec<String>>(body) {
+        let paths = raw_paths
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        return Some((paths, false));
+    }
+    None
+}
+
+/// Checks if a SuperPDF instance is already running via Win32 Named Pipe.
+/// If so, forwards `paths` (and optional `new_window` flag) to the running instance (< 0.5ms),
+/// grants foreground permission, and returns `true`.
+#[cfg(target_os = "windows")]
+pub fn try_forward_to_existing_instance(paths: &[PathBuf], new_window: bool) -> bool {
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
@@ -596,7 +709,11 @@ pub fn try_forward_to_existing_instance(paths: &[PathBuf]) -> bool {
         .map(|p| strip_win_verbatim(&std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
         .collect();
 
-    let payload = serde_json::to_vec(&path_strings).unwrap_or_else(|_| b"[]".to_vec());
+    let msg = SingleInstanceMessage {
+        paths: path_strings,
+        new_window,
+    };
+    let payload = serde_json::to_vec(&msg).unwrap_or_else(|_| b"{}".to_vec());
     let len_bytes = (payload.len() as u32).to_le_bytes();
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&len_bytes);
@@ -635,7 +752,7 @@ pub fn try_forward_to_existing_instance(paths: &[PathBuf]) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn try_forward_to_existing_instance(_paths: &[PathBuf]) -> bool {
+pub fn try_forward_to_existing_instance(_paths: &[PathBuf], _new_window: bool) -> bool {
     false
 }
 
@@ -687,15 +804,16 @@ fn hold_mutex(name: &str, wait_ms: u32) -> bool {
     held
 }
 
-/// Hands `paths` to the main instance. Returns `false` when this process has to be the main instance.
+/// Hands `paths` (and whether to open them in a brand-new viewer window) to the main instance.
+/// Returns `false` when this process has to be the main instance.
 ///
 /// Explorer starts one process per selected file, all at once. Any that came before the first one was
 /// listening, or while it was taking another file, used to open a whole window of its own.
-pub fn forward_to_main_instance(paths: &[PathBuf]) -> bool {
+pub fn forward_to_main_instance(paths: &[PathBuf], new_window: bool) -> bool {
     const GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
     let start = std::time::Instant::now();
     loop {
-        if try_forward_to_existing_instance(paths) {
+        if try_forward_to_existing_instance(paths, new_window) {
             return true;
         }
         if claim_main_instance(15) || start.elapsed() > GIVE_UP_AFTER {
@@ -1101,12 +1219,12 @@ pub fn current_process_tree_working_set_bytes() -> u64 {
     0
 }
 
-/// Starts the background Win32 Named Pipe server that receives file paths from future launches
-/// and invokes `on_open_paths` immediately (enabling < 60ms warm PDF opening!).
+/// Starts the background Win32 Named Pipe server that receives file paths (and optional `new_window`
+/// flag) from future launches and invokes `on_open_paths` immediately (< 60ms warm PDF opening!).
 #[cfg(target_os = "windows")]
 pub fn start_single_instance_server<F>(on_open_paths: F)
 where
-    F: Fn(Vec<PathBuf>) + Send + Sync + 'static,
+    F: Fn(Vec<PathBuf>, bool) + Send + Sync + 'static,
 {
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
     const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
@@ -1236,14 +1354,9 @@ where
                     }
 
                     if got == msg_len {
-                        if let Ok(raw_paths) = serde_json::from_slice::<Vec<String>>(&body) {
-                            let paths: Vec<PathBuf> = raw_paths
-                                .into_iter()
-                                .map(PathBuf::from)
-                                .filter(|p| p.is_file())
-                                .collect();
+                        if let Some((paths, new_window)) = parse_single_instance_payload(&body) {
                             let cb = std::sync::Arc::clone(&callback);
-                            std::thread::spawn(move || cb(paths));
+                            std::thread::spawn(move || cb(paths, new_window));
                         }
                     }
                 }
@@ -1260,7 +1373,7 @@ where
 #[cfg(not(target_os = "windows"))]
 pub fn start_single_instance_server<F>(_on_open_paths: F)
 where
-    F: Fn(Vec<PathBuf>) + Send + Sync + 'static,
+    F: Fn(Vec<PathBuf>, bool) + Send + Sync + 'static,
 {
 }
 
@@ -1622,10 +1735,174 @@ mod win_bounds {
             }
         }
     }
+
+    pub fn get_cursor_screen_pos() -> Option<(i32, i32)> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+
+    /// Checks whether the topmost visible (unoccluded) window directly under `(screen_x, screen_y)`
+    /// belongs to one of `candidates` (excluding `exclude_label`), and whether the cursor lies inside
+    /// its top titlebar + tab-strip dock band.
+    pub fn find_topmost_window_at_point(
+        candidates: &[(String, isize)],
+        screen_x: i32,
+        screen_y: i32,
+        exclude_label: &str,
+    ) -> Option<(String, bool)> {
+        const GA_ROOT: u32 = 2;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn WindowFromPoint(point: POINT) -> isize;
+            fn GetAncestor(hwnd: isize, ga_flags: u32) -> isize;
+            fn GetDpiForWindow(hwnd: isize) -> u32;
+        }
+
+        let pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        let hit = unsafe { WindowFromPoint(pt) };
+        if hit == 0 {
+            return None;
+        }
+        let root = unsafe {
+            let r = GetAncestor(hit, GA_ROOT);
+            if r != 0 {
+                r
+            } else {
+                hit
+            }
+        };
+        let (label, target_hwnd) = candidates
+            .iter()
+            .find(|(lbl, h)| lbl != exclude_label && *h != 0 && *h == root)?;
+
+        let mut rect = RECT::default();
+        let over_tab_bar = unsafe {
+            if GetWindowRect(*target_hwnd, &mut rect) != 0 {
+                let dpi = GetDpiForWindow(*target_hwnd).max(96);
+                let tab_band_px = ((96 * dpi) / 96) as i32;
+                screen_y >= rect.top && screen_y <= rect.top + tab_band_px
+            } else {
+                false
+            }
+        };
+        Some((label.clone(), over_tab_bar))
+    }
 }
 
 #[cfg(target_os = "windows")]
 pub use win_bounds::hide_hwnd_if_visible;
+
+#[cfg(target_os = "windows")]
+pub fn capture_window_state_for_hwnd(hwnd: isize) -> Option<SavedWindowState> {
+    win_bounds::capture_hwnd_window_state(hwnd)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_window_state_for_hwnd(_hwnd: isize) -> Option<SavedWindowState> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+pub fn get_cursor_screen_pos() -> Option<(i32, i32)> {
+    win_bounds::get_cursor_screen_pos()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_cursor_screen_pos() -> Option<(i32, i32)> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+pub fn find_topmost_window_at_point(
+    candidates: &[(String, isize)],
+    screen_x: i32,
+    screen_y: i32,
+    exclude_label: &str,
+) -> Option<(String, bool)> {
+    win_bounds::find_topmost_window_at_point(candidates, screen_x, screen_y, exclude_label)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn find_topmost_window_at_point(
+    _candidates: &[(String, isize)],
+    _screen_x: i32,
+    _screen_y: i32,
+    _exclude_label: &str,
+) -> Option<(String, bool)> {
+    None
+}
+
+/// Computes cascaded bounds for a new viewer window (`+32, +32` from an anchor window, clamped
+/// safely inside the target monitor's work area).
+pub fn compute_cascaded_window_bounds(
+    anchor: Option<SavedWindowState>,
+    fallback_w: i32,
+    fallback_h: i32,
+) -> SavedWindowState {
+    let raw = match anchor {
+        Some(a) if a.is_valid() => SavedWindowState {
+            x: a.x.saturating_add(36),
+            y: a.y.saturating_add(36),
+            width: a.width.clamp(960, 16_384),
+            height: a.height.clamp(640, 16_384),
+            maximized: false,
+        },
+        _ => SavedWindowState {
+            x: 120,
+            y: 80,
+            width: fallback_w.max(960),
+            height: fallback_h.max(640),
+            maximized: false,
+        },
+    };
+    #[cfg(target_os = "windows")]
+    {
+        win_bounds::clamp_window_state_to_monitor(raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw
+    }
+}
+
+/// Computes floating bounds for a tab torn off at physical cursor `(cursor_x, cursor_y)` so the
+/// new viewer window's tab bar lands right beneath the user's pointer, clamped to that monitor.
+pub fn compute_drop_window_bounds(
+    cursor_x: i32,
+    cursor_y: i32,
+    width: i32,
+    height: i32,
+) -> SavedWindowState {
+    let w = width.clamp(960, 16_384);
+    let h = height.clamp(640, 16_384);
+    let raw = SavedWindowState {
+        x: cursor_x.saturating_sub(w / 4),
+        y: cursor_y.saturating_sub(42),
+        width: w,
+        height: h,
+        maximized: false,
+    };
+    #[cfg(target_os = "windows")]
+    {
+        win_bounds::clamp_window_state_to_monitor(raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw
+    }
+}
 
 #[cfg(target_os = "windows")]
 pub fn save_window_state_for_hwnd(hwnd: isize, base_dir: &std::path::Path) {
@@ -1777,5 +2054,234 @@ mod tests {
         assert!(tmp.exists());
         move_file_to_recycle_bin(&tmp).expect("SHFileOperationW recycle bin delete should succeed");
         assert!(!tmp.exists(), "file should be moved to Recycle Bin");
+    }
+
+    #[test]
+    fn test_new_window_modifier_matching_and_persistence() {
+        // Complete truth table across all 3 selectable modifiers
+        assert!(!NewWindowModifier::Shift.matches(false, false));
+        assert!(NewWindowModifier::Shift.matches(true, false));
+        assert!(!NewWindowModifier::Shift.matches(false, true));
+        assert!(!NewWindowModifier::Shift.matches(true, true));
+
+        assert!(!NewWindowModifier::Ctrl.matches(false, false));
+        assert!(!NewWindowModifier::Ctrl.matches(true, false));
+        assert!(NewWindowModifier::Ctrl.matches(false, true));
+        assert!(!NewWindowModifier::Ctrl.matches(true, true));
+
+        assert!(!NewWindowModifier::ShiftCtrl.matches(false, false));
+        assert!(!NewWindowModifier::ShiftCtrl.matches(true, false));
+        assert!(!NewWindowModifier::ShiftCtrl.matches(false, true));
+        assert!(NewWindowModifier::ShiftCtrl.matches(true, true));
+
+        let dir = std::env::temp_dir().join(format!(
+            "superpdf_mod_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Defaults to Shift when config file does not exist yet
+        assert_eq!(load_new_window_modifier(&dir), NewWindowModifier::Shift);
+
+        for m in [
+            NewWindowModifier::Ctrl,
+            NewWindowModifier::ShiftCtrl,
+            NewWindowModifier::Shift,
+        ] {
+            save_new_window_modifier(&dir, m).unwrap();
+            assert_eq!(load_new_window_modifier(&dir), m);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_single_instance_payload_new_and_legacy_formats() {
+        let dir = std::env::temp_dir().join(format!(
+            "superpdf_ipc_payload_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("sample.pdf");
+        std::fs::write(&f, b"%PDF-1.4").unwrap();
+        let f_str = f.to_string_lossy().to_string();
+
+        // New structured payload with newWindow=true
+        let payload = serde_json::to_vec(&SingleInstanceMessage {
+            paths: vec![f_str.clone()],
+            new_window: true,
+        })
+        .unwrap();
+        let (paths, nw) = parse_single_instance_payload(&payload).unwrap();
+        assert_eq!(paths, vec![f.clone()]);
+        assert!(nw);
+
+        // New structured payload with empty paths + newWindow=true (e.g. Shift+Taskbar click)
+        let empty_nw = serde_json::to_vec(&SingleInstanceMessage {
+            paths: vec![],
+            new_window: true,
+        })
+        .unwrap();
+        let (paths, nw) = parse_single_instance_payload(&empty_nw).unwrap();
+        assert!(paths.is_empty());
+        assert!(nw);
+
+        // Legacy plain Vec<String> array must still decode with new_window=false
+        let legacy = serde_json::to_vec(&vec![f_str]).unwrap();
+        let (paths, nw) = parse_single_instance_payload(&legacy).unwrap();
+        assert_eq!(paths, vec![f.clone()]);
+        assert!(!nw);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cascaded_and_drop_window_bounds() {
+        let anchor = SavedWindowState {
+            x: 100,
+            y: 100,
+            width: 1200,
+            height: 800,
+            maximized: true,
+        };
+        let cascaded = compute_cascaded_window_bounds(Some(anchor), 1280, 840);
+        assert!(cascaded.is_valid());
+        assert!(!cascaded.maximized);
+        assert!(cascaded.width >= 480 && cascaded.height >= 360);
+
+        let dropped = compute_drop_window_bounds(500, 300, 1200, 800);
+        assert!(dropped.is_valid());
+        assert!(!dropped.maximized);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_live_named_pipe_new_window_handoff_roundtrip_and_latency() {
+        const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+        const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+        const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+        const PIPE_WAIT: u32 = 0x0000_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const OPEN_EXISTING: u32 = 3;
+        const INVALID_HANDLE_VALUE: isize = -1;
+        const ERROR_PIPE_CONNECTED: u32 = 535;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(
+                lp_name: *const u16,
+                dw_open_mode: u32,
+                dw_pipe_mode: u32,
+                n_max_instances: u32,
+                n_out_buffer_size: u32,
+                n_in_buffer_size: u32,
+                n_default_time_out: u32,
+                lp_security_attributes: *mut core::ffi::c_void,
+            ) -> isize;
+            fn ConnectNamedPipe(h: isize, ov: *mut core::ffi::c_void) -> i32;
+            fn DisconnectNamedPipe(h: isize) -> i32;
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *mut core::ffi::c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: isize,
+            ) -> isize;
+            fn ReadFile(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut core::ffi::c_void) -> i32;
+            fn WriteFile(h: isize, buf: *const u8, n: u32, written: *mut u32, ov: *mut core::ffi::c_void) -> i32;
+            fn FlushFileBuffers(h: isize) -> i32;
+            fn CloseHandle(h: isize) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        let dir = std::env::temp_dir().join(format!("superpdf_pipe_rt_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sample = dir.join("shift_open.pdf");
+        std::fs::write(&sample, b"%PDF-1.4").unwrap();
+
+        let pipe_name = format!(r"\\.\pipe\SuperPDF_TestPipe_{}", std::process::id());
+        let pipe_w = to_wide(&pipe_name);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (recv_tx, recv_rx) = std::sync::mpsc::channel();
+
+        let server = std::thread::spawn({
+            let pipe_w = pipe_w.clone();
+            move || {
+                let pipe = unsafe {
+                    CreateNamedPipeW(
+                        pipe_w.as_ptr(),
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        4,
+                        65536,
+                        65536,
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                };
+                assert_ne!(pipe, INVALID_HANDLE_VALUE);
+                ready_tx.send(()).unwrap();
+                let connected = unsafe {
+                    ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0
+                        || GetLastError() == ERROR_PIPE_CONNECTED
+                };
+                assert!(connected);
+                let mut len_buf = [0u8; 4];
+                let mut n = 0u32;
+                assert_ne!(unsafe { ReadFile(pipe, len_buf.as_mut_ptr(), 4, &mut n, std::ptr::null_mut()) }, 0);
+                let msg_len = u32::from_le_bytes(len_buf) as usize;
+                let mut body = vec![0u8; msg_len];
+                assert_ne!(unsafe { ReadFile(pipe, body.as_mut_ptr(), msg_len as u32, &mut n, std::ptr::null_mut()) }, 0);
+                let ack = b"OK";
+                let mut written = 0u32;
+                unsafe {
+                    WriteFile(pipe, ack.as_ptr(), 2, &mut written, std::ptr::null_mut());
+                    FlushFileBuffers(pipe);
+                    DisconnectNamedPipe(pipe);
+                    CloseHandle(pipe);
+                }
+                recv_tx.send(parse_single_instance_payload(&body)).unwrap();
+            }
+        });
+
+        ready_rx.recv().unwrap();
+        let start = std::time::Instant::now();
+        let client = unsafe {
+            CreateFileW(
+                pipe_w.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        assert_ne!(client, INVALID_HANDLE_VALUE);
+        let payload = serde_json::to_vec(&SingleInstanceMessage {
+            paths: vec![sample.to_string_lossy().to_string()],
+            new_window: true,
+        })
+        .unwrap();
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+        let mut written = 0u32;
+        assert_ne!(unsafe { WriteFile(client, frame.as_ptr(), frame.len() as u32, &mut written, std::ptr::null_mut()) }, 0);
+        let mut ack = [0u8; 2];
+        let mut read = 0u32;
+        assert_ne!(unsafe { ReadFile(client, ack.as_mut_ptr(), 2, &mut read, std::ptr::null_mut()) }, 0);
+        unsafe { CloseHandle(client) };
+        let rtt_ms = start.elapsed().as_millis();
+
+        assert_eq!(&ack, b"OK");
+        let parsed = recv_rx.recv().unwrap().unwrap();
+        assert_eq!(parsed.0, vec![sample]);
+        assert!(parsed.1, "new_window flag must survive Named Pipe roundtrip");
+        assert!(rtt_ms < 50, "Named Pipe handoff should complete in <50ms, took {rtt_ms}ms");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,11 @@
 <script module lang="ts">
-  import type { CompressionPreset, CorporateFooter } from './types';
+  import type { CompressionPreset, CorporateFooter, NewWindowModifier } from './types';
+
+  export type { NewWindowModifier };
 
   export interface ShortcutMap {
     openFile: string;
+    newWindow: string;
     savePdf: string;
     printDoc: string;
     closeTab: string;
@@ -23,6 +26,7 @@
 
   export const DEFAULT_SHORTCUTS: ShortcutMap = {
     openFile: 'Ctrl+O',
+    newWindow: 'Ctrl+N',
     savePdf: 'Ctrl+S',
     printDoc: 'Ctrl+P',
     closeTab: 'Ctrl+W',
@@ -43,6 +47,7 @@
 
   export const SHORTCUT_LABELS: Array<{ key: keyof ShortcutMap; label: string }> = [
     { key: 'openFile', label: '파일 열기 (새 탭)' },
+    { key: 'newWindow', label: '새 창 열기' },
     { key: 'savePdf', label: 'PDF 저장' },
     { key: 'printDoc', label: '문서 인쇄' },
     { key: 'closeTab', label: '현재 탭 닫기 (빈 화면: 트레이)' },
@@ -81,6 +86,7 @@
     autoCheckUpdates: boolean;
     silentAutoUpdate: boolean;
     skippedUpdateVersion: string;
+    newWindowModifier: NewWindowModifier;
     shortcuts: ShortcutMap;
   }
 </script>
@@ -405,15 +411,56 @@
             </div>
 
           {:else if activeTab === 'shortcuts'}
-            <div class="space-y-3">
+            <div class="space-y-4">
+              <fieldset class="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+                <legend class="font-bold text-slate-900 px-1">탐색기에서 새 창으로 열기 조합 키</legend>
+                <p class="text-[11px] text-slate-600 leading-relaxed">
+                  Windows 탐색기에서 아래 키를 누른 채 파일을 더블클릭(또는 Enter)하면 기존 SuperPDF 창이 열려 있어도 <strong>새 창 뷰어</strong>로 실행합니다.
+                </p>
+                <div class="grid grid-cols-3 gap-2">
+                  {#each [
+                    { value: 'shift', label: 'Shift', sub: '쉬프트 (기본)' },
+                    { value: 'ctrl', label: 'Ctrl', sub: '컨트롤' },
+                    { value: 'shift_ctrl', label: 'Shift + Ctrl', sub: '쉬프트+컨트롤' },
+                  ] as opt (opt.value)}
+                    <label
+                      class={`flex items-center gap-2 p-2.5 rounded-lg border cursor-pointer transition ${
+                        settings.newWindowModifier === opt.value
+                          ? 'bg-ez-soft border-ez-red text-ez-redDark shadow-sm'
+                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100/70'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="new-window-modifier"
+                        bind:group={settings.newWindowModifier}
+                        value={opt.value}
+                        onchange={() => {
+                          onApplyBackend();
+                          onNotify(`탐색기 새 창 열기 키 변경: ${opt.label} (${opt.sub})`);
+                        }}
+                        class="w-3.5 h-3.5 accent-ez-red cursor-pointer shrink-0"
+                      />
+                      <div class="min-w-0">
+                        <div class="font-mono font-bold text-[12px] leading-tight">{opt.label}</div>
+                        <div class="text-[10px] opacity-80 leading-tight mt-0.5">{opt.sub}</div>
+                      </div>
+                    </label>
+                  {/each}
+                </div>
+              </fieldset>
+
               <div class="flex items-center justify-between">
                 <p class="text-[11px] text-slate-600">
                   단축키 버튼을 클릭한 뒤 원하는 키 조합을 누르면 즉시 변경됩니다. (ESC로 취소)
                 </p>
                 <button
+                  type="button"
                   onclick={() => {
                     settings.shortcuts = { ...DEFAULT_SHORTCUTS };
-                    onNotify('단축키를 기본값으로 복원했습니다.');
+                    settings.newWindowModifier = 'shift';
+                    onApplyBackend();
+                    onNotify('단축키와 새 창 조합 키를 기본값으로 복원했습니다.');
                   }}
                   class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold shrink-0"
                 >
@@ -426,6 +473,7 @@
                   <div class="px-3 py-2 flex items-center justify-between hover:bg-slate-50">
                     <span class="text-slate-800 font-medium">{item.label}</span>
                     <button
+                      type="button"
                       onclick={() => (recordingKey = recordingKey === item.key ? null : item.key)}
                       class={`px-2.5 py-1 rounded border font-mono text-[11px] min-w-[92px] text-center transition ${
                         recordingKey === item.key
@@ -440,7 +488,8 @@
               </div>
 
               <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 space-y-1">
-                <div class="font-bold text-slate-700">고정 탐색 단축키</div>
+                <div class="font-bold text-slate-700">고정 탐색 단축키 · 새 창 분리</div>
+                <div>• <strong>탭을 창 밖(또는 아래쪽)으로 끌어다 놓기</strong> : 해당 탭을 <strong>새 창 뷰어</strong>로 분리 (다른 SuperPDF 창 탭바에 놓으면 합치기)</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">←</kbd> / <kbd class="px-1 bg-white border rounded font-mono">→</kbd> : 그림파일일 때 <strong>같은 폴더 이전·다음 그림</strong> / PDF일 때 이전·다음 페이지</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl++</kbd> / <kbd class="px-1 bg-white border rounded font-mono">Ctrl+-</kbd> : <strong>메뉴·리본·아이콘·글자(UI) 크기</strong> 즉시 키우기/줄이기 · <kbd class="px-1 bg-white border rounded font-mono">Ctrl+휠</kbd> : 문서 배율 확대/축소</div>
                 <div>• <kbd class="px-1 bg-white border rounded font-mono">Ctrl+1</kbd> ~ <kbd class="px-1 bg-white border rounded font-mono">Ctrl+9</kbd>, <kbd class="px-1 bg-white border rounded font-mono">Ctrl+0</kbd> : <strong>1~10번째 열린 탭</strong>으로 바로 이동</div>

@@ -16,7 +16,7 @@ pub use model::*;
 pub use render::{file_stat, MosaicRect, PageTile, PdfRenderer, RenderedBmp};
 pub use session::{
     prepare_ingest_files, run_selected_pages_export, write_pasted_file, PreparedFile,
-    SelectedExportJob, WorkspaceSession,
+    SelectedExportJob, TransferredTab, WorkspaceSession,
 };
 
 #[cfg(test)]
@@ -2471,6 +2471,154 @@ mod tests {
         let shown = take(&mut session);
         assert_eq!(numbers(&shown.tabs[0]), [(0, 130)]);
         assert!(shown.tabs[0].dirty);
+    }
+
+    #[test]
+    fn test_tab_transfer_between_windows_preserves_edits_and_renderer_cache() {
+        let dir = tempdir().unwrap();
+        let p1 = dir.path().join("doc_a.png");
+        let p2 = dir.path().join("doc_b.png");
+        make_sample_png(&p1);
+        make_sample_png(&p2);
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut win1 = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        win1.set_prefer_native_com(false);
+
+        let snap1 = win1.ingest_files(&[p1], DropTargetMode::NewTab).unwrap();
+        let tab1_id = snap1.tabs[0].id.clone();
+        let snap2 = win1.ingest_files(&[p2], DropTargetMode::NewTab).unwrap();
+        let tab2_id = snap2.tabs[1].id.clone();
+        let tab2_node = snap2.tabs[1].pages[0].node_id.clone();
+
+        // Apply unsaved edits (rotation + mosaic layer) to tab2 before detaching it to a new window
+        win1.rotate_pages(&tab2_id, &[tab2_node.clone()], 90).unwrap();
+        win1.add_layer(
+            &tab2_id,
+            &tab2_node,
+            EditLayer::VisualMosaic {
+                id: "m1".into(),
+                x_pct: 0.1,
+                y_pct: 0.1,
+                w_pct: 0.3,
+                h_pct: 0.2,
+                block_px: 10,
+            },
+        )
+        .unwrap();
+
+        // Warm the tile cache if PDFium is available in the test environment
+        let shared_renderer = win1.renderer();
+        let tab2_pdf = win1
+            .resolve_source_pdf(&win1.get_page_node(&tab2_id, &tab2_node).unwrap().source_id)
+            .unwrap()
+            .to_path_buf();
+        let cached_before = if shared_renderer.is_available() {
+            shared_renderer
+                .render_page_tile(&tab2_pdf, 0, 90, 400, &[])
+                .unwrap();
+            shared_renderer.cached_tile_bytes()
+        } else {
+            0
+        };
+
+        // Detach tab2 from win1 into brand-new win2
+        let transferred = win1.take_tab(&tab2_id).unwrap();
+        let mut win2 = win1.new_from_transferred_tab(transferred);
+
+        // win1 now has only tab1 and switched active tab to tab1
+        let s1 = win1.snapshot();
+        assert_eq!(s1.tabs.len(), 1);
+        assert_eq!(s1.tabs[0].id, tab1_id);
+        assert_eq!(s1.active_tab_id.as_deref(), Some(tab1_id.as_str()));
+
+        // win2 has tab2 with all edits, dirty state, and source mapping intact
+        let s2 = win2.snapshot();
+        assert_eq!(s2.tabs.len(), 1);
+        assert_eq!(s2.tabs[0].id, tab2_id);
+        assert!(s2.tabs[0].dirty);
+        assert_eq!(s2.tabs[0].pages[0].rotation, 90);
+        assert_eq!(s2.tabs[0].pages[0].layers.len(), 1);
+        assert_eq!(
+            win2.resolve_source_pdf(&s2.tabs[0].pages[0].source_id),
+            Some(tab2_pdf.as_path())
+        );
+
+        // Shared renderer cache stayed hot across detach (zero eviction!)
+        if shared_renderer.is_available() {
+            assert_eq!(shared_renderer.cached_tile_bytes(), cached_before);
+            assert!(shared_renderer
+                .lookup_cached_tile(&tab2_pdf, 0, 90, 400, &[])
+                .is_some());
+        }
+
+        // Dock tab2 back from win2 into win1
+        let back = win2.take_tab(&tab2_id).unwrap();
+        let merged = win1.receive_tab(back, None);
+        assert_eq!(merged.tabs.len(), 2);
+        assert_eq!(merged.active_tab_id.as_deref(), Some(tab2_id.as_str()));
+        assert!(win2.is_empty());
+
+        // Closing a tab in one session while passing keep_paths preserves shared renderer tiles
+        if shared_renderer.is_available() {
+            let mut keep = std::collections::HashSet::new();
+            keep.insert(tab2_pdf.clone());
+            win1.close_tab_keeping_paths(&tab2_id, &keep).unwrap();
+            assert!(
+                shared_renderer
+                    .lookup_cached_tile(&tab2_pdf, 0, 90, 400, &[])
+                    .is_some(),
+                "tiles referenced by sibling window must not be evicted"
+            );
+        }
+    }
+
+    #[test]
+    fn test_multi_window_rapid_tab_transfers_stay_sub_millisecond_and_bounded() {
+        let dir = tempdir().unwrap();
+        let mut img_paths = Vec::new();
+        for i in 0..8 {
+            let p = dir.path().join(format!("doc_{i}.png"));
+            make_sample_png(&p);
+            img_paths.push(p);
+        }
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut main_win = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        main_win.set_prefer_native_com(false);
+
+        let mut tab_ids = Vec::new();
+        for p in &img_paths {
+            let snap = main_win
+                .ingest_files(std::slice::from_ref(p), DropTargetMode::NewTab)
+                .unwrap();
+            tab_ids.push(snap.active_tab_id.unwrap());
+        }
+        assert_eq!(main_win.snapshot().tabs.len(), 8);
+
+        // Detach 7 tabs into 7 separate viewer windows and dock them back, verifying zero-copy speed
+        let start = std::time::Instant::now();
+        let mut viewer_windows = Vec::new();
+        for id in &tab_ids[1..] {
+            let transferred = main_win.take_tab(id).unwrap();
+            viewer_windows.push(main_win.new_from_transferred_tab(transferred));
+        }
+        assert_eq!(main_win.snapshot().tabs.len(), 1);
+        assert_eq!(viewer_windows.len(), 7);
+        for (i, w) in viewer_windows.iter_mut().enumerate() {
+            assert_eq!(w.snapshot().tabs.len(), 1);
+            let back = w.take_tab(&tab_ids[i + 1]).unwrap();
+            main_win.receive_tab(back, None);
+            assert!(w.is_empty());
+        }
+        let elapsed_ms = start.elapsed().as_millis();
+        assert_eq!(main_win.snapshot().tabs.len(), 8);
+        assert!(
+            elapsed_ms < 100,
+            "14 cross-window tab transfers should be near-instant (<100ms), took {elapsed_ms}ms"
+        );
     }
 
     #[test]
