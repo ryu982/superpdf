@@ -109,6 +109,10 @@ pub struct RegisteredStamp {
     pub default_size_mm: f32,
 }
 
+fn default_text_font_family() -> String {
+    "malgun".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EditLayer {
@@ -120,6 +124,10 @@ pub enum EditLayer {
         text: String,
         font_size_pt: f32,
         color_hex: String,
+        #[serde(default = "default_text_font_family")]
+        font_family: String,
+        #[serde(default)]
+        bold: bool,
     },
     Highlight {
         id: String,

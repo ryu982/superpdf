@@ -1458,6 +1458,57 @@ fn add_layer(
 }
 
 #[tauri::command]
+fn add_layer_to_pages(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    tab_id: String,
+    node_ids: Vec<String>,
+    layer: EditLayer,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .window_entry(window.label())?
+        .session
+        .lock()
+        .add_layer_to_pages(&tab_id, &node_ids, layer)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn update_text_layer(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    tab_id: String,
+    node_id: String,
+    layer_id: String,
+    text: String,
+    font_size_pt: f32,
+    color_hex: String,
+    font_family: String,
+    bold: bool,
+    x_pct: Option<f32>,
+    y_pct: Option<f32>,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .window_entry(window.label())?
+        .session
+        .lock()
+        .update_text_layer(
+            &tab_id,
+            &node_id,
+            &layer_id,
+            text,
+            font_size_pt,
+            color_hex,
+            font_family,
+            bold,
+            x_pct,
+            y_pct,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn remove_layer(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
@@ -2434,6 +2485,11 @@ async fn print_tab(
     scale_mode: String,
     grayscale: bool,
     duplex: String,
+    pages_per_sheet: Option<u8>,
+    nup_order: Option<String>,
+    nup_border: Option<bool>,
+    sheet_subset: Option<String>,
+    reverse_sheets: Option<bool>,
     devmode_b64: Option<String>,
     corporate_footer: Option<superpdf_core::CorporateFooter>,
 ) -> Result<win_print::PrintReport, String> {
@@ -2457,6 +2513,11 @@ async fn print_tab(
         scale_mode,
         grayscale,
         duplex,
+        pages_per_sheet: pages_per_sheet.unwrap_or(1),
+        nup_order: nup_order.unwrap_or_else(|| "horizontal".to_string()),
+        nup_border: nup_border.unwrap_or(false),
+        sheet_subset: sheet_subset.unwrap_or_else(|| "all".to_string()),
+        reverse_sheets: reverse_sheets.unwrap_or(false),
         devmode_b64,
         output_file: None,
     };
@@ -3257,6 +3318,8 @@ pub fn run() {
             split_at_page,
             split_by_range,
             add_layer,
+            add_layer_to_pages,
+            update_text_layer,
             remove_layer,
             clear_page_layers,
             scan_tab_pii,

@@ -15,6 +15,7 @@
   import UpdateModal from './lib/UpdateModal.svelte';
   import { dragByMouse, edgeScrollSpeed, shouldDetachTab } from './lib/dragging';
   import { PictureLoader } from './lib/pictures';
+  import { TEXT_COLOR_PRESETS, TEXT_FONT_OPTIONS, textFontCss } from './lib/textFonts';
   import { gapAt, rowAt, rowsToMount, scrollToKeepRow } from './lib/windowing';
   import type {
     BookmarkItem,
@@ -48,6 +49,7 @@
     | 'stamp'
     | 'text_insert'
     | 'sticky_note'
+    | 'area_erase'
     | 'true_redaction'
     | 'visual_mosaic';
 
@@ -169,7 +171,7 @@
   let promptRegistering = $state(false);
 
   // GitHub Release Auto-Updater State (supports silent background staging + apply-on-exit)
-  let appVersion = $state('0.4.5');
+  let appVersion = $state('0.4.6');
   let availableUpdate = $state<UpdateInfo | null>(null);
   let stagedUpdate = $state<StagedUpdate | null>(null);
   let stagingUpdate = $state(false);
@@ -267,6 +269,65 @@
     targetIdx: number;
   }
   let pageContextMenu = $state<PageContextMenuState | null>(null);
+
+  interface CanvasContextMenuState {
+    x: number;
+    y: number;
+    nodeId: string;
+    pageIdx: number;
+  }
+  let canvasContextMenu = $state<CanvasContextMenuState | null>(null);
+
+  interface AreaErasePrompt {
+    tabId: string;
+    nodeId: string;
+    pageIdx: number;
+    totalPages: number;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }
+  let areaErasePrompt = $state<AreaErasePrompt | null>(null);
+  let applyingAreaErase = $state(false);
+
+  type TextInsertLayer = Extract<EditLayer, { kind: 'text_insert' }>;
+  interface TextMiniEditor {
+    tabId: string;
+    nodeId: string;
+    pageIdx: number;
+    layerId: string;
+    text: string;
+    origText: string;
+    fontSizePt: number;
+    colorHex: string;
+    fontFamily: string;
+    bold: boolean;
+    x: number;
+    y: number;
+    isNew: boolean;
+  }
+  interface TextDragState {
+    tabId: string;
+    nodeId: string;
+    pageIdx: number;
+    layer: TextInsertLayer;
+    surfaceEl: HTMLElement;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    curX: number;
+    curY: number;
+    moved: boolean;
+  }
+  let textMiniEditor = $state<TextMiniEditor | null>(null);
+  let textMiniInputEl = $state<HTMLTextAreaElement | null>(null);
+  let textDrag = $state<TextDragState | null>(null);
+  let textDefaultFont = $state('malgun');
+  let textDefaultSizePt = $state(14);
+  let textDefaultColor = $state('#111827');
+  let textDefaultBold = $state(false);
 
   interface MovePagesModalState {
     nodeIds: string[];
@@ -692,9 +753,13 @@
       prevActiveTabIdForEvEditor = curTabId;
       evidenceMiniEditor = null;
       duplicateEvidenceWarning = null;
+      textMiniEditor = null;
+      textDrag = null;
+      areaErasePrompt = null;
       selectedPageNodeIds = [];
       selectionAnchorIdx = null;
       pageContextMenu = null;
+      canvasContextMenu = null;
       movePagesModal = null;
       areaSelection = null;
     }
@@ -1311,7 +1376,10 @@
     cursorTool = tool;
     if (tool !== 'hand') {
       evidenceMiniEditor = null;
+      textMiniEditor = null;
+      textDrag = null;
     }
+    canvasContextMenu = null;
     if (tool !== 'select_area') {
       areaSelection = null;
     }
@@ -1835,7 +1903,11 @@
     areaSelection = null;
     extractedTextPreview = null;
     evidenceMiniEditor = null;
+    textMiniEditor = null;
+    textDrag = null;
+    areaErasePrompt = null;
     pageContextMenu = null;
+    canvasContextMenu = null;
   }
 
   function cancelCtrlQFlow() {
@@ -2359,7 +2431,10 @@
   function openPrintModal() {
     showFileMenu = false;
     pageContextMenu = null;
+    canvasContextMenu = null;
     evidenceMiniEditor = null;
+    textMiniEditor = null;
+    areaErasePrompt = null;
     if (!activeTab || activeTab.pages.length === 0) {
       notify('인쇄할 문서가 열려 있지 않습니다.', true);
       return;
@@ -2396,6 +2471,7 @@
   async function handleRotatePages(nodeIds: string[], delta = 90) {
     if (!activeTab || nodeIds.length === 0) return;
     pageContextMenu = null;
+    canvasContextMenu = null;
     const next = await api.rotatePages(activeTab.id, nodeIds, delta).catch((e) => {
       notify(String(e), true);
       return null;
@@ -2423,6 +2499,7 @@
   async function handleDeletePages(nodeIds: string[]) {
     if (!activeTab || nodeIds.length === 0) return;
     pageContextMenu = null;
+    canvasContextMenu = null;
     const next = await api.deletePages(activeTab.id, nodeIds).catch((e) => {
       notify(String(e), true);
       return null;
@@ -2541,18 +2618,199 @@
     e.stopPropagation();
     if (!activeTab) return;
     evidenceMiniEditor = null;
+    textMiniEditor = null;
+    canvasContextMenu = null;
     if (!effectiveSelectedNodeIds.includes(page.nodeId)) {
       if (fromLeftPane) markLeftPaneInteraction();
       selectedPageNodeIds = [page.nodeId];
       selectionAnchorIdx = idx;
       selectedPageIdx = idx;
     }
-    const menuW = 240;
-    const menuH = 404;
+    const menuW = 248;
+    const menuH = 468;
     const pad = 8;
     const x = Math.max(pad, Math.min(window.innerWidth - menuW - pad, Math.round(e.clientX)));
     const y = Math.max(pad, Math.min(window.innerHeight - menuH - pad, Math.round(e.clientY)));
     pageContextMenu = { x, y, targetNodeId: page.nodeId, targetIdx: idx };
+  }
+
+  function handleCanvasContextMenu(e: MouseEvent, page: PageNode, idx: number) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!activeTab) return;
+    drawStart = null;
+    drawCurrent = null;
+    drawTargetNodeId = null;
+    drawTargetEl = null;
+    evidenceMiniEditor = null;
+    textMiniEditor = null;
+    pageContextMenu = null;
+    tabContextMenu = null;
+    selectedPageIdx = idx;
+    syncSingleSelectionToIndex(idx);
+    const menuW = 244;
+    const menuH = 380;
+    const pad = 8;
+    const x = Math.max(pad, Math.min(window.innerWidth - menuW - pad, Math.round(e.clientX)));
+    const y = Math.max(pad, Math.min(window.innerHeight - menuH - pad, Math.round(e.clientY)));
+    canvasContextMenu = { x, y, nodeId: page.nodeId, pageIdx: idx };
+  }
+
+  function openTextMiniEditor(
+    nodeId: string,
+    pageIdx: number,
+    layer: TextInsertLayer,
+    anchorX: number,
+    anchorY: number,
+    isNew = false,
+  ) {
+    if (!activeTab) return;
+    evidenceMiniEditor = null;
+    canvasContextMenu = null;
+    pageContextMenu = null;
+    const popW = 320;
+    const popH = 368;
+    const pad = 10;
+    let x = anchorX;
+    let y = anchorY;
+    if (x + popW > window.innerWidth - pad) {
+      x = anchorX - popW - 24;
+    }
+    if (y + popH > window.innerHeight - pad) {
+      y = window.innerHeight - popH - pad;
+    }
+    x = Math.max(pad, Math.min(window.innerWidth - popW - pad, Math.round(x)));
+    y = Math.max(pad, Math.min(window.innerHeight - popH - pad, Math.round(y)));
+
+    textMiniEditor = {
+      tabId: activeTab.id,
+      nodeId,
+      pageIdx,
+      layerId: layer.id,
+      text: layer.text,
+      origText: layer.text,
+      fontSizePt: Math.max(6, Math.min(96, Math.round(layer.font_size_pt))),
+      colorHex: layer.color_hex || '#111827',
+      fontFamily: layer.font_family || 'malgun',
+      bold: Boolean(layer.bold),
+      x,
+      y,
+      isNew,
+    };
+    void tick().then(() => {
+      textMiniInputEl?.focus();
+      textMiniInputEl?.select();
+    });
+  }
+
+  async function commitTextMiniEditor() {
+    if (!textMiniEditor) return;
+    const ed = textMiniEditor;
+    textMiniEditor = null;
+    if (!ed.text.trim()) {
+      await removeLayer(ed.nodeId, ed.layerId);
+      return;
+    }
+    const safeSize = Math.max(6, Math.min(96, Number(ed.fontSizePt) || 14));
+    textDefaultFont = ed.fontFamily;
+    textDefaultSizePt = safeSize;
+    textDefaultColor = ed.colorHex;
+    textDefaultBold = ed.bold;
+    const next = await api
+      .updateTextLayer({
+        tabId: ed.tabId,
+        nodeId: ed.nodeId,
+        layerId: ed.layerId,
+        text: ed.text,
+        fontSizePt: safeSize,
+        colorHex: ed.colorHex,
+        fontFamily: ed.fontFamily,
+        bold: ed.bold,
+      })
+      .catch((err) => {
+        notify(String(err), true);
+        return null;
+      });
+    if (next) applySnapshot(next);
+  }
+
+  function cancelTextMiniEditor() {
+    if (!textMiniEditor) return;
+    const ed = textMiniEditor;
+    textMiniEditor = null;
+    if (ed.isNew && ed.origText === '텍스트 입력' && ed.text.trim() === '텍스트 입력') {
+      void removeLayer(ed.nodeId, ed.layerId);
+    }
+  }
+
+  async function deleteTextFromMiniEditor() {
+    if (!textMiniEditor) return;
+    const { nodeId, layerId } = textMiniEditor;
+    textMiniEditor = null;
+    await removeLayer(nodeId, layerId);
+  }
+
+  function startTextLayerDrag(
+    e: MouseEvent,
+    page: PageNode,
+    pageIdx: number,
+    layer: TextInsertLayer,
+  ) {
+    if (e.button !== 0 || cursorTool !== 'hand' || !activeTab) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const surfaceEl = (e.currentTarget as HTMLElement).closest('[data-page-index]') as HTMLElement | null;
+    if (!surfaceEl) {
+      openTextMiniEditor(page.nodeId, pageIdx, layer, e.clientX + 12, e.clientY + 12, false);
+      return;
+    }
+    textDrag = {
+      tabId: activeTab.id,
+      nodeId: page.nodeId,
+      pageIdx,
+      layer,
+      surfaceEl,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: layer.x_pct,
+      origY: layer.y_pct,
+      curX: layer.x_pct,
+      curY: layer.y_pct,
+      moved: false,
+    };
+  }
+
+  async function applyAreaErase(scope: 'single' | 'all') {
+    if (!areaErasePrompt || applyingAreaErase || !activeTab) return;
+    const p = areaErasePrompt;
+    applyingAreaErase = true;
+    try {
+      const templateLayer: EditLayer = {
+        kind: 'true_redaction',
+        id: crypto.randomUUID(),
+        x_pct: p.x,
+        y_pct: p.y,
+        w_pct: p.w,
+        h_pct: p.h,
+        fill_hex: '#FFFFFF',
+        replacement_label: null,
+      };
+      if (scope === 'all' && activeTab.pages.length > 1) {
+        const allIds = activeTab.pages.map((pg) => pg.nodeId);
+        const next = await api.addLayerToPages(p.tabId, allIds, templateLayer);
+        applySnapshot(next);
+        notify(`전체 ${allIds.length}페이지의 동일 영역을 삭제했습니다 (Ctrl+Z로 한 번에 되돌리기)`);
+      } else {
+        const next = await api.addLayer(p.tabId, p.nodeId, templateLayer);
+        applySnapshot(next);
+        notify(`${p.pageIdx + 1}페이지 선택 영역을 삭제했습니다 (Ctrl+Z로 되돌리기)`);
+      }
+      areaErasePrompt = null;
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      applyingAreaErase = false;
+    }
   }
 
   function buildSelectedPagesFilename(
@@ -2951,7 +3209,7 @@
     }
 
     if (cursorTool === 'text_insert' || cursorTool === 'sticky_note') {
-      void placeClickLayer(page.nodeId, pt.x, pt.y);
+      void placeClickLayer(page.nodeId, pageIdx, pt.x, pt.y, e.clientX, e.clientY);
       return;
     }
 
@@ -3016,6 +3274,20 @@
 
     if (w < 0.012 || h < 0.008) return;
 
+    if (cursorTool === 'area_erase') {
+      areaErasePrompt = {
+        tabId: activeTab.id,
+        nodeId: targetNodeId,
+        pageIdx: targetPageIdx,
+        totalPages: activeTab.pages.length,
+        x,
+        y,
+        w,
+        h,
+      };
+      return;
+    }
+
     const id = crypto.randomUUID();
     let layer: EditLayer;
     if (cursorTool === 'visual_mosaic') {
@@ -3062,7 +3334,14 @@
     if (next) applySnapshot(next);
   }
 
-  async function placeClickLayer(nodeId: string, x: number, y: number) {
+  async function placeClickLayer(
+    nodeId: string,
+    pageIdx: number,
+    x: number,
+    y: number,
+    clientX: number,
+    clientY: number,
+  ) {
     if (!activeTab) return;
     const id = crypto.randomUUID();
     let layer: EditLayer;
@@ -3087,16 +3366,33 @@
         text: insertTextVal.trim() || '검토 메모',
       };
     } else {
-      layer = {
+      const initialText =
+        insertTextVal.trim() && insertTextVal.trim() !== '검토 완료'
+          ? insertTextVal.trim()
+          : '텍스트 입력';
+      const textLayer: TextInsertLayer = {
         kind: 'text_insert',
         id,
-        x_pct: Math.min(0.75, x),
+        x_pct: Math.min(0.82, x),
         y_pct: Math.min(0.92, y),
-        w_pct: 0.25,
-        text: insertTextVal.trim() || '새 텍스트',
-        font_size_pt: 12,
-        color_hex: '#1E293B',
+        w_pct: 0.28,
+        text: initialText,
+        font_size_pt: textDefaultSizePt,
+        color_hex: textDefaultColor,
+        font_family: textDefaultFont,
+        bold: textDefaultBold,
       };
+      const next = await api.addLayer(activeTab.id, nodeId, textLayer).catch((err) => {
+        notify(String(err), true);
+        return null;
+      });
+      if (next) {
+        applySnapshot(next);
+        // One-shot text placement: switch immediately to Hand tool & open style/content editor
+        selectCursorTool('hand');
+        openTextMiniEditor(nodeId, pageIdx, textLayer, clientX + 12, clientY + 12, true);
+      }
+      return;
     }
     const next = await api.addLayer(activeTab.id, nodeId, layer).catch((err) => {
       notify(String(err), true);
@@ -3137,7 +3433,7 @@
       case 'visual_mosaic':
         return '▒ 모자이크';
       case 'true_redaction':
-        return '■ 영구 가림';
+        return layer.fill_hex.toUpperCase() === '#FFFFFF' ? '⬜ 영역 삭제' : '■ 영구 가림';
     }
   }
 
@@ -3386,12 +3682,20 @@
           if (!savingBeforeClose) unsavedPrompt = null;
           return;
         }
+        if (areaErasePrompt) {
+          if (!applyingAreaErase) areaErasePrompt = null;
+          return;
+        }
         if (movePagesModal) {
           movePagesModal = null;
           return;
         }
         if (pageContextMenu) {
           pageContextMenu = null;
+          return;
+        }
+        if (canvasContextMenu) {
+          canvasContextMenu = null;
           return;
         }
         if (tabContextMenu) {
@@ -3404,6 +3708,10 @@
         }
         if (evidenceMiniEditor) {
           evidenceMiniEditor = null;
+          return;
+        }
+        if (textMiniEditor) {
+          cancelTextMiniEditor();
           return;
         }
         if (areaSelection) {
@@ -3593,8 +3901,11 @@
         showResetConfirm ||
         showDefaultViewerPrompt ||
         Boolean(evidenceMiniEditor) ||
+        Boolean(textMiniEditor) ||
+        Boolean(areaErasePrompt) ||
         Boolean(duplicateEvidenceWarning) ||
         Boolean(pageContextMenu) ||
+        Boolean(canvasContextMenu) ||
         Boolean(movePagesModal) ||
         Boolean(unsavedPrompt) ||
         Boolean(extractedTextPreview)
@@ -3659,11 +3970,53 @@
     };
 
     const onWindowMouseMove = (e: MouseEvent) => {
+      if (textDrag) {
+        const dx = e.clientX - textDrag.startClientX;
+        const dy = e.clientY - textDrag.startClientY;
+        if (!textDrag.moved && Math.hypot(dx, dy) >= 5) {
+          textDrag.moved = true;
+          textMiniEditor = null;
+        }
+        if (textDrag.moved) {
+          const rect = textDrag.surfaceEl.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            textDrag.curX = Math.max(0, Math.min(0.94, textDrag.origX + dx / rect.width));
+            textDrag.curY = Math.max(0, Math.min(0.95, textDrag.origY + dy / rect.height));
+          }
+        }
+        return;
+      }
       if (!drawStart || !drawTargetEl) return;
       drawCurrent = toNormalizedCoords(e, drawTargetEl);
     };
 
-    const onWindowMouseUp = () => {
+    const onWindowMouseUp = (e: MouseEvent) => {
+      if (textDrag) {
+        const td = textDrag;
+        textDrag = null;
+        if (td.moved) {
+          void api
+            .updateTextLayer({
+              tabId: td.tabId,
+              nodeId: td.nodeId,
+              layerId: td.layer.id,
+              text: td.layer.text,
+              fontSizePt: td.layer.font_size_pt,
+              colorHex: td.layer.color_hex,
+              fontFamily: td.layer.font_family ?? 'malgun',
+              bold: Boolean(td.layer.bold),
+              xPct: td.curX,
+              yPct: td.curY,
+            })
+            .then((next) => applySnapshot(next))
+            .catch((err) => notify(String(err), true));
+        } else {
+          selectedPageIdx = td.pageIdx;
+          syncSingleSelectionToIndex(td.pageIdx);
+          openTextMiniEditor(td.nodeId, td.pageIdx, td.layer, e.clientX + 12, e.clientY + 12, false);
+        }
+        return;
+      }
       if (!drawStart) return;
       void finishActiveDraw();
     };
@@ -3750,6 +4103,7 @@
     style={`width: ${widthPx}px; aspect-ratio: ${effW} / ${effH};`}
     onmousedown={(e) => onPageMouseDown(e, page, idx)}
     onmousemove={(e) => onPageMouseMove(e, page)}
+    oncontextmenu={(e) => handleCanvasContextMenu(e, page, idx)}
     onmouseleave={() => {
       if (stampHover?.nodeId === page.nodeId) stampHover = null;
     }}
@@ -3852,11 +4206,33 @@
           style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%;`}
         ></div>
       {:else if layer.kind === 'true_redaction'}
+        {@const isWhiteOut = layer.fill_hex.toUpperCase() === '#FFFFFF'}
         <div
-          class="absolute flex items-center justify-center overflow-hidden text-xs text-amber-300 font-mono pointer-events-none"
+          class={`group/erase absolute flex items-center justify-center text-xs text-amber-300 font-mono ${
+            cursorTool === 'hand'
+              ? isWhiteOut
+                ? 'pointer-events-auto hover:outline hover:outline-1 hover:outline-dashed hover:outline-rose-400'
+                : 'pointer-events-auto hover:ring-1 hover:ring-rose-400'
+              : 'pointer-events-none'
+          }`}
           style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; width:${layer.w_pct * 100}%; height:${layer.h_pct * 100}%; background:${layer.fill_hex};`}
+          title={cursorTool === 'hand' ? (isWhiteOut ? '영역 삭제 (우상단 ×로 복원)' : '영구 가림 (우상단 ×로 제거)') : undefined}
         >
-          {layer.replacement_label ?? ''}
+          <span class="overflow-hidden truncate">{layer.replacement_label ?? ''}</span>
+          {#if cursorTool === 'hand'}
+            <button
+              type="button"
+              onmousedown={(e) => e.stopPropagation()}
+              onclick={(e) => {
+                e.stopPropagation();
+                void removeLayer(page.nodeId, layer.id);
+              }}
+              class="absolute -top-2 -right-2 w-4 h-4 rounded-full bg-rose-600 text-white text-[10px] leading-none flex items-center justify-center opacity-0 group-hover/erase:opacity-100 shadow transition"
+              title={isWhiteOut ? '영역 삭제 취소' : '가림 제거'}
+            >
+              ×
+            </button>
+          {/if}
         </div>
       {:else if layer.kind === 'stamp'}
         {@const stampBoxH = layer.h_pct * (effH * scaleRatio)}
@@ -3921,11 +4297,38 @@
           {/if}
         </div>
       {:else if layer.kind === 'text_insert'}
+        {@const editingThis = textMiniEditor?.layerId === layer.id ? textMiniEditor : null}
+        {@const draggingThis = textDrag?.layer.id === layer.id ? textDrag : null}
+        {@const dispText = editingThis ? editingThis.text : layer.text}
+        {@const dispColor = editingThis ? editingThis.colorHex : layer.color_hex}
+        {@const dispSizePt = editingThis
+          ? Math.max(6, Math.min(96, Number(editingThis.fontSizePt) || 14))
+          : layer.font_size_pt}
+        {@const dispFont = editingThis ? editingThis.fontFamily : (layer.font_family ?? 'malgun')}
+        {@const dispBold = editingThis ? editingThis.bold : Boolean(layer.bold)}
+        {@const dispX = draggingThis ? draggingThis.curX : layer.x_pct}
+        {@const dispY = draggingThis ? draggingThis.curY : layer.y_pct}
         <div
-          class="absolute font-medium pointer-events-none px-1 bg-white/75"
-          style={`left:${layer.x_pct * 100}%; top:${layer.y_pct * 100}%; color:${layer.color_hex}; font-size:${Math.max(10, layer.font_size_pt * scaleRatio)}px;`}
+          class={`absolute px-1 py-0.5 leading-snug whitespace-pre-wrap select-none rounded-[2px] transition-shadow ${
+            cursorTool === 'hand'
+              ? 'pointer-events-auto cursor-move hover:ring-2 hover:ring-sky-500/75 hover:bg-sky-50/35'
+              : 'pointer-events-none'
+          } ${editingThis ? 'ring-2 ring-sky-500 bg-white/70 z-20' : ''}`}
+          style={`left:${dispX * 100}%; top:${dispY * 100}%; color:${dispColor}; font-size:${Math.max(8, dispSizePt * scaleRatio)}px; font-family:${textFontCss(dispFont)}; font-weight:${dispBold ? 700 : 500};`}
+          title={cursorTool === 'hand' ? '클릭하여 텍스트·색상·크기·글꼴 수정 / 드래그하여 위치 이동' : undefined}
+          onmousedown={(e) => startTextLayerDrag(e, page, idx, layer)}
+          role="button"
+          tabindex={cursorTool === 'hand' ? 0 : -1}
+          onkeydown={(e) => {
+            if (cursorTool === 'hand' && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              e.stopPropagation();
+              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              openTextMiniEditor(page.nodeId, idx, layer, rect.right + 12, rect.top, false);
+            }
+          }}
         >
-          {layer.text}
+          {dispText || ' '}
         </div>
       {:else if layer.kind === 'sticky_note'}
         <div
@@ -4007,9 +4410,18 @@
         class={`absolute border-2 border-dashed pointer-events-none ${
           cursorTool === 'select_area'
             ? 'border-sky-500 bg-sky-500/15'
-            : 'border-ez-red bg-ez-red/15'
+            : cursorTool === 'area_erase'
+              ? 'border-rose-500 bg-white/85'
+              : 'border-ez-red bg-ez-red/15'
         }`}
         style={`left:${Math.min(drawStart.x, drawCurrent.x) * 100}%; top:${Math.min(drawStart.y, drawCurrent.y) * 100}%; width:${Math.abs(drawCurrent.x - drawStart.x) * 100}%; height:${Math.abs(drawCurrent.y - drawStart.y) * 100}%;`}
+      ></div>
+    {/if}
+
+    {#if areaErasePrompt && areaErasePrompt.tabId === activeTab?.id && areaErasePrompt.nodeId === page.nodeId}
+      <div
+        class="absolute border-2 border-dashed border-rose-500 bg-white/90 pointer-events-none z-20"
+        style={`left:${areaErasePrompt.x * 100}%; top:${areaErasePrompt.y * 100}%; width:${areaErasePrompt.w * 100}%; height:${areaErasePrompt.h * 100}%;`}
       ></div>
     {/if}
 
@@ -4464,12 +4876,31 @@
                 <span class="ribbon-icon">✂</span>
                 <span>페이지 분할</span>
               </button>
+              <button onclick={() => handleRotateSelected(270)} disabled={!activePage} class="ribbon-btn" title="선택한 페이지를 반시계 방향(왼쪽) 90° 회전">
+                <span class="ribbon-icon text-slate-700 font-bold">↺</span>
+                <span>좌 90°</span>
+              </button>
+              <button onclick={() => handleRotateSelected(90)} disabled={!activePage} class="ribbon-btn" title={`선택한 페이지를 시계 방향(오른쪽) 90° 회전 (${settings.shortcuts.rotateCw})`}>
+                <span class="ribbon-icon text-slate-700 font-bold">↻</span>
+                <span>우 90°</span>
+              </button>
             </div>
-            <div class="ribbon-group-label">생성 · 정리</div>
+            <div class="ribbon-group-label">생성 · 정리 · 회전</div>
           </div>
 
           <div class="ribbon-group">
             <div class="flex items-center gap-0.5">
+              <button
+                onclick={() => selectCursorTool('area_erase')}
+                class={`ribbon-btn ${cursorTool === 'area_erase' ? 'ribbon-btn-active' : ''}`}
+                title="드래그한 영역을 흰색으로 영구 삭제 (현재 페이지 / 전체 페이지 동일 영역 선택)"
+              >
+                <svg class="ribbon-icon text-rose-600" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M16.24 3.56l4.2 4.2a2 2 0 010 2.83l-8.48 8.48a2 2 0 01-1.41.59H6.34a2 2 0 01-1.41-.59l-1.37-1.37a2 2 0 010-2.83l9.85-9.85a2 2 0 012.83 0z" />
+                  <path stroke-linecap="round" d="M8.5 10.5l5 5M12 19.66h8.5" />
+                </svg>
+                <span>영역 삭제</span>
+              </button>
               <button onclick={() => selectCursorTool('true_redaction')} class={`ribbon-btn ${cursorTool === 'true_redaction' ? 'ribbon-btn-active' : ''}`}>
                 <svg class="ribbon-icon text-slate-900" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="8" width="12" height="2" fill="#fff"/><rect x="6" y="12" width="8" height="2" fill="#fff"/></svg>
                 <span>영구 가림</span>
@@ -4560,7 +4991,10 @@
           </div>
 
           <div class="ribbon-group border-r-0">
-            <div class="flex items-center">
+            <div class="flex items-center gap-0.5">
+              <button onclick={() => selectCursorTool('area_erase')} class={`ribbon-btn ${cursorTool === 'area_erase' ? 'ribbon-btn-active' : ''}`} title="드래그한 영역을 흰색으로 영구 삭제 (한 페이지 / 전체 페이지 선택)">
+                <span class="ribbon-icon text-rose-600">◻</span><span>영역 삭제</span>
+              </button>
               <button onclick={() => activeTab && activePage && api.clearPageLayers(activeTab.id, activePage.nodeId).then((s) => applySnapshot(s))} disabled={!activePage || activePage.layers.length === 0} class="ribbon-btn">
                 <span class="ribbon-icon">🧹</span><span>페이지 초기화</span>
               </button>
@@ -4637,7 +5071,8 @@
           <div class="ribbon-group border-r-0">
             <div class="flex items-center gap-0.5">
               <button onclick={() => { showNavPane = true; navPaneTab = 'bookmarks'; }} class="ribbon-btn"><span class="ribbon-icon">📑</span><span>북마크·목차</span></button>
-              <button onclick={() => activePage && handleRotate(activePage.nodeId, 90)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">↻</span><span>시계 90°</span></button>
+              <button onclick={() => handleRotateSelected(270)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">↺</span><span>좌 90°</span></button>
+              <button onclick={() => handleRotateSelected(90)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">↻</span><span>우 90°</span></button>
               <button onclick={() => (showNavPane = !showNavPane)} class="ribbon-btn"><span class="ribbon-icon">◧</span><span>탐색 창</span></button>
             </div>
             <div class="ribbon-group-label">목차 · 회전</div>
@@ -4666,9 +5101,11 @@
 
           <div class="ribbon-group">
             <div class="flex items-center gap-0.5">
-              <button onclick={() => handleRotateSelected(90)} disabled={!activePage} class="ribbon-btn"><span class="ribbon-icon">↻</span><span>선택 회전</span></button>
+              <button onclick={() => handleRotateSelected(270)} disabled={!activePage} class="ribbon-btn" title="반시계 방향 90° 회전"><span class="ribbon-icon">↺</span><span>왼쪽 90°</span></button>
+              <button onclick={() => handleRotateSelected(90)} disabled={!activePage} class="ribbon-btn" title={`시계 방향 90° 회전 (${settings.shortcuts.rotateCw})`}><span class="ribbon-icon">↻</span><span>오른쪽 90°</span></button>
+              <button onclick={() => handleRotateSelected(180)} disabled={!activePage} class="ribbon-btn" title="180° 뒤집기"><span class="ribbon-icon">⇅</span><span>180°</span></button>
               <button onclick={() => handleRotateAll(90)} disabled={!activeTab || activeTab.pages.length === 0} class="ribbon-btn"><span class="ribbon-icon">⟳</span><span>전체 회전</span></button>
-              <button onclick={handleReversePages} disabled={!activeTab || activeTab.pages.length < 2} class="ribbon-btn"><span class="ribbon-icon">⇅</span><span>역순 정렬</span></button>
+              <button onclick={handleReversePages} disabled={!activeTab || activeTab.pages.length < 2} class="ribbon-btn"><span class="ribbon-icon">⇄</span><span>역순 정렬</span></button>
             </div>
             <div class="ribbon-group-label">정렬 · 회전</div>
           </div>
@@ -4730,6 +5167,13 @@
         {:else if ribbonTab === 'security'}
           <div class="ribbon-group">
             <div class="flex items-center gap-0.5">
+              <button onclick={() => selectCursorTool('area_erase')} class={`ribbon-btn ${cursorTool === 'area_erase' ? 'ribbon-btn-active' : ''}`} title="드래그한 영역을 흰색으로 영구 삭제 (한 페이지 / 전체 페이지 선택)">
+                <svg class="ribbon-icon text-rose-600" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M16.24 3.56l4.2 4.2a2 2 0 010 2.83l-8.48 8.48a2 2 0 01-1.41.59H6.34a2 2 0 01-1.41-.59l-1.37-1.37a2 2 0 010-2.83l9.85-9.85a2 2 0 012.83 0z" />
+                  <path stroke-linecap="round" d="M8.5 10.5l5 5M12 19.66h8.5" />
+                </svg>
+                <span>영역 삭제</span>
+              </button>
               <button onclick={() => selectCursorTool('true_redaction')} class={`ribbon-btn ${cursorTool === 'true_redaction' ? 'ribbon-btn-active' : ''}`}>
                 <svg class="ribbon-icon text-slate-900" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="8" width="12" height="2" fill="#fff"/><rect x="6" y="12" width="8" height="2" fill="#fff"/></svg>
                 <span>영구 가림</span>
@@ -4947,7 +5391,7 @@
                       >
                         <div class="relative">
                           <div
-                            class={`w-[128px] bg-white overflow-hidden transition shadow-sm ${
+                            class={`relative w-[128px] bg-white overflow-hidden transition shadow-sm ${
                               isSelected
                                 ? 'border-2 border-ez-red shadow-md'
                                 : isCurrentView
@@ -4964,6 +5408,14 @@
                                 decoding="async"
                                 fetchpriority="low"
                               />
+                              {#each page.layers as tl (tl.id)}
+                                {#if tl.kind === 'true_redaction'}
+                                  <div
+                                    class="absolute pointer-events-none"
+                                    style={`left:${tl.x_pct * 100}%; top:${tl.y_pct * 100}%; width:${tl.w_pct * 100}%; height:${tl.h_pct * 100}%; background:${tl.fill_hex};`}
+                                  ></div>
+                                {/if}
+                              {/each}
                             {:else}
                               <div class="w-full h-full flex items-center justify-center text-slate-400">{idx + 1}</div>
                             {/if}
@@ -5331,11 +5783,13 @@
                     ? '형광펜 (페이지 위를 드래그하세요)'
                     : cursorTool === 'rect_outline'
                       ? '강조 테두리 (페이지 위를 드래그하세요)'
-                      : cursorTool === 'true_redaction'
-                        ? '영구 가림 (드래그 영역을 저장 시 복원 불가하게 삭제)'
-                        : cursorTool === 'sticky_note'
-                          ? '스티커 메모 (원하는 위치를 클릭하세요)'
-                          : '텍스트 추가 (원하는 위치를 클릭하세요)'}
+                      : cursorTool === 'area_erase'
+                        ? '영역 삭제 (지울 영역을 드래그하면 현재 페이지 / 전체 페이지 동일 영역 삭제를 선택합니다)'
+                        : cursorTool === 'true_redaction'
+                          ? '영구 가림 (드래그 영역을 저장 시 복원 불가하게 삭제)'
+                          : cursorTool === 'sticky_note'
+                            ? '스티커 메모 (원하는 위치를 클릭하세요)'
+                            : '텍스트 입력 (원하는 위치를 1회 클릭하면 입력 후 손 도구로 전환되며, 손 도구에서 클릭해 언제든 수정 가능)'}
               </strong>
             </span>
           {/if}
@@ -6182,14 +6636,48 @@
 
         <div class="my-1 border-t border-ez-line"></div>
 
-        <button
-          type="button"
-          onclick={() => void handleRotateSelected(90)}
-          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700"
-          role="menuitem"
-        >
-          <span>↻ 시계 방향 90° 회전</span><span class="text-[10px] text-slate-400">{settings.shortcuts.rotateCw}</span>
-        </button>
+        <div class="px-2.5 py-1.5 space-y-1">
+          <div class="flex items-center justify-between text-[11px] font-bold text-slate-700">
+            <span>↻ 페이지 회전</span>
+            <span class="text-[10px] font-normal text-slate-400">{settings.shortcuts.rotateCw}</span>
+          </div>
+          <div class="grid grid-cols-3 gap-1">
+            <button
+              type="button"
+              onclick={() => void handleRotateSelected(270)}
+              class="px-1.5 py-1 rounded border border-slate-200 bg-slate-50 hover:bg-ez-soft hover:border-ez-softBorder text-slate-800 font-semibold text-[11px] transition text-center"
+              role="menuitem"
+            >
+              ↺ 좌 90°
+            </button>
+            <button
+              type="button"
+              onclick={() => void handleRotateSelected(90)}
+              class="px-1.5 py-1 rounded border border-slate-200 bg-slate-50 hover:bg-ez-soft hover:border-ez-softBorder text-slate-800 font-semibold text-[11px] transition text-center"
+              role="menuitem"
+            >
+              ↻ 우 90°
+            </button>
+            <button
+              type="button"
+              onclick={() => void handleRotateSelected(180)}
+              class="px-1.5 py-1 rounded border border-slate-200 bg-slate-50 hover:bg-ez-soft hover:border-ez-softBorder text-slate-800 font-semibold text-[11px] transition text-center"
+              role="menuitem"
+            >
+              ⇅ 180°
+            </button>
+          </div>
+          {#if activeTab.pages.length > 1}
+            <button
+              type="button"
+              onclick={() => void handleRotateAll(90)}
+              class="w-full px-2 py-1 rounded text-left hover:bg-ez-soft text-[11px] text-slate-600 font-medium transition"
+              role="menuitem"
+            >
+              ⟳ 전체 {activeTab.pages.length}페이지 시계 90° 회전
+            </button>
+          {/if}
+        </div>
         <button
           type="button"
           onclick={() => void handleDuplicateSelected()}
@@ -6209,6 +6697,445 @@
         >
           <span>🗑 페이지 삭제 ({effectiveSelectedNodeIds.length}p)</span><span class="text-[10px] font-normal text-rose-400">Del</span>
         </button>
+      </div>
+    {/if}
+
+    <!-- Main Document Canvas Right-Click Context Menu (Rotation + Quick Edit Tools) -->
+    {#if canvasContextMenu && activeTab}
+      {@const ctx = canvasContextMenu}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="fixed inset-0 z-40"
+        onmousedown={() => (canvasContextMenu = null)}
+        oncontextmenu={(e) => {
+          e.preventDefault();
+          canvasContextMenu = null;
+        }}
+      ></div>
+      <div
+        class="fixed z-50 w-[244px] bg-white rounded-lg shadow-2xl border border-slate-300 py-1 text-xs text-slate-800 select-none"
+        style={`left: ${ctx.x}px; top: ${ctx.y}px;`}
+        onmousedown={(e) => e.stopPropagation()}
+        role="menu"
+        aria-label="문서 페이지 메뉴"
+        tabindex="-1"
+      >
+        <div class="px-3 py-1.5 bg-[#F4F5F7] border-b border-ez-line flex items-center justify-between gap-2 text-[11px]">
+          <span class="font-bold text-slate-800">{ctx.pageIdx + 1}페이지 작업</span>
+          <span class="text-slate-400 tabular-nums">/ {activeTab.pages.length}p</span>
+        </div>
+
+        <div class="px-2.5 py-1.5 space-y-1">
+          <div class="flex items-center justify-between text-[11px] font-bold text-slate-700">
+            <span>↻ 페이지 회전</span>
+            <span class="text-[10px] font-normal text-slate-400">{settings.shortcuts.rotateCw}</span>
+          </div>
+          <div class="grid grid-cols-3 gap-1">
+            <button
+              type="button"
+              onclick={() => void handleRotate(ctx.nodeId, 270)}
+              class="px-1.5 py-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-ez-soft hover:border-ez-softBorder text-slate-800 font-semibold text-[11px] transition text-center"
+              role="menuitem"
+            >
+              ↺ 좌 90°
+            </button>
+            <button
+              type="button"
+              onclick={() => void handleRotate(ctx.nodeId, 90)}
+              class="px-1.5 py-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-ez-soft hover:border-ez-softBorder text-slate-800 font-semibold text-[11px] transition text-center"
+              role="menuitem"
+            >
+              ↻ 우 90°
+            </button>
+            <button
+              type="button"
+              onclick={() => void handleRotate(ctx.nodeId, 180)}
+              class="px-1.5 py-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-ez-soft hover:border-ez-softBorder text-slate-800 font-semibold text-[11px] transition text-center"
+              role="menuitem"
+            >
+              ⇅ 180°
+            </button>
+          </div>
+          {#if activeTab.pages.length > 1}
+            <button
+              type="button"
+              onclick={() => void handleRotateAll(90)}
+              class="w-full px-2 py-1 rounded text-left hover:bg-ez-soft text-[11px] text-slate-600 font-medium transition"
+              role="menuitem"
+            >
+              ⟳ 전체 {activeTab.pages.length}페이지 시계 90° 회전
+            </button>
+          {/if}
+        </div>
+
+        <div class="my-1 border-t border-ez-line"></div>
+
+        <button
+          type="button"
+          onclick={() => {
+            canvasContextMenu = null;
+            selectCursorTool('area_erase');
+          }}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700"
+          role="menuitem"
+        >
+          <span>◻ 영역 삭제 도구</span>
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            canvasContextMenu = null;
+            selectCursorTool('text_insert');
+          }}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700"
+          role="menuitem"
+        >
+          <span>T 텍스트 입력 도구</span>
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            canvasContextMenu = null;
+            selectCursorTool('select_area');
+          }}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700"
+          role="menuitem"
+        >
+          <span>⬚ 영역 선택 복사</span>
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            canvasContextMenu = null;
+            void copyWholePageToClipboard(false);
+          }}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700"
+          role="menuitem"
+        >
+          <span>📋 현재 페이지 이미지 복사</span><span class="text-[10px] text-slate-400">Ctrl+C</span>
+        </button>
+
+        <div class="my-1 border-t border-ez-line"></div>
+
+        <button
+          type="button"
+          onclick={() => {
+            canvasContextMenu = null;
+            openPrintModal();
+          }}
+          class="w-full px-3 py-1.5 text-left hover:bg-ez-soft flex items-center justify-between gap-2 text-slate-700"
+          role="menuitem"
+        >
+          <span>🖨 인쇄...</span><span class="text-[10px] text-slate-400">Ctrl+P</span>
+        </button>
+        <button
+          type="button"
+          onclick={() => void handleDelete(ctx.nodeId)}
+          class="w-full px-3 py-1.5 text-left hover:bg-rose-50 flex items-center justify-between gap-2 font-bold text-rose-700"
+          role="menuitem"
+        >
+          <span>🗑 현재 페이지 삭제</span><span class="text-[10px] font-normal text-rose-400">Del</span>
+        </button>
+      </div>
+    {/if}
+
+    <!-- Area Erase Scope Choice Modal (Current Page Only vs All Pages Same Region) -->
+    {#if areaErasePrompt && activeTab}
+      {@const ep = areaErasePrompt}
+      <div class="fixed inset-0 z-[68] bg-black/45 backdrop-blur-[1px] flex items-center justify-center p-4">
+        <div
+          class="bg-white rounded-lg max-w-md w-full shadow-2xl border border-ez-line overflow-hidden text-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-label="영역 삭제 범위 선택"
+        >
+          <div class="px-4 py-3 bg-[#F4F5F7] border-b border-ez-line flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="w-6 h-6 rounded bg-rose-100 text-rose-700 font-bold flex items-center justify-center">◻</span>
+              <h2 class="text-sm font-bold text-slate-900">영역 삭제 범위 선택</h2>
+            </div>
+            <button
+              type="button"
+              disabled={applyingAreaErase}
+              onclick={() => (areaErasePrompt = null)}
+              class="text-slate-400 hover:text-slate-800 text-lg leading-none disabled:opacity-40"
+              title="닫기 (ESC)"
+            >
+              ×
+            </button>
+          </div>
+          <div class="p-4 space-y-3">
+            <p class="text-slate-700 leading-relaxed">
+              선택한 영역(<strong class="text-slate-900">{Math.round(ep.w * 100)}% × {Math.round(ep.h * 100)}%</strong>)을 흰색으로 지우고
+              저장·인쇄 시 원본 텍스트도 영구 제거합니다. 적용 범위를 선택하세요.
+            </p>
+            <div class="space-y-2">
+              <button
+                type="button"
+                disabled={applyingAreaErase}
+                onclick={() => void applyAreaErase('single')}
+                class="w-full px-3.5 py-2.5 rounded-md border border-slate-300 bg-white hover:bg-ez-soft hover:border-ez-red text-left flex items-center justify-between gap-2 transition disabled:opacity-50"
+              >
+                <div>
+                  <div class="font-bold text-slate-900">현재 페이지만 삭제 ({ep.pageIdx + 1}페이지)</div>
+                  <div class="text-[11px] text-slate-500">방금 드래그한 {ep.pageIdx + 1}페이지의 해당 영역만 지웁니다.</div>
+                </div>
+                <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-bold shrink-0">1p</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={applyingAreaErase || ep.totalPages <= 1}
+                onclick={() => void applyAreaErase('all')}
+                class="w-full px-3.5 py-2.5 rounded-md border border-ez-softBorder bg-ez-soft/60 hover:bg-ez-soft hover:border-ez-red text-left flex items-center justify-between gap-2 transition disabled:opacity-45 disabled:hover:border-ez-softBorder"
+              >
+                <div>
+                  <div class="font-bold text-ez-redDark">
+                    전체 페이지 같은 영역 삭제 (총 {ep.totalPages}페이지)
+                  </div>
+                  <div class="text-[11px] text-slate-600">
+                    {#if ep.totalPages > 1}
+                      문서의 모든 페이지에서 동일한 위치(머리글·꼬리글·워터마크 등)를 한 번에 지웁니다.
+                    {:else}
+                      현재 문서가 1페이지뿐이어서 단일 페이지만 적용할 수 있습니다.
+                    {/if}
+                  </div>
+                </div>
+                <span class="px-2 py-0.5 rounded bg-ez-red text-white font-bold shrink-0">{ep.totalPages}p</span>
+              </button>
+            </div>
+          </div>
+          <div class="px-4 py-2.5 bg-[#F4F5F7] border-t border-ez-line flex items-center justify-between">
+            <span class="text-[11px] text-slate-500">실행 후에도 Ctrl+Z로 한 번에 되돌릴 수 있습니다.</span>
+            <button
+              type="button"
+              disabled={applyingAreaErase}
+              onclick={() => (areaErasePrompt = null)}
+              class="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold disabled:opacity-40"
+            >
+              취소
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Text Layer Mini-Editor Popover (Triggered on First Placement & Hand-Tool Click) -->
+    {#if textMiniEditor}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="fixed inset-0 z-40"
+        onmousedown={() => void commitTextMiniEditor()}
+      ></div>
+      <div
+        class="fixed z-50 w-[320px] bg-white rounded-lg shadow-2xl border border-slate-300 overflow-hidden text-xs text-slate-800"
+        style={`left: ${textMiniEditor.x}px; top: ${textMiniEditor.y}px;`}
+        onmousedown={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-label="텍스트 편집"
+        tabindex="-1"
+      >
+        <div class="px-3 py-2 bg-[#F4F5F7] border-b border-ez-line flex items-center justify-between">
+          <div class="flex items-center gap-1.5 font-bold text-slate-900">
+            <span class="font-serif font-black text-ez-red text-sm">T</span>
+            <span>텍스트 편집</span>
+            <span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-500 tabular-nums">
+              {textMiniEditor.pageIdx + 1}p
+            </span>
+          </div>
+          <button
+            type="button"
+            onclick={cancelTextMiniEditor}
+            class="w-5 h-5 rounded hover:bg-slate-200 text-slate-500 hover:text-slate-800 flex items-center justify-center text-sm leading-none"
+            title="취소 (ESC)"
+          >
+            ×
+          </button>
+        </div>
+
+        <div class="p-3 space-y-2.5">
+          <!-- Text Content -->
+          <div>
+            <div class="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1">
+              <span>텍스트 내용</span>
+              <span class="text-[10px] font-normal text-slate-400">Ctrl+Enter 적용 · 바깥 클릭 저장</span>
+            </div>
+            <textarea
+              bind:this={textMiniInputEl}
+              bind:value={textMiniEditor.text}
+              rows="2"
+              placeholder="텍스트를 입력하세요..."
+              onkeydown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void commitTextMiniEditor();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  cancelTextMiniEditor();
+                }
+              }}
+              class="w-full px-2 py-1.5 rounded border border-slate-300 text-slate-900 resize-y min-h-[54px] max-h-[140px] focus:outline-none focus:border-ez-red focus:ring-1 focus:ring-ez-red"
+              style={`font-family:${textFontCss(textMiniEditor.fontFamily)}; font-weight:${textMiniEditor.bold ? 700 : 400};`}
+            ></textarea>
+          </div>
+
+          <!-- Font Family & Bold -->
+          <div class="grid grid-cols-[1fr_auto] gap-1.5 items-end">
+            <div>
+              <div class="text-[11px] font-semibold text-slate-500 mb-1">글꼴</div>
+              <select
+                bind:value={textMiniEditor.fontFamily}
+                class="w-full h-7 px-2 rounded border border-slate-300 bg-white text-slate-900 font-medium focus:outline-none focus:border-ez-red"
+              >
+                {#each TEXT_FONT_OPTIONS as opt (opt.id)}
+                  <option value={opt.id}>{opt.label}</option>
+                {/each}
+              </select>
+            </div>
+            <button
+              type="button"
+              onclick={() => {
+                if (textMiniEditor) textMiniEditor.bold = !textMiniEditor.bold;
+              }}
+              aria-pressed={textMiniEditor.bold}
+              class={`h-7 px-2.5 rounded border font-black transition ${
+                textMiniEditor.bold
+                  ? 'bg-slate-900 border-slate-900 text-white'
+                  : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-slate-100'
+              }`}
+              title="굵게"
+            >
+              B
+            </button>
+          </div>
+
+          <!-- Font Size -->
+          <div>
+            <div class="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1">
+              <span>글자 크기 (pt)</span>
+              <div class="flex items-center gap-1">
+                {#each [10, 12, 14, 18, 24] as sz}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      if (textMiniEditor) textMiniEditor.fontSizePt = sz;
+                    }}
+                    class={`px-1.5 py-0.5 rounded border text-[10px] tabular-nums transition ${
+                      Math.round(textMiniEditor.fontSizePt) === sz
+                        ? 'bg-ez-red border-ez-red text-white font-bold'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {sz}
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                onclick={() => {
+                  if (textMiniEditor) {
+                    textMiniEditor.fontSizePt = Math.max(6, Math.round(textMiniEditor.fontSizePt) - 1);
+                  }
+                }}
+                class="w-7 h-7 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 font-bold"
+                title="크기 줄이기"
+              >
+                −
+              </button>
+              <input
+                type="number"
+                min="6"
+                max="96"
+                bind:value={textMiniEditor.fontSizePt}
+                class="w-16 h-7 px-1.5 rounded border border-slate-300 text-center font-bold tabular-nums focus:outline-none focus:border-ez-red"
+              />
+              <button
+                type="button"
+                onclick={() => {
+                  if (textMiniEditor) {
+                    textMiniEditor.fontSizePt = Math.min(96, Math.round(textMiniEditor.fontSizePt) + 1);
+                  }
+                }}
+                class="w-7 h-7 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 font-bold"
+                title="크기 키우기"
+              >
+                ＋
+              </button>
+              <input
+                type="range"
+                min="8"
+                max="48"
+                bind:value={textMiniEditor.fontSizePt}
+                class="flex-1 accent-ez-red"
+              />
+            </div>
+          </div>
+
+          <!-- Text Color -->
+          <div>
+            <div class="text-[11px] font-semibold text-slate-500 mb-1">글자 색상</div>
+            <div class="flex items-center justify-between gap-1.5">
+              <div class="flex items-center gap-1.5">
+                {#each TEXT_COLOR_PRESETS as col}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      if (textMiniEditor) textMiniEditor.colorHex = col;
+                    }}
+                    class={`w-5 h-5 rounded-full border transition ${
+                      textMiniEditor.colorHex.toUpperCase() === col.toUpperCase()
+                        ? 'ring-2 ring-ez-red ring-offset-1 border-white scale-105'
+                        : 'border-slate-300 hover:scale-105'
+                    }`}
+                    style={`background:${col};`}
+                    title={col}
+                  ></button>
+                {/each}
+              </div>
+              <label
+                class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer text-[10px] font-semibold text-slate-700"
+                title="사용자 지정 색상 선택"
+              >
+                <input
+                  type="color"
+                  bind:value={textMiniEditor.colorHex}
+                  class="w-4 h-4 p-0 border-0 bg-transparent cursor-pointer"
+                />
+                <span>직접</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Footer Actions -->
+          <div class="pt-1.5 flex items-center justify-between gap-2 border-t border-slate-200">
+            <button
+              type="button"
+              onclick={() => void deleteTextFromMiniEditor()}
+              class="px-2 py-1 rounded text-rose-600 hover:bg-rose-50 font-semibold transition"
+              title="이 텍스트 삭제"
+            >
+              삭제
+            </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                onclick={cancelTextMiniEditor}
+                class="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                onclick={() => void commitTextMiniEditor()}
+                class="px-3 py-1 rounded bg-ez-red hover:bg-ez-redHover text-white font-bold shadow-sm"
+              >
+                적용
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     {/if}
 

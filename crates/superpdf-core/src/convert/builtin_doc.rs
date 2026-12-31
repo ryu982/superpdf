@@ -44,6 +44,67 @@ pub fn find_korean_truetype_font() -> Option<PathBuf> {
     None
 }
 
+/// Resolves a named Korean/standard font family + bold preference to an installed TrueType/TTC file
+/// and face index, gracefully falling back to the system default Korean font.
+pub(crate) fn load_korean_font_by_family(
+    family: &str,
+    bold: bool,
+) -> Option<(EmbeddedKoreanFont, &'static str)> {
+    let specs: &[(&str, u32, &str)] = match (family.trim().to_ascii_lowercase().as_str(), bold) {
+        ("malgun", true) => &[
+            (r"C:\Windows\Fonts\malgunbd.ttf", 0, "MalgunGothicBold"),
+            (r"C:\Windows\Fonts\malgun.ttf", 0, "MalgunGothic"),
+        ],
+        ("batang", _) => &[
+            (r"C:\Windows\Fonts\batang.ttc", 0, "Batang"),
+            (r"C:\Windows\Fonts\HANBatang.ttf", 0, "HANBatang"),
+        ],
+        ("gulim", _) => &[
+            (r"C:\Windows\Fonts\gulim.ttc", 0, "Gulim"),
+            (r"C:\Windows\Fonts\NGULIM.TTF", 0, "NewGulim"),
+        ],
+        ("dotum", _) => &[
+            (r"C:\Windows\Fonts\gulim.ttc", 2, "Dotum"),
+            (r"C:\Windows\Fonts\HANDotum.ttf", 0, "HANDotum"),
+        ],
+        ("gungsuh", _) => &[
+            (r"C:\Windows\Fonts\batang.ttc", 2, "Gungsuh"),
+            (r"C:\Windows\Fonts\batang.ttc", 0, "Batang"),
+        ],
+        ("hanbatang", true) => &[
+            (r"C:\Windows\Fonts\HANBatangB.ttf", 0, "HANBatangBold"),
+            (r"C:\Windows\Fonts\HANBatang.ttf", 0, "HANBatang"),
+            (r"C:\Windows\Fonts\batang.ttc", 0, "Batang"),
+        ],
+        ("hanbatang", false) => &[
+            (r"C:\Windows\Fonts\HANBatang.ttf", 0, "HANBatang"),
+            (r"C:\Windows\Fonts\batang.ttc", 0, "Batang"),
+        ],
+        ("handotum", true) => &[
+            (r"C:\Windows\Fonts\HANDotumB.ttf", 0, "HANDotumBold"),
+            (r"C:\Windows\Fonts\HANDotum.ttf", 0, "HANDotum"),
+            (r"C:\Windows\Fonts\malgunbd.ttf", 0, "MalgunGothicBold"),
+        ],
+        ("handotum", false) => &[
+            (r"C:\Windows\Fonts\HANDotum.ttf", 0, "HANDotum"),
+            (r"C:\Windows\Fonts\malgun.ttf", 0, "MalgunGothic"),
+        ],
+        _ => &[(r"C:\Windows\Fonts\malgun.ttf", 0, "MalgunGothic")],
+    };
+
+    for &(path_str, face_idx, ps_tag) in specs {
+        let p = Path::new(path_str);
+        if p.exists() {
+            if let Some(font) = EmbeddedKoreanFont::load_face(p, face_idx) {
+                return Some((font, ps_tag));
+            }
+        }
+    }
+    find_korean_truetype_font()
+        .and_then(|p| EmbeddedKoreanFont::load(&p))
+        .map(|f| (f, "MalgunGothic"))
+}
+
 /// Tier 2: Pure Rust HWP 5.x (OLE2 CFB) -> Selectable Vector PDF
 pub fn convert_hwp_builtin(input: &Path, output_pdf: &Path) -> Result<()> {
     let blocks = parse_hwp5_blocks(input)?;
@@ -496,8 +557,12 @@ pub(crate) struct EmbeddedKoreanFont {
 
 impl EmbeddedKoreanFont {
     pub(crate) fn load(path: &Path) -> Option<Self> {
+        Self::load_face(path, 0)
+    }
+
+    pub(crate) fn load_face(path: &Path, face_index: u32) -> Option<Self> {
         let font_bytes = std::fs::read(path).ok()?;
-        let face = ttf_parser::Face::parse(&font_bytes, 0).ok()?;
+        let face = ttf_parser::Face::parse(&font_bytes, face_index).ok()?;
         let units_per_em = face.units_per_em() as f32;
         let ascender = face.ascender();
         let descender = face.descender();
@@ -505,7 +570,7 @@ impl EmbeddedKoreanFont {
         remapper.remap(0); // always retain .notdef
         Some(Self {
             font_bytes,
-            face_index: 0,
+            face_index,
             units_per_em,
             ascender,
             descender,

@@ -105,6 +105,34 @@ export const api = {
   addLayer: (tabId: string, nodeId: string, layer: EditLayer) =>
     invoke<WorkspaceSnapshot>('add_layer', { tabId, nodeId, layer }),
 
+  addLayerToPages: (tabId: string, nodeIds: string[], layer: EditLayer) =>
+    invoke<WorkspaceSnapshot>('add_layer_to_pages', { tabId, nodeIds, layer }),
+
+  updateTextLayer: (args: {
+    tabId: string;
+    nodeId: string;
+    layerId: string;
+    text: string;
+    fontSizePt: number;
+    colorHex: string;
+    fontFamily: string;
+    bold: boolean;
+    xPct?: number | null;
+    yPct?: number | null;
+  }) =>
+    invoke<WorkspaceSnapshot>('update_text_layer', {
+      tabId: args.tabId,
+      nodeId: args.nodeId,
+      layerId: args.layerId,
+      text: args.text,
+      fontSizePt: args.fontSizePt,
+      colorHex: args.colorHex,
+      fontFamily: args.fontFamily,
+      bold: args.bold,
+      xPct: args.xPct ?? null,
+      yPct: args.yPct ?? null,
+    }),
+
   removeLayer: (tabId: string, nodeId: string, layerId: string) =>
     invoke<WorkspaceSnapshot>('remove_layer', { tabId, nodeId, layerId }),
 
@@ -228,6 +256,11 @@ export const api = {
     scaleMode: 'fit' | 'shrink' | 'actual';
     grayscale: boolean;
     duplex: 'driver' | 'simplex' | 'long_edge' | 'short_edge';
+    pagesPerSheet?: number;
+    nupOrder?: 'horizontal' | 'vertical';
+    nupBorder?: boolean;
+    sheetSubset?: 'all' | 'odd' | 'even';
+    reverseSheets?: boolean;
     devmodeB64: string | null;
     corporateFooter: import('./types').CorporateFooter | null;
   }) => invoke<PrintReport>('print_tab', args),

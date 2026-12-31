@@ -2622,6 +2622,190 @@ mod tests {
     }
 
     #[test]
+    fn test_area_erase_single_and_all_pages_and_atomic_undo() {
+        let dir = tempdir().unwrap();
+        let mut files = Vec::new();
+        for i in 0..3 {
+            let p = dir.path().join(format!("page_{i}.png"));
+            make_sample_png(&p);
+            files.push(p);
+        }
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        session.set_prefer_native_com(false);
+
+        let snap = session.ingest_files(&files, DropTargetMode::MergeEnd).unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let all_node_ids: Vec<String> = snap.tabs[0].pages.iter().map(|p| p.node_id.clone()).collect();
+        assert_eq!(all_node_ids.len(), 3);
+
+        // Apply white-out area erase to ALL 3 pages in one atomic operation
+        let whiteout = EditLayer::TrueRedaction {
+            id: "tmpl".into(),
+            x_pct: 0.1,
+            y_pct: 0.05,
+            w_pct: 0.8,
+            h_pct: 0.15,
+            fill_hex: "#FFFFFF".into(),
+            replacement_label: None,
+        };
+        let after = session
+            .add_layer_to_pages(&tab_id, &all_node_ids, whiteout)
+            .unwrap();
+        for p in &after.tabs[0].pages {
+            assert_eq!(p.layers.len(), 1);
+            match &p.layers[0] {
+                EditLayer::TrueRedaction { fill_hex, .. } => assert_eq!(fill_hex, "#FFFFFF"),
+                other => panic!("expected TrueRedaction whiteout, got {other:?}"),
+            }
+        }
+        // Every page must get a distinct layer ID so individual whiteouts can be removed independently
+        let ids: std::collections::HashSet<&str> = after.tabs[0]
+            .pages
+            .iter()
+            .map(|p| p.layers[0].id())
+            .collect();
+        assert_eq!(ids.len(), 3);
+
+        // Export and verify whiteout actually burns pure white onto the sanitized output PDF
+        if session.renderer().is_available() {
+            let out_pdf = dir.path().join("erased.pdf");
+            let rep = session
+                .export_tab(
+                    &tab_id,
+                    &ExportOptions {
+                        output_path: out_pdf.clone(),
+                        strip_metadata: true,
+                        normalize_a4: false,
+                        compression: CompressionPreset::Balanced,
+                        redact_dpi: 150,
+                        include_brief: true,
+                        corporate_footer: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(rep.sanitized_pages, 3);
+            assert!(out_pdf.is_file());
+        }
+
+        // Single Ctrl+Z undo must revert ALL 3 pages at once
+        let undone = session.undo();
+        assert!(undone.tabs[0].pages.iter().all(|p| p.layers.is_empty()));
+    }
+
+    #[test]
+    fn test_text_layer_multi_font_update_and_export() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("base.png");
+        make_sample_png(&p);
+
+        let pdfium_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/resources");
+        let mut session = WorkspaceSession::new(dir.path().join("cache"), &[pdfium_dir]);
+        session.set_prefer_native_com(false);
+
+        let snap = session.ingest_files(&[p], DropTargetMode::NewTab).unwrap();
+        let tab_id = snap.active_tab_id.clone().unwrap();
+        let node_id = snap.tabs[0].pages[0].node_id.clone();
+
+        // Add two TextInsert layers with different fonts & styles
+        let snap = session
+            .add_layer(
+                &tab_id,
+                &node_id,
+                EditLayer::TextInsert {
+                    id: "txt-1".into(),
+                    x_pct: 0.15,
+                    y_pct: 0.2,
+                    w_pct: 0.4,
+                    text: "초기 텍스트".into(),
+                    font_size_pt: 12.0,
+                    color_hex: "#1E293B".into(),
+                    font_family: "malgun".into(),
+                    bold: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(snap.tabs[0].pages[0].layers.len(), 1);
+
+        // Update text content, color, size, font_family, bold, and position in place
+        let updated = session
+            .update_text_layer(
+                &tab_id,
+                &node_id,
+                "txt-1",
+                "수정된 본문\n두 번째 줄".into(),
+                18.0,
+                "#C81E1E".into(),
+                "batang".into(),
+                true,
+                Some(0.25),
+                Some(0.35),
+            )
+            .unwrap();
+        match &updated.tabs[0].pages[0].layers[0] {
+            EditLayer::TextInsert {
+                text,
+                font_size_pt,
+                color_hex,
+                font_family,
+                bold,
+                x_pct,
+                y_pct,
+                ..
+            } => {
+                assert_eq!(text, "수정된 본문\n두 번째 줄");
+                assert!((*font_size_pt - 18.0).abs() < 0.01);
+                assert_eq!(color_hex, "#C81E1E");
+                assert_eq!(font_family, "batang");
+                assert!(*bold);
+                assert!((*x_pct - 0.25).abs() < 0.01);
+                assert!((*y_pct - 0.35).abs() < 0.01);
+            }
+            other => panic!("expected updated TextInsert, got {other:?}"),
+        }
+
+        // Add a second distinct font family on the same page to verify multi-font overlay PDF embedding
+        session
+            .add_layer(
+                &tab_id,
+                &node_id,
+                EditLayer::TextInsert {
+                    id: "txt-2".into(),
+                    x_pct: 0.15,
+                    y_pct: 0.55,
+                    w_pct: 0.4,
+                    text: "굴림체 테스트".into(),
+                    font_size_pt: 14.0,
+                    color_hex: "#1D4ED8".into(),
+                    font_family: "gulim".into(),
+                    bold: false,
+                },
+            )
+            .unwrap();
+
+        let out_pdf = dir.path().join("multi_font_text.pdf");
+        let rep = session
+            .export_tab(
+                &tab_id,
+                &ExportOptions {
+                    output_path: out_pdf.clone(),
+                    strip_metadata: true,
+                    normalize_a4: false,
+                    compression: CompressionPreset::Balanced,
+                    redact_dpi: 150,
+                    include_brief: true,
+                    corporate_footer: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.page_count, 1);
+        assert!(out_pdf.is_file() && rep.file_size_bytes > 500);
+    }
+
+    #[test]
     #[ignore]
     fn test_live_com_selected_pages_export_all_four_formats() {
         let dir = tempdir().unwrap();

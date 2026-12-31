@@ -1,4 +1,4 @@
-use crate::convert::builtin_doc::{find_korean_truetype_font, EmbeddedKoreanFont};
+use crate::convert::builtin_doc::{load_korean_font_by_family, EmbeddedKoreanFont};
 use crate::convert::image_conv::mm_to_pt;
 use crate::error::{Result, SuperPdfError};
 use crate::model::{format_evidence_tokens, CorporateFooter, EditLayer, PageNode, PageRole};
@@ -23,11 +23,84 @@ struct EmbeddedStampImage {
     alpha_flate: Vec<u8>,
 }
 
+struct FontSlot {
+    key: (String, bool),
+    pdf_name: Vec<u8>,
+    ps_tag: &'static str,
+    font: EmbeddedKoreanFont,
+    used: bool,
+}
+
+struct FontPool {
+    slots: Vec<FontSlot>,
+}
+
+impl FontPool {
+    fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    fn get_or_load(&mut self, family: &str, bold: bool) -> Option<usize> {
+        let norm = if family.trim().is_empty() {
+            "malgun".to_string()
+        } else {
+            family.trim().to_ascii_lowercase()
+        };
+        if let Some(idx) = self
+            .slots
+            .iter()
+            .position(|s| s.key.0 == norm && s.key.1 == bold)
+        {
+            return Some(idx);
+        }
+        let (font, ps_tag) = load_korean_font_by_family(&norm, bold)?;
+        let idx = self.slots.len();
+        let pdf_name = format!("F{}", idx + 1).into_bytes();
+        self.slots.push(FontSlot {
+            key: (norm, bold),
+            pdf_name,
+            ps_tag,
+            font,
+            used: false,
+        });
+        Some(idx)
+    }
+
+    fn draw_text(
+        &mut self,
+        content: &mut Content,
+        family: &str,
+        bold: bool,
+        text: &str,
+        x: f32,
+        y: f32,
+        size: f32,
+        rgb: (f32, f32, f32),
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(idx) = self.get_or_load(family, bold) else {
+            return;
+        };
+        let slot = &mut self.slots[idx];
+        slot.used = true;
+        draw_cid_text(content, &mut slot.font, &slot.pdf_name, text, x, y, size, rgb);
+    }
+
+    fn text_width_pt(&mut self, family: &str, bold: bool, text: &str, size: f32) -> f32 {
+        let Some(idx) = self.get_or_load(family, bold) else {
+            return text.chars().count() as f32 * size * 0.6;
+        };
+        self.slots[idx].font.text_width_pt(text, size)
+    }
+}
+
 /// Builds a self-contained single-page transparent vector overlay PDF containing:
 /// - CDSS-style fixed right-center EvidenceStamps (right margin 0.5cm = 5mm, vertical Korean chars, upright digits)
 /// - Transparent PNG ImageStamps (with true PDF `/SMask` alpha transparency!)
 /// - CorporateFooter (bottom margin e.g. 25mm, firm name / address / contact)
-/// - Translucent Highlight (Multiply blend mode), RectOutline, Stamp, TextInsert, StickyNote, TrueRedaction fallback
+/// - Translucent Highlight (Multiply blend mode), RectOutline, Stamp, multi-font TextInsert, StickyNote, TrueRedaction fallback
 pub fn build_overlay_pdf_bytes(
     page_w: f32,
     page_h: f32,
@@ -60,12 +133,11 @@ pub fn build_overlay_pdf_bytes(
         return Ok(None);
     }
 
-    let mut korean_font = find_korean_truetype_font().and_then(|p| EmbeddedKoreanFont::load(&p));
+    let mut fonts = FontPool::new();
     let mut content = Content::new();
-    let mut used_text = false;
     let mut used_alpha_gs = false;
     let mut embedded_stamps: Vec<EmbeddedStampImage> = Vec::new();
-    let mut next_extra_ref_id = 11i32;
+    let mut next_extra_ref_id = 6i32;
 
     for layer in &page_node.layers {
         match layer {
@@ -163,25 +235,22 @@ pub fn build_overlay_pdf_bytes(
                 content.restore_state();
 
                 // Stack each character/number token vertically, ALWAYS UPRIGHT (digits never rotate!)
-                if let Some(font) = korean_font.as_mut() {
-                    used_text = true;
-                    let top_y = box_y + box_h - pad_y;
-                    for (idx, tok) in tokens.iter().enumerate() {
-                        // Slightly tighten font size for 3+ digit numbers so they fit neatly inside box_w
-                        let tok_size = if tok.chars().count() >= 3 {
-                            size * 0.72
-                        } else if tok.chars().count() == 2 {
-                            size * 0.86
-                        } else {
-                            size
-                        };
-                        let tw = font.text_width_pt(tok, tok_size);
-                        let tx = box_x + (box_w - tw) * 0.5;
-                        // Visually center glyph baseline inside row slot
-                        let row_top = top_y - (idx as f32) * line_h;
-                        let ty = row_top - line_h * 0.78;
-                        draw_cid_text(&mut content, font, tok, tx, ty, tok_size, (r, g, b));
-                    }
+                let top_y = box_y + box_h - pad_y;
+                for (idx, tok) in tokens.iter().enumerate() {
+                    // Slightly tighten font size for 3+ digit numbers so they fit neatly inside box_w
+                    let tok_size = if tok.chars().count() >= 3 {
+                        size * 0.72
+                    } else if tok.chars().count() == 2 {
+                        size * 0.86
+                    } else {
+                        size
+                    };
+                    let tw = fonts.text_width_pt("malgun", false, tok, tok_size);
+                    let tx = box_x + (box_w - tw) * 0.5;
+                    // Visually center glyph baseline inside row slot
+                    let row_top = top_y - (idx as f32) * line_h;
+                    let ty = row_top - line_h * 0.78;
+                    fonts.draw_text(&mut content, "malgun", false, tok, tx, ty, tok_size, (r, g, b));
                 }
             }
             EditLayer::Stamp {
@@ -215,31 +284,28 @@ pub fn build_overlay_pdf_bytes(
                 }
                 content.restore_state();
 
-                if let Some(font) = korean_font.as_mut() {
-                    used_text = true;
-                    if *vertical {
-                        let tokens = split_upright_tokens(label);
-                        let inner_h = (h - inset * 2.0 - 4.0).max(8.0);
-                        let line_h = inner_h / tokens.len().max(1) as f32;
-                        let size = (w * 0.52).min(line_h * 0.86).clamp(7.5, 22.0);
-                        for (i, tok) in tokens.iter().enumerate() {
-                            let tw = font.text_width_pt(tok, size);
-                            let tx = x + (w - tw) * 0.5;
-                            let ty = y + h - inset - 2.0 - (i as f32 + 0.78) * line_h;
-                            draw_cid_text(&mut content, font, tok, tx, ty, size, (r, g, b));
-                        }
-                    } else {
-                        let max_w = (w - inset * 2.0 - 6.0).max(8.0);
-                        let mut size = (h * 0.46).clamp(8.0, 22.0);
-                        let tw_init = font.text_width_pt(label, size);
-                        if tw_init > max_w && tw_init > 0.1 {
-                            size = (size * (max_w / tw_init)).clamp(6.5, 22.0);
-                        }
-                        let tw = font.text_width_pt(label, size);
+                if *vertical {
+                    let tokens = split_upright_tokens(label);
+                    let inner_h = (h - inset * 2.0 - 4.0).max(8.0);
+                    let line_h = inner_h / tokens.len().max(1) as f32;
+                    let size = (w * 0.52).min(line_h * 0.86).clamp(7.5, 22.0);
+                    for (i, tok) in tokens.iter().enumerate() {
+                        let tw = fonts.text_width_pt("malgun", false, tok, size);
                         let tx = x + (w - tw) * 0.5;
-                        let ty = y + (h - size) * 0.5 + size * 0.16;
-                        draw_cid_text(&mut content, font, label, tx, ty, size, (r, g, b));
+                        let ty = y + h - inset - 2.0 - (i as f32 + 0.78) * line_h;
+                        fonts.draw_text(&mut content, "malgun", false, tok, tx, ty, size, (r, g, b));
                     }
+                } else {
+                    let max_w = (w - inset * 2.0 - 6.0).max(8.0);
+                    let mut size = (h * 0.46).clamp(8.0, 22.0);
+                    let tw_init = fonts.text_width_pt("malgun", false, label, size);
+                    if tw_init > max_w && tw_init > 0.1 {
+                        size = (size * (max_w / tw_init)).clamp(6.5, 22.0);
+                    }
+                    let tw = fonts.text_width_pt("malgun", false, label, size);
+                    let tx = x + (w - tw) * 0.5;
+                    let ty = y + (h - size) * 0.5 + size * 0.16;
+                    fonts.draw_text(&mut content, "malgun", false, label, tx, ty, size, (r, g, b));
                 }
             }
             EditLayer::ImageStamp {
@@ -308,14 +374,29 @@ pub fn build_overlay_pdf_bytes(
                 text,
                 font_size_pt,
                 color_hex,
+                font_family,
+                bold,
                 ..
             } => {
-                if let Some(font) = korean_font.as_mut() {
-                    used_text = true;
-                    let (r, g, b) = rgb_f32(color_hex, (30, 41, 59));
-                    let x = x_pct * page_w;
-                    let y = page_h - (y_pct * page_h) - *font_size_pt;
-                    draw_cid_text(&mut content, font, text, x, y, *font_size_pt, (r, g, b));
+                let (r, g, b) = rgb_f32(color_hex, (30, 41, 59));
+                let size = font_size_pt.clamp(6.0, 96.0);
+                let line_h = size * 1.32;
+                let x = x_pct * page_w;
+                let base_y = page_h - (y_pct * page_h) - size;
+                for (line_idx, line) in text.split('\n').enumerate() {
+                    if !line.is_empty() {
+                        let ty = base_y - (line_idx as f32) * line_h;
+                        fonts.draw_text(
+                            &mut content,
+                            font_family,
+                            *bold,
+                            line,
+                            x,
+                            ty,
+                            size,
+                            (r, g, b),
+                        );
+                    }
                 }
             }
             EditLayer::StickyNote {
@@ -332,10 +413,16 @@ pub fn build_overlay_pdf_bytes(
                 content.rect(x, y, w, h);
                 content.fill_nonzero_and_stroke();
                 content.restore_state();
-                if let Some(font) = korean_font.as_mut() {
-                    used_text = true;
-                    draw_cid_text(&mut content, font, text, x + 5.0, y + 7.5, 9.0, (0.35, 0.22, 0.02));
-                }
+                fonts.draw_text(
+                    &mut content,
+                    "malgun",
+                    false,
+                    text,
+                    x + 5.0,
+                    y + 7.5,
+                    9.0,
+                    (0.35, 0.22, 0.02),
+                );
             }
             _ => {}
         }
@@ -356,39 +443,38 @@ pub fn build_overlay_pdf_bytes(
             content.stroke();
             content.restore_state();
 
-            if let Some(font) = korean_font.as_mut() {
-                used_text = true;
-                let mut cur_y = line_y - 12.0;
-                if !f.firm_name.trim().is_empty() {
-                    let tw = font.text_width_pt(f.firm_name.trim(), 9.5);
-                    draw_cid_text(
-                        &mut content,
-                        font,
-                        f.firm_name.trim(),
-                        (page_w - tw) * 0.5,
-                        cur_y,
-                        9.5,
-                        (0.15, 0.20, 0.28),
-                    );
-                    cur_y -= 11.5;
-                }
-                let detail = [f.address.trim(), f.contact.trim()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("  |  ");
-                if !detail.is_empty() {
-                    let tw = font.text_width_pt(&detail, 8.0);
-                    draw_cid_text(
-                        &mut content,
-                        font,
-                        &detail,
-                        (page_w - tw) * 0.5,
-                        cur_y.max(8.0),
-                        8.0,
-                        (0.40, 0.45, 0.52),
-                    );
-                }
+            let mut cur_y = line_y - 12.0;
+            if !f.firm_name.trim().is_empty() {
+                let tw = fonts.text_width_pt("malgun", false, f.firm_name.trim(), 9.5);
+                fonts.draw_text(
+                    &mut content,
+                    "malgun",
+                    false,
+                    f.firm_name.trim(),
+                    (page_w - tw) * 0.5,
+                    cur_y,
+                    9.5,
+                    (0.15, 0.20, 0.28),
+                );
+                cur_y -= 11.5;
+            }
+            let detail = [f.address.trim(), f.contact.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("  |  ");
+            if !detail.is_empty() {
+                let tw = fonts.text_width_pt("malgun", false, &detail, 8.0);
+                fonts.draw_text(
+                    &mut content,
+                    "malgun",
+                    false,
+                    &detail,
+                    (page_w - tw) * 0.5,
+                    cur_y.max(8.0),
+                    8.0,
+                    (0.40, 0.45, 0.52),
+                );
             }
         }
     }
@@ -404,11 +490,30 @@ pub fn build_overlay_pdf_bytes(
     let page_id = Ref::new(3);
     let content_id = Ref::new(4);
     let gs_id = Ref::new(5);
-    let type0_id = Ref::new(6);
-    let cid_id = Ref::new(7);
-    let desc_id = Ref::new(8);
-    let font_stream_id = Ref::new(9);
-    let cmap_id = Ref::new(10);
+
+    struct FontPdfRefs {
+        type0_id: Ref,
+        cid_id: Ref,
+        desc_id: Ref,
+        font_stream_id: Ref,
+        cmap_id: Ref,
+    }
+    let mut font_refs: Vec<Option<FontPdfRefs>> = Vec::with_capacity(fonts.slots.len());
+    for slot in &fonts.slots {
+        if slot.used {
+            let r = FontPdfRefs {
+                type0_id: Ref::new(next_extra_ref_id),
+                cid_id: Ref::new(next_extra_ref_id + 1),
+                desc_id: Ref::new(next_extra_ref_id + 2),
+                font_stream_id: Ref::new(next_extra_ref_id + 3),
+                cmap_id: Ref::new(next_extra_ref_id + 4),
+            };
+            next_extra_ref_id += 5;
+            font_refs.push(Some(r));
+        } else {
+            font_refs.push(None);
+        }
+    }
 
     pdf.catalog(catalog_id).pages(pages_id);
     pdf.pages(pages_id).kids([page_id]).count(1);
@@ -419,8 +524,13 @@ pub fn build_overlay_pdf_bytes(
     page.contents(content_id);
     {
         let mut res = page.resources();
-        if used_text && korean_font.is_some() {
-            res.fonts().pair(Name(b"F1"), type0_id);
+        if fonts.slots.iter().any(|s| s.used) {
+            let mut fdict = res.fonts();
+            for (slot, refs) in fonts.slots.iter().zip(font_refs.iter()) {
+                if let Some(r) = refs {
+                    fdict.pair(Name(&slot.pdf_name), r.type0_id);
+                }
+            }
         }
         if used_alpha_gs {
             res.ext_g_states().pair(Name(b"GS_HL"), gs_id);
@@ -463,70 +573,74 @@ pub fn build_overlay_pdf_bytes(
         gs.finish();
     }
 
-    if used_text {
-        if let Some(font) = korean_font {
-            let subset_ttf = subsetter::subset(&font.font_bytes, font.face_index, &font.remapper)
-                .map_err(|e| SuperPdfError::Pdf(format!("스탬프 폰트 서브세팅 실패: {e:?}")))?;
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&subset_ttf)?;
-            let compressed_ttf = enc.finish()?;
+    for (idx, (slot, refs)) in fonts.slots.into_iter().zip(font_refs.into_iter()).enumerate() {
+        let Some(r) = refs else {
+            continue;
+        };
+        let font = slot.font;
+        let subset_ttf = subsetter::subset(&font.font_bytes, font.face_index, &font.remapper)
+            .map_err(|e| SuperPdfError::Pdf(format!("스탬프 폰트 서브세팅 실패: {e:?}")))?;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&subset_ttf)?;
+        let compressed_ttf = enc.finish()?;
 
-            let base_name = Name(b"SDFOV+MalgunGothic");
-            let sys_info = SystemInfo {
-                registry: Str(b"Adobe"),
-                ordering: Str(b"Identity"),
-                supplement: 0,
-            };
+        let base_name_bytes = format!("SDFOV{idx}+{}", slot.ps_tag).into_bytes();
+        let base_name = Name(&base_name_bytes);
+        let sys_info = SystemInfo {
+            registry: Str(b"Adobe"),
+            ordering: Str(b"Identity"),
+            supplement: 0,
+        };
 
-            pdf.type0_font(type0_id)
-                .base_font(base_name)
-                .encoding_predefined(Name(b"Identity-H"))
-                .descendant_font(cid_id)
-                .to_unicode(cmap_id);
+        pdf.type0_font(r.type0_id)
+            .base_font(base_name)
+            .encoding_predefined(Name(b"Identity-H"))
+            .descendant_font(r.cid_id)
+            .to_unicode(r.cmap_id);
 
-            let mut cid = pdf.cid_font(cid_id);
-            cid.subtype(CidFontType::Type2)
-                .base_font(base_name)
-                .system_info(sys_info)
-                .font_descriptor(desc_id)
-                .default_width(1000.0)
-                .cid_to_gid_map_predefined(Name(b"Identity"));
-            {
-                let mut widths = cid.widths();
-                for (&gid, &w) in &font.new_gid_widths {
-                    widths.same(gid, gid, w);
-                }
+        let mut cid = pdf.cid_font(r.cid_id);
+        cid.subtype(CidFontType::Type2)
+            .base_font(base_name)
+            .system_info(sys_info)
+            .font_descriptor(r.desc_id)
+            .default_width(1000.0)
+            .cid_to_gid_map_predefined(Name(b"Identity"));
+        {
+            let mut widths = cid.widths();
+            for (&gid, &w) in &font.new_gid_widths {
+                widths.same(gid, gid, w);
             }
-            cid.finish();
-
-            let scale = 1000.0 / font.units_per_em;
-            pdf.font_descriptor(desc_id)
-                .name(base_name)
-                .flags(FontFlags::SYMBOLIC)
-                .bbox(Rect::new(
-                    -200.0,
-                    font.descender as f32 * scale,
-                    1200.0,
-                    font.ascender as f32 * scale,
-                ))
-                .italic_angle(0.0)
-                .ascent(font.ascender as f32 * scale)
-                .descent(font.descender as f32 * scale)
-                .cap_height(720.0)
-                .stem_v(80.0)
-                .font_file2(font_stream_id);
-
-            let mut fstream = pdf.stream(font_stream_id, &compressed_ttf);
-            fstream.filter(Filter::FlateDecode);
-            fstream.pair(Name(b"Length1"), subset_ttf.len() as i32);
-            fstream.finish();
-
-            let mut cmap = UnicodeCmap::new(Name(b"SuperPDFOverlayUni"), sys_info);
-            for (&gid, &ch) in &font.new_gid_to_char {
-                cmap.pair(gid, ch);
-            }
-            pdf.cmap(cmap_id, &cmap.finish());
         }
+        cid.finish();
+
+        let scale = 1000.0 / font.units_per_em;
+        pdf.font_descriptor(r.desc_id)
+            .name(base_name)
+            .flags(FontFlags::SYMBOLIC)
+            .bbox(Rect::new(
+                -200.0,
+                font.descender as f32 * scale,
+                1200.0,
+                font.ascender as f32 * scale,
+            ))
+            .italic_angle(0.0)
+            .ascent(font.ascender as f32 * scale)
+            .descent(font.descender as f32 * scale)
+            .cap_height(720.0)
+            .stem_v(if slot.key.1 { 140.0 } else { 80.0 })
+            .font_file2(r.font_stream_id);
+
+        let mut fstream = pdf.stream(r.font_stream_id, &compressed_ttf);
+        fstream.filter(Filter::FlateDecode);
+        fstream.pair(Name(b"Length1"), subset_ttf.len() as i32);
+        fstream.finish();
+
+        let cmap_name_bytes = format!("SuperPDFOverlayUni{idx}").into_bytes();
+        let mut cmap = UnicodeCmap::new(Name(&cmap_name_bytes), sys_info);
+        for (&gid, &ch) in &font.new_gid_to_char {
+            cmap.pair(gid, ch);
+        }
+        pdf.cmap(r.cmap_id, &cmap.finish());
     }
 
     Ok(Some(pdf.finish()))
@@ -603,6 +717,7 @@ pub(crate) fn stamp_overlay_pdf_onto_page(
 fn draw_cid_text(
     content: &mut Content,
     font: &mut EmbeddedKoreanFont,
+    pdf_font_name: &[u8],
     text: &str,
     x: f32,
     y: f32,
@@ -616,7 +731,7 @@ fn draw_cid_text(
     content.save_state();
     content.set_fill_rgb(rgb.0, rgb.1, rgb.2);
     content.begin_text();
-    content.set_font(Name(b"F1"), size);
+    content.set_font(Name(pdf_font_name), size);
     content.next_line(x, y);
     content.show(Str(&cid_bytes));
     content.end_text();

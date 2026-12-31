@@ -37,6 +37,8 @@ export type EditLayer =
       text: string;
       font_size_pt: number;
       color_hex: string;
+      font_family?: string;
+      bold?: boolean;
     }
   | {
       kind: 'highlight';
@@ -336,6 +338,7 @@ export interface PrinterInfo {
   location: string;
   isDefault: boolean;
   statusLabel: string;
+  supportsDuplex: boolean;
 }
 
 export interface PrinterDevModeResult {
@@ -349,6 +352,7 @@ export interface PrinterDevModeResult {
 export interface PrintReport {
   printerName: string;
   printedPages: number;
+  printedSheets: number;
   copies: number;
   elapsedMs: number;
 }

@@ -23,6 +23,8 @@ pub struct PrinterInfo {
     pub location: String,
     pub is_default: bool,
     pub status_label: String,
+    #[serde(default)]
+    pub supports_duplex: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +35,18 @@ pub struct PrinterDevModeResult {
     pub duplex: String,
     pub grayscale: bool,
     pub copies: u32,
+}
+
+fn default_pages_per_sheet() -> u8 {
+    1
+}
+
+fn default_nup_order() -> String {
+    "horizontal".to_string()
+}
+
+fn default_sheet_subset() -> String {
+    "all".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +63,19 @@ pub struct PrintJobSpec {
     pub grayscale: bool,
     /// `"driver"` | `"simplex"` | `"long_edge"` | `"short_edge"`
     pub duplex: String,
+    #[serde(default = "default_pages_per_sheet")]
+    pub pages_per_sheet: u8,
+    /// `"horizontal"` (left→right, top→bottom) | `"vertical"` (top→bottom, left→right)
+    #[serde(default = "default_nup_order")]
+    pub nup_order: String,
+    #[serde(default)]
+    pub nup_border: bool,
+    /// `"all"` | `"odd"` | `"even"` — filters physical sheets (used for manual duplex)
+    #[serde(default = "default_sheet_subset")]
+    pub sheet_subset: String,
+    /// Reverse physical sheet order (useful for face-up manual duplex second pass)
+    #[serde(default)]
+    pub reverse_sheets: bool,
     #[serde(default)]
     pub devmode_b64: Option<String>,
     #[serde(default)]
@@ -60,8 +87,120 @@ pub struct PrintJobSpec {
 pub struct PrintReport {
     pub printer_name: String,
     pub printed_pages: usize,
+    pub printed_sheets: usize,
     pub copies: u32,
     pub elapsed_ms: u64,
+}
+
+pub fn normalize_pages_per_sheet(n: u8) -> u8 {
+    match n {
+        2 | 4 | 6 | 9 | 16 => n,
+        _ => 1,
+    }
+}
+
+/// Returns `(cols, rows)` for placing `pages_per_sheet` pages onto one physical sheet.
+pub fn compute_nup_grid(pages_per_sheet: u8, sheet_landscape: bool) -> (usize, usize) {
+    match normalize_pages_per_sheet(pages_per_sheet) {
+        2 => {
+            if sheet_landscape {
+                (2, 1)
+            } else {
+                (1, 2)
+            }
+        }
+        4 => (2, 2),
+        6 => {
+            if sheet_landscape {
+                (3, 2)
+            } else {
+                (2, 3)
+            }
+        }
+        9 => (3, 3),
+        16 => (4, 4),
+        _ => (1, 1),
+    }
+}
+
+/// Chooses whether the physical sheet should be landscape to maximize printable area.
+pub fn choose_sheet_landscape(
+    pages_per_sheet: u8,
+    page_w_pt: f32,
+    page_h_pt: f32,
+    orientation: &str,
+) -> bool {
+    match orientation {
+        "landscape" => true,
+        "portrait" => false,
+        _ => {
+            let page_is_landscape = page_w_pt > page_h_pt;
+            match normalize_pages_per_sheet(pages_per_sheet) {
+                2 | 6 => !page_is_landscape,
+                _ => page_is_landscape,
+            }
+        }
+    }
+}
+
+/// Groups document pages into physical sheets, applying `sheet_subset` (`all`/`odd`/`even`),
+/// `reverse_sheets`, `copies`, `collate`, and blank back-side separators (`None`) for collated
+/// two-sided multi-copy jobs with an odd number of physical sheets.
+pub fn build_sheet_plan(
+    page_count: u32,
+    pages_per_sheet: u8,
+    copies: u32,
+    collate: bool,
+    duplex_two_sided: bool,
+    sheet_subset: &str,
+    reverse_sheets: bool,
+) -> Vec<Option<Vec<u32>>> {
+    let nup = normalize_pages_per_sheet(pages_per_sheet) as usize;
+    let copies = copies.clamp(1, 99);
+    let all_pages: Vec<u32> = (0..page_count).collect();
+    let base_sheets: Vec<Vec<u32>> = all_pages.chunks(nup).map(|c| c.to_vec()).collect();
+
+    let mut filtered: Vec<Vec<u32>> = base_sheets
+        .into_iter()
+        .enumerate()
+        .filter(|(sheet_idx, _)| match sheet_subset {
+            "odd" => sheet_idx % 2 == 0,
+            "even" => sheet_idx % 2 == 1,
+            _ => true,
+        })
+        .map(|(_, pages)| pages)
+        .collect();
+
+    if reverse_sheets {
+        filtered.reverse();
+    }
+
+    let mut plan: Vec<Option<Vec<u32>>> = Vec::new();
+    if filtered.is_empty() {
+        return plan;
+    }
+
+    if collate || copies == 1 {
+        for copy_idx in 0..copies {
+            for sheet in &filtered {
+                plan.push(Some(sheet.clone()));
+            }
+            if duplex_two_sided
+                && copies > 1
+                && copy_idx + 1 < copies
+                && (filtered.len() % 2 == 1)
+            {
+                plan.push(None);
+            }
+        }
+    } else {
+        for sheet in &filtered {
+            for _ in 0..copies {
+                plan.push(Some(sheet.clone()));
+            }
+        }
+    }
+    plan
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +273,9 @@ mod win {
     const SRCCOPY: u32 = 0x00CC_0020;
     const BI_RGB: u32 = 0;
     const ERROR_CANCELLED: u32 = 1223;
+    const DC_DUPLEX: u16 = 7;
+    const PS_SOLID: i32 = 0;
+    const NULL_BRUSH: i32 = 5;
 
     #[repr(C)]
     struct PrinterInfo2W {
@@ -222,6 +364,13 @@ mod win {
             p_dev_mode_input: *const u8,
             f_mode: u32,
         ) -> i32;
+        fn DeviceCapabilitiesW(
+            p_device: *const u16,
+            p_port: *const u16,
+            fw_capability: u16,
+            p_output: *mut u16,
+            p_dev_mode: *const u8,
+        ) -> u32;
     }
 
     #[link(name = "gdi32")]
@@ -242,6 +391,11 @@ mod win {
         fn EndPage(hdc: isize) -> i32;
         fn SetStretchBltMode(hdc: isize, mode: i32) -> i32;
         fn SetBrushOrgEx(hdc: isize, x: i32, y: i32, lppt: *mut Point) -> i32;
+        fn CreatePen(i_style: i32, c_width: i32, color: u32) -> isize;
+        fn GetStockObject(i: i32) -> isize;
+        fn SelectObject(hdc: isize, h: isize) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
+        fn Rectangle(hdc: isize, left: i32, top: i32, right: i32, bottom: i32) -> i32;
         fn StretchDIBits(
             hdc: isize,
             x_dest: i32,
@@ -385,15 +539,26 @@ mod win {
                 if name.is_empty() {
                     continue;
                 }
+                let port_name = wide_ptr_to_string(info.p_port_name);
                 let is_default = !default_lower.is_empty()
                     && name.to_ascii_lowercase() == default_lower;
+                let dev_w = to_wide_null(&name);
+                let port_w = to_wide_null(&port_name);
+                let supports_duplex = DeviceCapabilitiesW(
+                    dev_w.as_ptr(),
+                    port_w.as_ptr(),
+                    DC_DUPLEX,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                ) == 1;
                 out.push(PrinterInfo {
                     name,
                     driver_name: wide_ptr_to_string(info.p_driver_name),
-                    port_name: wide_ptr_to_string(info.p_port_name),
+                    port_name,
                     location: wide_ptr_to_string(info.p_location),
                     is_default,
                     status_label: status_to_korean(info.status),
+                    supports_duplex,
                 });
             }
             out.sort_by(|a, b| {
@@ -646,18 +811,35 @@ mod win {
             write_i16_le(&mut devmode, OFF_DM_COLOR, DMCOLOR_COLOR);
         }
 
-        // Initial orientation
-        let first_dim = dims_pt.first().copied().unwrap_or((595.28, 841.89));
-        let mut current_orient: i16 = match job.orientation.as_str() {
-            "landscape" => DMORIENT_LANDSCAPE,
-            "portrait" => DMORIENT_PORTRAIT,
-            _ => {
-                if first_dim.0 > first_dim.1 {
-                    DMORIENT_LANDSCAPE
-                } else {
-                    DMORIENT_PORTRAIT
-                }
-            }
+        let nup = normalize_pages_per_sheet(job.pages_per_sheet);
+        let sheet_plan = build_sheet_plan(
+            page_count,
+            nup,
+            copies,
+            job.collate,
+            duplex_is_two_sided,
+            &job.sheet_subset,
+            job.reverse_sheets,
+        );
+        if sheet_plan.is_empty() {
+            return Err("선택한 조건에 출력할 인쇄 용지가 없습니다.".into());
+        }
+
+        // Initial orientation (respecting N-Up optimal orientation flip for 2-up / 6-up)
+        let first_page_idx = sheet_plan
+            .iter()
+            .find_map(|item| item.as_ref().and_then(|v| v.first().copied()))
+            .unwrap_or(0) as usize;
+        let first_dim = dims_pt.get(first_page_idx).copied().unwrap_or((595.28, 841.89));
+        let mut current_orient: i16 = if choose_sheet_landscape(
+            nup,
+            first_dim.0,
+            first_dim.1,
+            &job.orientation,
+        ) {
+            DMORIENT_LANDSCAPE
+        } else {
+            DMORIENT_PORTRAIT
         };
         fields |= DM_ORIENTATION;
         write_i16_le(&mut devmode, OFF_DM_ORIENTATION, current_orient);
@@ -706,53 +888,54 @@ mod win {
             return Err(format!("Windows 인쇄 작업 시작 실패 (code {err})"));
         }
 
-        // Build exact page sequence: `Some(idx)` = render PDF page `idx`, `None` = blank duplex separator
-        let mut sequence: Vec<Option<u32>> = Vec::new();
-        if job.collate || copies == 1 {
-            for copy_idx in 0..copies {
-                for p in 0..page_count {
-                    sequence.push(Some(p));
-                }
-                if duplex_is_two_sided
-                    && copies > 1
-                    && copy_idx + 1 < copies
-                    && (page_count % 2 == 1)
-                {
-                    sequence.push(None);
-                }
-            }
-        } else {
-            for p in 0..page_count {
-                for _ in 0..copies {
-                    sequence.push(Some(p));
-                }
-            }
-        }
-
-        let total_content_pages = (page_count as usize) * (copies as usize);
+        let total_content_pages: usize = sheet_plan
+            .iter()
+            .filter_map(|item| item.as_ref())
+            .map(|pages| pages.len())
+            .sum();
         let mut printed_content_pages = 0usize;
+        let mut printed_sheets = 0usize;
         on_progress(0, total_content_pages);
 
-        for item in sequence {
-            let Some(p_idx) = item else {
-                // Blank back page separator for collated duplex multi-copy odd-page jobs
+        let draw_cell_border = |hdc_val: isize, x: i32, y: i32, w: i32, h: i32, dpi_x: f32| {
+            let pen_w = ((dpi_x / 72.0) * 0.75).round().max(1.0) as i32;
+            unsafe {
+                // Neutral slate gray RGB(140, 148, 160) -> Win32 COLORREF 0x00BBGGRR
+                let pen = CreatePen(PS_SOLID, pen_w, 0x00A0_948C);
+                if pen != 0 {
+                    let old_pen = SelectObject(hdc_val, pen);
+                    let old_brush = SelectObject(hdc_val, GetStockObject(NULL_BRUSH));
+                    let _ = Rectangle(hdc_val, x, y, x + w, y + h);
+                    let _ = SelectObject(hdc_val, old_brush);
+                    let _ = SelectObject(hdc_val, old_pen);
+                    let _ = DeleteObject(pen);
+                }
+            }
+        };
+
+        for item in sheet_plan {
+            let Some(sheet_pages) = item else {
+                // Blank back page separator for collated duplex multi-copy odd-sheet jobs
                 unsafe {
                     if StartPage(hdc.0) <= 0 || EndPage(hdc.0) <= 0 {
                         let _ = AbortDoc(hdc.0);
                         return Err("양면 인쇄 구분 페이지 출력 중 오류가 발생했습니다.".into());
                     }
                 }
+                printed_sheets += 1;
                 continue;
             };
 
-            let (page_w_pt, page_h_pt) = dims_pt
-                .get(p_idx as usize)
+            let lead_idx = sheet_pages[0] as usize;
+            let (lead_w_pt, lead_h_pt) = dims_pt
+                .get(lead_idx)
                 .copied()
                 .unwrap_or((595.28, 841.89));
 
-            // Dynamic per-page orientation switching in "auto" mode!
-            if job.orientation == "auto" {
-                let want_orient = if page_w_pt > page_h_pt {
+            // Dynamic per-sheet orientation switching in "auto" simplex mode
+            // (Keep orientation fixed across two-sided duplex sheets to prevent blank-back ejections)
+            if job.orientation == "auto" && !duplex_is_two_sided {
+                let want_orient = if choose_sheet_landscape(nup, lead_w_pt, lead_h_pt, "auto") {
                     DMORIENT_LANDSCAPE
                 } else {
                     DMORIENT_PORTRAIT
@@ -782,105 +965,235 @@ mod win {
             };
 
             let render_dpi = dpi_x.min(300.0).max(150.0);
-            let render_w = ((page_w_pt / 72.0) * render_dpi)
-                .round()
-                .clamp(600.0, 3600.0) as u32;
 
-            let (bgr, bmp_w, bmp_h, real_w_pt, real_h_pt) = match renderer
-                .render_page_for_print_bgr24(pdf_path, p_idx, render_w, job.grayscale)
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    unsafe {
-                        let _ = AbortDoc(hdc.0);
+            if nup == 1 {
+                let p_idx = sheet_pages[0];
+                let render_w = ((lead_w_pt / 72.0) * render_dpi)
+                    .round()
+                    .clamp(600.0, 3600.0) as u32;
+
+                let (bgr, bmp_w, bmp_h, real_w_pt, real_h_pt) = match renderer
+                    .render_page_for_print_bgr24(pdf_path, p_idx, render_w, job.grayscale)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        unsafe {
+                            let _ = AbortDoc(hdc.0);
+                        }
+                        return Err(format!("{}페이지 렌더링 실패: {e}", p_idx + 1));
                     }
-                    return Err(format!("{}페이지 렌더링 실패: {e}", p_idx + 1));
-                }
-            };
+                };
 
-            let actual_w = (real_w_pt / 72.0) * dpi_x;
-            let actual_h = (real_h_pt / 72.0) * dpi_y;
+                let actual_w = (real_w_pt / 72.0) * dpi_x;
+                let actual_h = (real_h_pt / 72.0) * dpi_y;
 
-            let (dst_x, dst_y, dst_w, dst_h) = match job.scale_mode.as_str() {
-                "actual" => {
-                    let x = ((phys_w - actual_w) * 0.5 - off_x).round() as i32;
-                    let y = ((phys_h - actual_h) * 0.5 - off_y).round() as i32;
-                    (x, y, actual_w.round().max(1.0) as i32, actual_h.round().max(1.0) as i32)
-                }
-                "shrink" => {
-                    let scale = (printable_w / actual_w.max(1.0))
-                        .min(printable_h / actual_h.max(1.0))
-                        .min(1.0);
-                    let w = (actual_w * scale).round().max(1.0);
-                    let h = (actual_h * scale).round().max(1.0);
-                    let x = ((printable_w - w) * 0.5).round() as i32;
-                    let y = ((printable_h - h) * 0.5).round() as i32;
-                    (x, y, w as i32, h as i32)
-                }
-                _ => {
-                    // "fit" (default): fill printable area cleanly while preserving aspect ratio
-                    let scale = (printable_w / actual_w.max(1.0))
-                        .min(printable_h / actual_h.max(1.0));
-                    let w = (actual_w * scale).round().max(1.0);
-                    let h = (actual_h * scale).round().max(1.0);
-                    let x = ((printable_w - w) * 0.5).round() as i32;
-                    let y = ((printable_h - h) * 0.5).round() as i32;
-                    (x, y, w as i32, h as i32)
-                }
-            };
+                let (dst_x, dst_y, dst_w, dst_h) = match job.scale_mode.as_str() {
+                    "actual" => {
+                        let x = ((phys_w - actual_w) * 0.5 - off_x).round() as i32;
+                        let y = ((phys_h - actual_h) * 0.5 - off_y).round() as i32;
+                        (
+                            x,
+                            y,
+                            actual_w.round().max(1.0) as i32,
+                            actual_h.round().max(1.0) as i32,
+                        )
+                    }
+                    "shrink" => {
+                        let scale = (printable_w / actual_w.max(1.0))
+                            .min(printable_h / actual_h.max(1.0))
+                            .min(1.0);
+                        let w = (actual_w * scale).round().max(1.0);
+                        let h = (actual_h * scale).round().max(1.0);
+                        let x = ((printable_w - w) * 0.5).round() as i32;
+                        let y = ((printable_h - h) * 0.5).round() as i32;
+                        (x, y, w as i32, h as i32)
+                    }
+                    _ => {
+                        // "fit" (default): fill printable area cleanly while preserving aspect ratio
+                        let scale = (printable_w / actual_w.max(1.0))
+                            .min(printable_h / actual_h.max(1.0));
+                        let w = (actual_w * scale).round().max(1.0);
+                        let h = (actual_h * scale).round().max(1.0);
+                        let x = ((printable_w - w) * 0.5).round() as i32;
+                        let y = ((printable_h - h) * 0.5).round() as i32;
+                        (x, y, w as i32, h as i32)
+                    }
+                };
 
-            let bmi = BitmapInfo {
-                bmi_header: BitmapInfoHeader {
-                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: bmp_w as i32,
-                    bi_height: -(bmp_h as i32), // top-down BGR24!
-                    bi_planes: 1,
-                    bi_bit_count: 24,
-                    bi_compression: BI_RGB,
-                    bi_size_image: bgr.len() as u32,
-                    bi_x_pels_per_meter: 11811, // ~300 DPI
-                    bi_y_pels_per_meter: 11811,
-                    bi_clr_used: 0,
-                    bi_clr_important: 0,
-                },
-                bmi_colors: [0],
-            };
+                let bmi = BitmapInfo {
+                    bmi_header: BitmapInfoHeader {
+                        bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                        bi_width: bmp_w as i32,
+                        bi_height: -(bmp_h as i32), // top-down BGR24!
+                        bi_planes: 1,
+                        bi_bit_count: 24,
+                        bi_compression: BI_RGB,
+                        bi_size_image: bgr.len() as u32,
+                        bi_x_pels_per_meter: 11811, // ~300 DPI
+                        bi_y_pels_per_meter: 11811,
+                        bi_clr_used: 0,
+                        bi_clr_important: 0,
+                    },
+                    bmi_colors: [0],
+                };
 
-            unsafe {
-                if StartPage(hdc.0) <= 0 {
-                    let _ = AbortDoc(hdc.0);
-                    return Err(format!("{}페이지 인쇄 시작(StartPage) 실패", p_idx + 1));
+                unsafe {
+                    if StartPage(hdc.0) <= 0 {
+                        let _ = AbortDoc(hdc.0);
+                        return Err(format!("{}페이지 인쇄 시작(StartPage) 실패", p_idx + 1));
+                    }
+                    SetStretchBltMode(hdc.0, HALFTONE);
+                    SetBrushOrgEx(hdc.0, 0, 0, std::ptr::null_mut());
+                    let blt = StretchDIBits(
+                        hdc.0,
+                        dst_x,
+                        dst_y,
+                        dst_w,
+                        dst_h,
+                        0,
+                        0,
+                        bmp_w as i32,
+                        bmp_h as i32,
+                        bgr.as_ptr() as *const c_void,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                    if blt == 0 {
+                        let _ = EndPage(hdc.0);
+                        let _ = AbortDoc(hdc.0);
+                        return Err(format!("{}페이지 이미지 전송(StretchDIBits) 실패", p_idx + 1));
+                    }
+                    if job.nup_border {
+                        draw_cell_border(hdc.0, dst_x, dst_y, dst_w, dst_h, dpi_x);
+                    }
+                    if EndPage(hdc.0) <= 0 {
+                        let _ = AbortDoc(hdc.0);
+                        return Err(format!("{}페이지 인쇄 완료(EndPage) 실패", p_idx + 1));
+                    }
                 }
-                SetStretchBltMode(hdc.0, HALFTONE);
-                SetBrushOrgEx(hdc.0, 0, 0, std::ptr::null_mut());
-                let blt = StretchDIBits(
-                    hdc.0,
-                    dst_x,
-                    dst_y,
-                    dst_w,
-                    dst_h,
-                    0,
-                    0,
-                    bmp_w as i32,
-                    bmp_h as i32,
-                    bgr.as_ptr() as *const c_void,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-                if blt == 0 {
-                    let _ = EndPage(hdc.0);
-                    let _ = AbortDoc(hdc.0);
-                    return Err(format!("{}페이지 이미지 전송(StretchDIBits) 실패", p_idx + 1));
+
+                printed_content_pages += 1;
+                printed_sheets += 1;
+                on_progress(printed_content_pages, total_content_pages);
+            } else {
+                // Multi-page N-Up layout on a single physical sheet!
+                let sheet_landscape = current_orient == DMORIENT_LANDSCAPE;
+                let (cols, rows) = compute_nup_grid(nup, sheet_landscape);
+                let gap_x = (dpi_x * 0.10).round().max(4.0);
+                let gap_y = (dpi_y * 0.10).round().max(4.0);
+                let cell_w = ((printable_w - gap_x * (cols.saturating_sub(1) as f32))
+                    / cols as f32)
+                    .max(16.0);
+                let cell_h = ((printable_h - gap_y * (rows.saturating_sub(1) as f32))
+                    / rows as f32)
+                    .max(16.0);
+                let cell_render_w = ((cell_w / dpi_x) * render_dpi)
+                    .round()
+                    .clamp(450.0, 2400.0) as u32;
+
+                unsafe {
+                    if StartPage(hdc.0) <= 0 {
+                        let _ = AbortDoc(hdc.0);
+                        return Err(format!("{}매 인쇄 시작(StartPage) 실패", printed_sheets + 1));
+                    }
+                    SetStretchBltMode(hdc.0, HALFTONE);
+                    SetBrushOrgEx(hdc.0, 0, 0, std::ptr::null_mut());
                 }
-                if EndPage(hdc.0) <= 0 {
-                    let _ = AbortDoc(hdc.0);
-                    return Err(format!("{}페이지 인쇄 완료(EndPage) 실패", p_idx + 1));
+
+                for (slot_idx, &p_idx) in sheet_pages.iter().enumerate() {
+                    let (col, row) = if job.nup_order == "vertical" {
+                        (slot_idx / rows, slot_idx % rows)
+                    } else {
+                        (slot_idx % cols, slot_idx / cols)
+                    };
+                    if col >= cols || row >= rows {
+                        break;
+                    }
+
+                    let (bgr, bmp_w, bmp_h, real_w_pt, real_h_pt) = match renderer
+                        .render_page_for_print_bgr24(pdf_path, p_idx, cell_render_w, job.grayscale)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            unsafe {
+                                let _ = EndPage(hdc.0);
+                                let _ = AbortDoc(hdc.0);
+                            }
+                            return Err(format!("{}페이지 렌더링 실패: {e}", p_idx + 1));
+                        }
+                    };
+
+                    let actual_w = (real_w_pt / 72.0) * dpi_x;
+                    let actual_h = (real_h_pt / 72.0) * dpi_y;
+                    let raw_scale = (cell_w / actual_w.max(1.0)).min(cell_h / actual_h.max(1.0));
+                    let scale = if job.scale_mode == "shrink" {
+                        raw_scale.min(1.0)
+                    } else {
+                        raw_scale
+                    };
+                    let dw = (actual_w * scale).round().max(1.0);
+                    let dh = (actual_h * scale).round().max(1.0);
+                    let cell_x = col as f32 * (cell_w + gap_x);
+                    let cell_y = row as f32 * (cell_h + gap_y);
+                    let dx = (cell_x + (cell_w - dw) * 0.5).round() as i32;
+                    let dy = (cell_y + (cell_h - dh) * 0.5).round() as i32;
+
+                    let bmi = BitmapInfo {
+                        bmi_header: BitmapInfoHeader {
+                            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                            bi_width: bmp_w as i32,
+                            bi_height: -(bmp_h as i32),
+                            bi_planes: 1,
+                            bi_bit_count: 24,
+                            bi_compression: BI_RGB,
+                            bi_size_image: bgr.len() as u32,
+                            bi_x_pels_per_meter: 11811,
+                            bi_y_pels_per_meter: 11811,
+                            bi_clr_used: 0,
+                            bi_clr_important: 0,
+                        },
+                        bmi_colors: [0],
+                    };
+
+                    unsafe {
+                        let blt = StretchDIBits(
+                            hdc.0,
+                            dx,
+                            dy,
+                            dw as i32,
+                            dh as i32,
+                            0,
+                            0,
+                            bmp_w as i32,
+                            bmp_h as i32,
+                            bgr.as_ptr() as *const c_void,
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                        if blt == 0 {
+                            let _ = EndPage(hdc.0);
+                            let _ = AbortDoc(hdc.0);
+                            return Err(format!("{}페이지 모아찍기 전송(StretchDIBits) 실패", p_idx + 1));
+                        }
+                        if job.nup_border {
+                            draw_cell_border(hdc.0, dx, dy, dw as i32, dh as i32, dpi_x);
+                        }
+                    }
+
+                    printed_content_pages += 1;
+                    on_progress(printed_content_pages, total_content_pages);
                 }
+
+                unsafe {
+                    if EndPage(hdc.0) <= 0 {
+                        let _ = AbortDoc(hdc.0);
+                        return Err(format!("{}매 인쇄 완료(EndPage) 실패", printed_sheets + 1));
+                    }
+                }
+                printed_sheets += 1;
             }
-
-            printed_content_pages += 1;
-            on_progress(printed_content_pages, total_content_pages);
         }
 
         let end_rc = unsafe { EndDoc(hdc.0) };
@@ -892,6 +1205,7 @@ mod win {
         Ok(PrintReport {
             printer_name: printer_name.to_string(),
             printed_pages: printed_content_pages,
+            printed_sheets,
             copies,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
@@ -931,6 +1245,46 @@ pub use win::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_nup_grid_orientation_and_manual_duplex_sheet_plan() {
+        // 2-up portrait page flips to landscape (2x1); 4-up stays portrait (2x2); 6-up flips to landscape (3x2)
+        assert!(choose_sheet_landscape(2, 595.0, 842.0, "auto"));
+        assert!(!choose_sheet_landscape(4, 595.0, 842.0, "auto"));
+        assert!(choose_sheet_landscape(6, 595.0, 842.0, "auto"));
+        assert!(!choose_sheet_landscape(2, 842.0, 595.0, "auto"));
+
+        assert_eq!(compute_nup_grid(1, false), (1, 1));
+        assert_eq!(compute_nup_grid(2, true), (2, 1));
+        assert_eq!(compute_nup_grid(2, false), (1, 2));
+        assert_eq!(compute_nup_grid(4, false), (2, 2));
+        assert_eq!(compute_nup_grid(6, true), (3, 2));
+        assert_eq!(compute_nup_grid(6, false), (2, 3));
+        assert_eq!(compute_nup_grid(9, false), (3, 3));
+        assert_eq!(compute_nup_grid(16, false), (4, 4));
+
+        // 5 pages at 2-up => 3 logical sheets: [0,1], [2,3], [4]
+        // Duplex 2 collated copies => inserts blank separator (None) after Copy 1's odd 3rd sheet!
+        let duplex_plan = build_sheet_plan(5, 2, 2, true, true, "all", false);
+        assert_eq!(
+            duplex_plan,
+            vec![
+                Some(vec![0, 1]),
+                Some(vec![2, 3]),
+                Some(vec![4]),
+                None,
+                Some(vec![0, 1]),
+                Some(vec![2, 3]),
+                Some(vec![4]),
+            ]
+        );
+
+        // Manual duplex on 6 pages at 2-up => 3 sheets; pass 1 = odd sheets (1, 3), pass 2 = even sheets (2) reversed
+        let odd_pass = build_sheet_plan(6, 2, 1, true, false, "odd", false);
+        assert_eq!(odd_pass, vec![Some(vec![0, 1]), Some(vec![4, 5])]);
+        let even_pass = build_sheet_plan(8, 2, 1, true, false, "even", true);
+        assert_eq!(even_pass, vec![Some(vec![6, 7]), Some(vec![2, 3])]);
+    }
 
     #[cfg(target_os = "windows")]
     #[test]
@@ -1056,13 +1410,18 @@ mod tests {
         let spooled_pdf = dir.join("windows_spooled_output.pdf");
         let spec = PrintJobSpec {
             printer_name: ms_pdf.name.clone(),
-            doc_title,
+            doc_title: doc_title.clone(),
             copies: 1,
             collate: true,
             orientation: "auto".into(),
             scale_mode: "fit".into(),
             grayscale: false,
             duplex: "simplex".into(),
+            pages_per_sheet: 1,
+            nup_order: "horizontal".into(),
+            nup_border: false,
+            sheet_subset: "all".into(),
+            reverse_sheets: false,
             devmode_b64: None,
             output_file: Some(spooled_pdf.clone()),
         };
@@ -1077,6 +1436,7 @@ mod tests {
         .expect("Windows GDI print to Microsoft Print to PDF should succeed");
 
         assert_eq!(report.printed_pages, 4);
+        assert_eq!(report.printed_sheets, 4);
         assert!(progress_steps.last().copied() == Some((4, 4)));
         assert!(spooled_pdf.is_file(), "Windows spooler should write output PDF");
         let bytes = std::fs::read(&spooled_pdf).unwrap();
@@ -1086,8 +1446,40 @@ mod tests {
         let (spooled_pages, _) = session.renderer().inspect_pdf(&spooled_pdf).unwrap();
         assert_eq!(spooled_pages, 4);
 
+        // Also test 4-Up N-Up printing with border: 4 document pages -> 1 physical sheet!
+        let spooled_4up_pdf = dir.join("windows_spooled_4up.pdf");
+        let spec_4up = PrintJobSpec {
+            printer_name: ms_pdf.name.clone(),
+            doc_title,
+            copies: 1,
+            collate: true,
+            orientation: "auto".into(),
+            scale_mode: "fit".into(),
+            grayscale: false,
+            duplex: "simplex".into(),
+            pages_per_sheet: 4,
+            nup_order: "horizontal".into(),
+            nup_border: true,
+            sheet_subset: "all".into(),
+            reverse_sheets: false,
+            devmode_b64: None,
+            output_file: Some(spooled_4up_pdf.clone()),
+        };
+        let report_4up = print_pdf_to_windows_printer(
+            &temp_print_pdf,
+            &session.renderer(),
+            &spec_4up,
+            |_, _| {},
+        )
+        .expect("4-Up GDI print to Microsoft Print to PDF should succeed");
+        assert_eq!(report_4up.printed_pages, 4);
+        assert_eq!(report_4up.printed_sheets, 1);
+        let (spooled_4up_pages, _) = session.renderer().inspect_pdf(&spooled_4up_pdf).unwrap();
+        assert_eq!(spooled_4up_pages, 1, "4 pages printed 4-up must occupy exactly 1 sheet");
+
         session.renderer().evict_document(&temp_print_pdf);
         session.renderer().evict_document(&spooled_pdf);
+        session.renderer().evict_document(&spooled_4up_pdf);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

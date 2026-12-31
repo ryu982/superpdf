@@ -1356,7 +1356,16 @@ impl WorkspaceSession {
             }
         }
         tab.dirty = true;
-        self.last_status = Some(format!("{count}페이지 {}° 회전 완료", delta_deg % 360));
+        let dir_label = match delta_deg % 360 {
+            90 => "시계 방향 90°",
+            270 => "반시계 방향 90°",
+            180 => "180°",
+            deg => {
+                self.last_status = Some(format!("{count}페이지 {deg}° 회전 완료"));
+                return Ok(self.snapshot());
+            }
+        };
+        self.last_status = Some(format!("{count}페이지 {dir_label} 회전 완료"));
         Ok(self.snapshot())
     }
 
@@ -1528,6 +1537,131 @@ impl WorkspaceSession {
         page.layers.push(layer);
         tab.dirty = true;
         self.last_status = Some("페이지 편집 레이어를 추가했습니다.".into());
+        Ok(self.snapshot())
+    }
+
+    /// Applies an identical edit layer (e.g., white-out area erase) across one or all pages
+    /// in a single atomic Undo step, assigning a unique layer ID to each page.
+    pub fn add_layer_to_pages(
+        &mut self,
+        tab_id: &str,
+        node_ids: &[String],
+        template: EditLayer,
+    ) -> Result<WorkspaceSnapshot> {
+        if node_ids.is_empty() {
+            return Ok(self.snapshot());
+        }
+        let undo_label = if node_ids.len() > 1 {
+            "전체 페이지 영역 삭제"
+        } else {
+            "영역 삭제"
+        };
+        self.push_undo(undo_label);
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .ok_or_else(|| SuperPdfError::NotFound(tab_id.into()))?;
+        let mut applied = 0usize;
+        for page in &mut tab.pages {
+            if !node_ids.iter().any(|id| id == &page.node_id) {
+                continue;
+            }
+            let mut copy = template.clone();
+            let fresh_id = Uuid::new_v4().to_string();
+            match &mut copy {
+                EditLayer::TextInsert { id, .. }
+                | EditLayer::Highlight { id, .. }
+                | EditLayer::RectOutline { id, .. }
+                | EditLayer::Stamp { id, .. }
+                | EditLayer::ImageStamp { id, .. }
+                | EditLayer::EvidenceStamp { id, .. }
+                | EditLayer::StickyNote { id, .. }
+                | EditLayer::VisualMosaic { id, .. }
+                | EditLayer::TrueRedaction { id, .. } => *id = fresh_id,
+            }
+            page.layers.push(copy);
+            applied += 1;
+        }
+        if applied > 0 {
+            tab.dirty = true;
+            self.last_status = Some(if applied > 1 {
+                format!("전체 {applied}페이지의 같은 영역을 삭제했습니다. (Ctrl+Z로 일괄 복구)")
+            } else {
+                "선택한 영역을 삭제했습니다.".into()
+            });
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Updates an existing `TextInsert` layer in place (content, font size, color, font family, bold,
+    /// and optional reposition coordinates) in a single Undo step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_text_layer(
+        &mut self,
+        tab_id: &str,
+        node_id: &str,
+        layer_id: &str,
+        text: String,
+        font_size_pt: f32,
+        color_hex: String,
+        font_family: String,
+        bold: bool,
+        x_pct: Option<f32>,
+        y_pct: Option<f32>,
+    ) -> Result<WorkspaceSnapshot> {
+        let exists = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.pages.iter().find(|p| p.node_id == node_id))
+            .is_some_and(|p| {
+                p.layers
+                    .iter()
+                    .any(|l| matches!(l, EditLayer::TextInsert { id, .. } if id == layer_id))
+            });
+        if !exists {
+            return Err(SuperPdfError::NotFound(layer_id.into()));
+        }
+        self.push_undo("텍스트 수정");
+        let tab = self.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+        let page = tab
+            .pages
+            .iter_mut()
+            .find(|p| p.node_id == node_id)
+            .unwrap();
+        if let Some(EditLayer::TextInsert {
+            text: cur_text,
+            font_size_pt: cur_size,
+            color_hex: cur_color,
+            font_family: cur_font,
+            bold: cur_bold,
+            x_pct: cur_x,
+            y_pct: cur_y,
+            ..
+        }) = page
+            .layers
+            .iter_mut()
+            .find(|l| matches!(l, EditLayer::TextInsert { id, .. } if id == layer_id))
+        {
+            *cur_text = text;
+            *cur_size = font_size_pt.clamp(6.0, 96.0);
+            *cur_color = color_hex;
+            *cur_font = if font_family.trim().is_empty() {
+                "malgun".into()
+            } else {
+                font_family
+            };
+            *cur_bold = bold;
+            if let Some(nx) = x_pct {
+                *cur_x = nx.clamp(0.0, 0.98);
+            }
+            if let Some(ny) = y_pct {
+                *cur_y = ny.clamp(0.0, 0.98);
+            }
+        }
+        tab.dirty = true;
+        self.last_status = Some("텍스트를 수정했습니다.".into());
         Ok(self.snapshot())
     }
 
